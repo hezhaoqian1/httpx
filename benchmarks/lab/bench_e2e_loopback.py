@@ -803,6 +803,35 @@ class ProfileReport:
     stage_breakdown: list[StageBreakdownEntry]
     top_cumtime: list[HotspotEntry]
     top_tottime: list[HotspotEntry]
+    chunks_yielded: int | None = None
+    top_full_cumtime: list[HotspotEntry] = dataclasses.field(default_factory=list)
+    top_full_tottime: list[HotspotEntry] = dataclasses.field(default_factory=list)
+
+
+def _format_frame_location(
+    code: types.CodeType | str,
+    *,
+    httpx_dir_norm: str,
+    httpx_prefix_norm: str,
+) -> str:
+    if not isinstance(code, types.CodeType):
+        return code
+    abs_norm = os.path.normcase(os.path.abspath(code.co_filename))
+    if abs_norm.startswith(httpx_prefix_norm):
+        rel = os.path.relpath(abs_norm, httpx_dir_norm).replace("\\", "/")
+        return f"httpx/{rel}:{code.co_firstlineno}({code.co_qualname})"
+    posix = code.co_filename.replace("\\", "/")
+    lower = posix.lower()
+    marker_idx = lower.rfind("/site-packages/")
+    if marker_idx != -1:
+        short = posix[marker_idx + len("/site-packages/") :]
+    else:
+        lib_idx = lower.rfind("/lib/")
+        if lib_idx != -1:
+            short = posix[lib_idx + len("/lib/") :]
+        else:
+            short = os.path.basename(posix)
+    return f"{short}:{code.co_firstlineno}({code.co_qualname})"
 
 
 def _classify_profile_frame(
@@ -923,11 +952,15 @@ def _extract_httpx_hotspots(
     requests: int,
     total_wall_ms: float,
     limit: int = 15,
+    full_stack: bool = False,
+    full_limit: int = 20,
+    chunks_yielded: int | None = None,
 ) -> ProfileReport:
     httpx_dir_norm = os.path.normcase(os.path.dirname(os.path.abspath(httpx.__file__)))
     httpx_prefix_norm = httpx_dir_norm + os.sep
 
     entries: list[HotspotEntry] = []
+    full_entries: list[HotspotEntry] = []
     stage_time_s: dict[str, float] = {stage: 0.0 for stage in LIFECYCLE_STAGES}
     stage_calls: dict[str, int] = {stage: 0 for stage in LIFECYCLE_STAGES}
     httpx_self_s = 0.0
@@ -946,10 +979,22 @@ def _extract_httpx_hotspots(
 
         if rel_path is not None and isinstance(code, types.CodeType):
             httpx_self_s += stat.inlinetime
-            entries.append(
+            entry = HotspotEntry(
+                location=f"httpx/{rel_path}:{code.co_firstlineno}({code.co_qualname})",
+                ncalls=stat.callcount,
+                tottime_ms=round(stat.inlinetime * 1_000.0, 3),
+                cumtime_ms=round(stat.totaltime * 1_000.0, 3),
+            )
+            entries.append(entry)
+            if full_stack:
+                full_entries.append(entry)
+        elif full_stack:
+            full_entries.append(
                 HotspotEntry(
-                    location=(
-                        f"httpx/{rel_path}:{code.co_firstlineno}({code.co_qualname})"
+                    location=_format_frame_location(
+                        code,
+                        httpx_dir_norm=httpx_dir_norm,
+                        httpx_prefix_norm=httpx_prefix_norm,
                     ),
                     ncalls=stat.callcount,
                     tottime_ms=round(stat.inlinetime * 1_000.0, 3),
@@ -973,6 +1018,16 @@ def _extract_httpx_hotspots(
 
     top_cumtime = sorted(entries, key=lambda e: e.cumtime_ms, reverse=True)[:limit]
     top_tottime = sorted(entries, key=lambda e: e.tottime_ms, reverse=True)[:limit]
+    top_full_cumtime = (
+        sorted(full_entries, key=lambda e: e.cumtime_ms, reverse=True)[:full_limit]
+        if full_stack
+        else []
+    )
+    top_full_tottime = (
+        sorted(full_entries, key=lambda e: e.tottime_ms, reverse=True)[:full_limit]
+        if full_stack
+        else []
+    )
     httpx_self_ms = round(httpx_self_s * 1_000.0, 3)
     httpx_self_pct = (
         round((httpx_self_ms / total_wall_ms) * 100.0, 1) if total_wall_ms > 0 else 0.0
@@ -987,130 +1042,161 @@ def _extract_httpx_hotspots(
         stage_breakdown=stage_breakdown,
         top_cumtime=top_cumtime,
         top_tottime=top_tottime,
+        chunks_yielded=chunks_yielded,
+        top_full_cumtime=top_full_cumtime,
+        top_full_tottime=top_full_tottime,
     )
 
 
-def _run_profiles(server: _LoopbackBenchServer, *, scale: float) -> list[ProfileReport]:
+def _run_profiles(
+    server: _LoopbackBenchServer,
+    *,
+    scale: float,
+    full_stack: bool = False,
+    name_filter: str = "",
+) -> list[ProfileReport]:
     small_n = max(10, int(round(1000 * scale)))
     pool_n = max(16, int(round(1000 * scale)))
     stream_n = max(2, int(round(20 * scale)))
+    needle = name_filter.lower()
     reports: list[ProfileReport] = []
 
-    # (a) Sync keep-alive small requests
-    with httpx.Client(
-        base_url=server.base_url,
-        limits=httpx.Limits(max_connections=1, max_keepalive_connections=1),
-        headers={"Accept": "application/json", "X-Client-Trace": "profile-sync"},
-        trust_env=False,
-    ) as client:
-        for _ in range(10):
-            client.get("/small", params={"page": "2", "sort": "desc"})
-        gc.collect()
-        pr = cProfile.Profile()
-        t0 = time.perf_counter_ns()
-        pr.enable()
-        for _ in range(small_n):
-            r = client.get("/small", params={"page": "2", "sort": "desc"})
-            assert r.status_code == 200
-        pr.disable()
-        wall_ms = (time.perf_counter_ns() - t0) / 1_000_000.0
-    reports.append(
-        _extract_httpx_hotspots(
-            pr,
-            workload="sync_keepalive_small",
-            requests=small_n,
-            total_wall_ms=wall_ms,
-        )
-    )
+    def _want(label: str) -> bool:
+        return not needle or needle in label.lower()
 
-    # (b) Async keep-alive small requests
-    async def _profile_async_small() -> tuple[cProfile.Profile, float]:
-        async with httpx.AsyncClient(
+    # (a) Sync keep-alive small requests
+    if _want("sync_keepalive_small"):
+        with httpx.Client(
             base_url=server.base_url,
             limits=httpx.Limits(max_connections=1, max_keepalive_connections=1),
-            headers={"Accept": "application/json", "X-Client-Trace": "profile-async"},
+            headers={"Accept": "application/json", "X-Client-Trace": "profile-sync"},
             trust_env=False,
-        ) as aclient:
+        ) as client:
             for _ in range(10):
-                await aclient.get("/small", params={"page": "2", "sort": "desc"})
+                client.get("/small", params={"page": "2", "sort": "desc"})
             gc.collect()
-            apr = cProfile.Profile()
-            t0_a = time.perf_counter_ns()
-            apr.enable()
+            pr = cProfile.Profile()
+            t0 = time.perf_counter_ns()
+            pr.enable()
             for _ in range(small_n):
-                r = await aclient.get("/small", params={"page": "2", "sort": "desc"})
+                r = client.get("/small", params={"page": "2", "sort": "desc"})
                 assert r.status_code == 200
-            apr.disable()
-            return apr, (time.perf_counter_ns() - t0_a) / 1_000_000.0
-
-    apr_small, wall_async_small = asyncio.run(_profile_async_small())
-    reports.append(
-        _extract_httpx_hotspots(
-            apr_small,
-            workload="async_keepalive_small",
-            requests=small_n,
-            total_wall_ms=wall_async_small,
+            pr.disable()
+            wall_ms = (time.perf_counter_ns() - t0) / 1_000_000.0
+        reports.append(
+            _extract_httpx_hotspots(
+                pr,
+                workload="sync_keepalive_small",
+                requests=small_n,
+                total_wall_ms=wall_ms,
+                full_stack=full_stack,
+            )
         )
-    )
+
+    # (b) Async keep-alive small requests
+    if _want("async_keepalive_small"):
+
+        async def _profile_async_small() -> tuple[cProfile.Profile, float]:
+            async with httpx.AsyncClient(
+                base_url=server.base_url,
+                limits=httpx.Limits(max_connections=1, max_keepalive_connections=1),
+                headers={
+                    "Accept": "application/json",
+                    "X-Client-Trace": "profile-async",
+                },
+                trust_env=False,
+            ) as aclient:
+                for _ in range(10):
+                    await aclient.get("/small", params={"page": "2", "sort": "desc"})
+                gc.collect()
+                apr = cProfile.Profile()
+                t0_a = time.perf_counter_ns()
+                apr.enable()
+                for _ in range(small_n):
+                    r = await aclient.get(
+                        "/small", params={"page": "2", "sort": "desc"}
+                    )
+                    assert r.status_code == 200
+                apr.disable()
+                return apr, (time.perf_counter_ns() - t0_a) / 1_000_000.0
+
+        apr_small, wall_async_small = asyncio.run(_profile_async_small())
+        reports.append(
+            _extract_httpx_hotspots(
+                apr_small,
+                workload="async_keepalive_small",
+                requests=small_n,
+                total_wall_ms=wall_async_small,
+                full_stack=full_stack,
+            )
+        )
 
     # (c) Async concurrent pool=8 small requests
-    async def _profile_async_pool_8() -> tuple[cProfile.Profile, float]:
-        concurrency = 8
-        limits = httpx.Limits(
-            max_connections=concurrency, max_keepalive_connections=concurrency
-        )
-        params = {"page": "2", "sort": "desc"}
-        async with httpx.AsyncClient(
-            base_url=server.base_url,
-            limits=limits,
-            headers={"Accept": "application/json", "X-Client-Trace": "profile-pool8"},
-            trust_env=False,
-        ) as aclient:
+    if _want("async_concurrent_pool_8"):
 
-            async def _warm_worker() -> None:
-                r = await aclient.get("/small", params=params)
-                assert r.status_code == 200
+        async def _profile_async_pool_8() -> tuple[cProfile.Profile, float]:
+            concurrency = 8
+            limits = httpx.Limits(
+                max_connections=concurrency, max_keepalive_connections=concurrency
+            )
+            params = {"page": "2", "sort": "desc"}
+            async with httpx.AsyncClient(
+                base_url=server.base_url,
+                limits=limits,
+                headers={
+                    "Accept": "application/json",
+                    "X-Client-Trace": "profile-pool8",
+                },
+                trust_env=False,
+            ) as aclient:
 
-            async with anyio.create_task_group() as tg:
-                for _ in range(concurrency):
-                    tg.start_soon(_warm_worker)
-
-            base_quota, rem = divmod(pool_n, concurrency)
-            quotas = [
-                base_quota + (1 if idx < rem else 0) for idx in range(concurrency)
-            ]
-
-            async def _worker(n_reqs: int) -> None:
-                for _ in range(n_reqs):
+                async def _warm_worker() -> None:
                     r = await aclient.get("/small", params=params)
                     assert r.status_code == 200
 
-            gc.collect()
-            ppr = cProfile.Profile()
-            t0_p = time.perf_counter_ns()
-            ppr.enable()
-            async with anyio.create_task_group() as tg:
-                for quota in quotas:
-                    if quota > 0:
-                        tg.start_soon(_worker, quota)
-            ppr.disable()
-            return ppr, (time.perf_counter_ns() - t0_p) / 1_000_000.0
+                async with anyio.create_task_group() as tg:
+                    for _ in range(concurrency):
+                        tg.start_soon(_warm_worker)
 
-    ppr_pool8, wall_pool8 = asyncio.run(_profile_async_pool_8())
-    reports.append(
-        _extract_httpx_hotspots(
-            ppr_pool8,
-            workload="async_concurrent_pool_8",
-            requests=pool_n,
-            total_wall_ms=wall_pool8,
+                base_quota, rem = divmod(pool_n, concurrency)
+                quotas = [
+                    base_quota + (1 if idx < rem else 0) for idx in range(concurrency)
+                ]
+
+                async def _worker(n_reqs: int) -> None:
+                    for _ in range(n_reqs):
+                        r = await aclient.get("/small", params=params)
+                        assert r.status_code == 200
+
+                gc.collect()
+                ppr = cProfile.Profile()
+                t0_p = time.perf_counter_ns()
+                ppr.enable()
+                async with anyio.create_task_group() as tg:
+                    for quota in quotas:
+                        if quota > 0:
+                            tg.start_soon(_worker, quota)
+                ppr.disable()
+                return ppr, (time.perf_counter_ns() - t0_p) / 1_000_000.0
+
+        ppr_pool8, wall_pool8 = asyncio.run(_profile_async_pool_8())
+        reports.append(
+            _extract_httpx_hotspots(
+                ppr_pool8,
+                workload="async_concurrent_pool_8",
+                requests=pool_n,
+                total_wall_ms=wall_pool8,
+                full_stack=full_stack,
+            )
         )
-    )
 
     # (d) Sync 2MiB streaming reads (plain & gzip)
     for label, path in (
         ("sync_stream_2mb_plain", "/large-plain"),
         ("sync_stream_2mb_gzip", "/large-gzip"),
     ):
+        if not _want(label):
+            continue
         with httpx.Client(
             base_url=server.base_url,
             limits=httpx.Limits(max_connections=1, max_keepalive_connections=1),
@@ -1120,12 +1206,14 @@ def _run_profiles(server: _LoopbackBenchServer, *, scale: float) -> list[Profile
                 warm.read()
             gc.collect()
             spr = cProfile.Profile()
+            chunks_count = 0
             t0_s = time.perf_counter_ns()
             spr.enable()
             for _ in range(stream_n):
                 with sclient.stream("GET", path) as resp:
                     total = 0
                     for chunk in resp.iter_bytes():
+                        chunks_count += 1
                         total += len(chunk)
                     assert total == LARGE_PAYLOAD_BYTES
             spr.disable()
@@ -1136,6 +1224,8 @@ def _run_profiles(server: _LoopbackBenchServer, *, scale: float) -> list[Profile
                 workload=label,
                 requests=stream_n,
                 total_wall_ms=wall_s,
+                full_stack=full_stack,
+                chunks_yielded=chunks_count,
             )
         )
 
@@ -1144,10 +1234,12 @@ def _run_profiles(server: _LoopbackBenchServer, *, scale: float) -> list[Profile
         ("async_stream_2mb_plain", "/large-plain"),
         ("async_stream_2mb_gzip", "/large-gzip"),
     ):
+        if not _want(label):
+            continue
 
         async def _profile_async_stream(
             target_path: str = path,
-        ) -> tuple[cProfile.Profile, float]:
+        ) -> tuple[cProfile.Profile, float, int]:
             async with httpx.AsyncClient(
                 base_url=server.base_url,
                 limits=httpx.Limits(max_connections=1, max_keepalive_connections=1),
@@ -1157,52 +1249,43 @@ def _run_profiles(server: _LoopbackBenchServer, *, scale: float) -> list[Profile
                     await warm.aread()
                 gc.collect()
                 gpr = cProfile.Profile()
+                chunks_count = 0
                 t0_g = time.perf_counter_ns()
                 gpr.enable()
                 for _ in range(stream_n):
                     async with aclient.stream("GET", target_path) as resp:
                         total = 0
                         async for chunk in resp.aiter_bytes():
+                            chunks_count += 1
                             total += len(chunk)
                         assert total == LARGE_PAYLOAD_BYTES
                 gpr.disable()
-                return gpr, (time.perf_counter_ns() - t0_g) / 1_000_000.0
+                return gpr, (time.perf_counter_ns() - t0_g) / 1_000_000.0, chunks_count
 
-        gpr_async, wall_async_stream = asyncio.run(_profile_async_stream())
+        gpr_async, wall_async_stream, async_chunks = asyncio.run(
+            _profile_async_stream()
+        )
         reports.append(
             _extract_httpx_hotspots(
                 gpr_async,
                 workload=label,
                 requests=stream_n,
                 total_wall_ms=wall_async_stream,
+                full_stack=full_stack,
+                chunks_yielded=async_chunks,
             )
         )
 
     # (f) Sync 256KiB multipart streaming uploads
-    fields, blob = _make_upload_fixtures()
-    upload_n = max(2, int(round(20 * scale)))
-    with httpx.Client(
-        base_url=server.base_url,
-        limits=httpx.Limits(max_connections=1, max_keepalive_connections=1),
-        trust_env=False,
-    ) as uclient:
-        uclient.post(
-            "/upload",
-            data=fields,
-            files={
-                "artifact": (
-                    "payload.bin",
-                    io.BytesIO(blob),
-                    "application/octet-stream",
-                )
-            },
-        )
-        gc.collect()
-        upr = cProfile.Profile()
-        t0_u = time.perf_counter_ns()
-        upr.enable()
-        for _ in range(upload_n):
-            ur = uclient.post(
+    if _want("sync_multipart_upload_256k"):
+        fields, blob = _make_upload_fixtures()
+        upload_n = max(2, int(round(20 * scale)))
+        with httpx.Client(
+            base_url=server.base_url,
+            limits=httpx.Limits(max_connections=1, max_keepalive_connections=1),
+            trust_env=False,
+        ) as uclient:
+            uclient.post(
                 "/upload",
                 data=fields,
                 files={
@@ -1213,17 +1296,34 @@ def _run_profiles(server: _LoopbackBenchServer, *, scale: float) -> list[Profile
                     )
                 },
             )
-            assert ur.status_code == 200
-        upr.disable()
-        wall_u = (time.perf_counter_ns() - t0_u) / 1_000_000.0
-    reports.append(
-        _extract_httpx_hotspots(
-            upr,
-            workload="sync_multipart_upload_256k",
-            requests=upload_n,
-            total_wall_ms=wall_u,
+            gc.collect()
+            upr = cProfile.Profile()
+            t0_u = time.perf_counter_ns()
+            upr.enable()
+            for _ in range(upload_n):
+                ur = uclient.post(
+                    "/upload",
+                    data=fields,
+                    files={
+                        "artifact": (
+                            "payload.bin",
+                            io.BytesIO(blob),
+                            "application/octet-stream",
+                        )
+                    },
+                )
+                assert ur.status_code == 200
+            upr.disable()
+            wall_u = (time.perf_counter_ns() - t0_u) / 1_000_000.0
+        reports.append(
+            _extract_httpx_hotspots(
+                upr,
+                workload="sync_multipart_upload_256k",
+                requests=upload_n,
+                total_wall_ms=wall_u,
+                full_stack=full_stack,
+            )
         )
-    )
 
     return reports
 
@@ -1236,13 +1336,17 @@ def format_profile_reports(
         f"(Python {metadata['python_version']}, httpx {metadata['httpx_version']})",
     ]
     for rep in reports:
+        chunks_suffix = ""
+        if rep.chunks_yielded is not None:
+            per_req = rep.chunks_yielded / rep.requests
+            chunks_suffix = f" | chunks={rep.chunks_yielded:,} ({per_req:.1f}/req)"
         lines.extend(
             [
                 "",
                 f"=== {rep.workload} ({rep.requests} reqs | "
                 f"wall={rep.total_wall_ms:.2f} ms | "
                 f"httpx self={rep.httpx_self_ms:.2f} ms "
-                f"[{rep.httpx_self_pct:.1f}%]) ===",
+                f"[{rep.httpx_self_pct:.1f}%]{chunks_suffix}) ===",
                 "-- Lifecycle Stage Breakdown (all cProfile self-time) --",
                 f"{'Stage':<26} {'Self(ms)':>10} {'Share(%)':>10} {'Calls':>12}",
                 "-" * 61,
@@ -1277,6 +1381,32 @@ def format_profile_reports(
                 f"{e.location:<58} {e.ncalls:>9,} "
                 f"{e.tottime_ms:>10.3f} {e.cumtime_ms:>10.3f}"
             )
+        if rep.top_full_cumtime:
+            lines.extend(
+                [
+                    "-- Top 20 Full-Stack Cumulative Time (ALL libs) --",
+                    f"{'Function':<62} {'Calls':>9} {'Self(ms)':>10} {'Cum(ms)':>10}",
+                    "-" * 95,
+                ]
+            )
+            for e in rep.top_full_cumtime:
+                lines.append(
+                    f"{e.location:<62} {e.ncalls:>9,} "
+                    f"{e.tottime_ms:>10.3f} {e.cumtime_ms:>10.3f}"
+                )
+        if rep.top_full_tottime:
+            lines.extend(
+                [
+                    "-- Top 20 Full-Stack Self Time (ALL libs) --",
+                    f"{'Function':<62} {'Calls':>9} {'Self(ms)':>10} {'Cum(ms)':>10}",
+                    "-" * 95,
+                ]
+            )
+            for e in rep.top_full_tottime:
+                lines.append(
+                    f"{e.location:<62} {e.ncalls:>9,} "
+                    f"{e.tottime_ms:>10.3f} {e.cumtime_ms:>10.3f}"
+                )
     return "\n".join(lines)
 
 
@@ -1311,7 +1441,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--profile",
         action="store_true",
-        help="Run cProfile + pstats Top-15 httpx/ hotspot profiler.",
+        help="Run cProfile lifecycle-stage and Top-15 httpx/ hotspot profiler.",
+    )
+    parser.add_argument(
+        "--full-stack",
+        action="store_true",
+        help="With --profile, also include Top-20 full-stack frames across ALL libs.",
     )
     parser.add_argument(
         "--json",
@@ -1343,7 +1478,12 @@ def main(argv: list[str] | None = None) -> int:
         }
 
         if args.profile:
-            reports = _run_profiles(server, scale=args.scale)
+            reports = _run_profiles(
+                server,
+                scale=args.scale,
+                full_stack=args.full_stack,
+                name_filter=args.filter,
+            )
             if args.as_json:
                 print(
                     json.dumps(

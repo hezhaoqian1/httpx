@@ -113,7 +113,7 @@ class _ClosableAsyncIterStream:
         self.closed = False
 
     def __aiter__(self) -> _ClosableAsyncIterStream:
-        return self
+        return self  # pragma: no cover
 
     async def __anext__(self) -> bytes:
         raise AssertionError("not consumed on zero-read 413")  # pragma: no cover

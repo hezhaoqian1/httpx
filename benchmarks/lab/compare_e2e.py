@@ -174,11 +174,86 @@ def compare_profiles(
     return "\n".join(lines)
 
 
+def compare_competitors(
+    before: dict[str, typing.Any],
+    after: dict[str, typing.Any],
+    *,
+    title: str | None = None,
+) -> str:
+    b_list: list[dict[str, typing.Any]] = list(before["comparisons"])
+    a_map: dict[str, dict[str, typing.Any]] = {
+        str(item["scenario"]): item for item in after["comparisons"]
+    }
+
+    b_meta = before.get("metadata", {})
+    a_meta = after.get("metadata", {})
+    heading = title or "HTTPX vs Competitors Before/After Comparison"
+    lines = [
+        f"## {heading}",
+        "",
+        (
+            f"- **Before**: Python {b_meta.get('python_version', '?')}, "
+            f"httpx {b_meta.get('httpx_version', '?')}, "
+            f"requests {b_meta.get('requests_version', '?')}, "
+            f"aiohttp {b_meta.get('aiohttp_version', '?')} "
+            f"(rounds={b_meta.get('rounds', '?')}, scale={b_meta.get('scale', '?')})"
+        ),
+        (
+            f"- **After**: Python {a_meta.get('python_version', '?')}, "
+            f"httpx {a_meta.get('httpx_version', '?')}, "
+            f"requests {a_meta.get('requests_version', '?')}, "
+            f"aiohttp {a_meta.get('aiohttp_version', '?')} "
+            f"(rounds={a_meta.get('rounds', '?')}, scale={a_meta.get('scale', '?')})"
+        ),
+        "",
+        (
+            "| Scenario | Competitor | httpx Before -> After (us/req / Delta %) | "
+            "Comp (us/req) | Ratio Before -> After |"
+        ),
+        "|---|---|---:|---:|---:|",
+    ]
+
+    for b_item in b_list:
+        scenario = str(b_item["scenario"])
+        a_item = a_map.get(scenario)
+        if a_item is None:
+            continue
+        competitor = str(b_item["competitor"])
+        b_us = float(b_item["httpx"]["median_us"])
+        a_us = float(a_item["httpx"]["median_us"])
+        delta = _fmt_delta_pct(b_us, a_us)
+
+        b_other = b_item.get("other")
+        a_other = a_item.get("other")
+        if b_other is not None and a_other is not None:
+            comp_col = (
+                f"{float(b_other['median_us']):,.1f} -> "
+                f"{float(a_other['median_us']):,.1f}"
+            )
+        else:
+            comp_col = "-"
+
+        b_ratio = b_item.get("latency_ratio")
+        a_ratio = a_item.get("latency_ratio")
+        if b_ratio is not None and a_ratio is not None:
+            ratio_col = f"{float(b_ratio):.2f}x -> **{float(a_ratio):.2f}x**"
+        else:
+            ratio_col = "-"
+
+        lines.append(
+            f"| `{scenario}` | `{competitor}` | "
+            f"{b_us:,.1f} -> {a_us:,.1f} ({delta}) | {comp_col} | {ratio_col} |"
+        )
+
+    return "\n".join(lines)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
             "Compare baseline and after JSON snapshots produced by "
-            "bench_e2e_loopback.py (--json or --profile --json)."
+            "bench_e2e_loopback.py (--json / --profile --json) or "
+            "bench_vs_competitors.py (--json)."
         )
     )
     parser.add_argument(
@@ -208,10 +283,13 @@ def main(argv: list[str] | None = None) -> int:
     if "profiles" in before and "profiles" in after:
         print(compare_profiles(before, after, title=args.title))
         return 0
+    if "comparisons" in before and "comparisons" in after:
+        print(compare_competitors(before, after, title=args.title))
+        return 0
 
     parser.error(
-        "Inputs must both contain 'benchmarks' (from --json) or both contain "
-        "'profiles' (from --profile --json)."
+        "Inputs must both contain 'benchmarks', both contain 'profiles', "
+        "or both contain 'comparisons'."
     )
 
 

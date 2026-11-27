@@ -416,10 +416,12 @@ class BaseClient:
         Merge a cookies argument together with any cookies on the client,
         to create the cookies used for the outgoing request.
         """
-        if cookies or self.cookies:
+        if cookies:
             merged_cookies = Cookies(self.cookies)
             merged_cookies.update(cookies)
             return merged_cookies
+        if self.cookies:
+            return self.cookies
         return cookies
 
     def _merge_headers(self, headers: HeaderTypes | None = None) -> HeaderTypes | None:
@@ -428,7 +430,8 @@ class BaseClient:
         to create the headers used for the outgoing request.
         """
         merged_headers = Headers(self.headers)
-        merged_headers.update(headers)
+        if headers is not None:
+            merged_headers.update(headers)
         return merged_headers
 
     def _merge_queryparams(
@@ -482,7 +485,7 @@ class BaseClient:
         url = self._redirect_url(request, response)
         headers = self._redirect_headers(request, url, method)
         stream = self._redirect_stream(request, method)
-        cookies = Cookies(self.cookies)
+        cookies = self.cookies if self.cookies else None
         return Request(
             method=method,
             url=url,

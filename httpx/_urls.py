@@ -5,6 +5,7 @@ from urllib.parse import parse_qs, unquote, urlencode
 
 import idna
 
+from ._exceptions import InvalidURL
 from ._types import QueryParamTypes
 from ._urlparse import urlparse
 from ._utils import primitive_value_to_str
@@ -372,7 +373,16 @@ class URL:
         return hash(str(self))
 
     def __eq__(self, other: typing.Any) -> bool:
-        return isinstance(other, (URL, str)) and str(self) == str(URL(other))
+        if isinstance(other, URL):
+            return self._uri_reference == other._uri_reference
+        if isinstance(other, str):
+            if str(self._uri_reference) == other:
+                return True
+            try:
+                return self._uri_reference == URL(other)._uri_reference
+            except InvalidURL:
+                return False
+        return False
 
     def __str__(self) -> str:
         return str(self._uri_reference)

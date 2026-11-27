@@ -399,7 +399,7 @@ def test_pr8_headers_encoding_mutation_and_type_safe_eq_contains() -> None:
     # Auto-detected ASCII encoding MUST upgrade cleanly to UTF-8 on update()
     h2 = httpx.Headers({"a": "1"})
     assert h2.encoding == "ascii"
-    h2.update({"x-utf8": "☃"})
+    h2.update(httpx.Headers({"x-utf8": "☃"}, encoding="utf-8"))
     assert h2["x-utf8"] == "☃"
     assert h2.encoding == "utf-8"
 

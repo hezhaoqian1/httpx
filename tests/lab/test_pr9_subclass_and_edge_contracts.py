@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gzip
 import typing
 from http.cookiejar import CookieJar
 
@@ -363,3 +364,87 @@ def test_contract_chunkers_and_line_decoder_exact_edges() -> None:
     assert ld_lone_cr.decode("\r") == []
     assert ld_lone_cr.flush() == [""]
     assert ld_lone_cr.flush() == []
+
+
+# ---------------------------------------------------------------------------
+# 6. PR-9 v2 Red-Team Regressions: ASCII update, UTF-16 gzip/cookie & empty jar
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_contract_pr9_v2_utf16_headers_ascii_update_and_empty_jar() -> None:
+    # 1. Default non-explicit Headers enforces strict ASCII on update(dict)
+    with pytest.raises(UnicodeEncodeError):
+        httpx.Headers().update({"X-Foo": "café"})
+
+    # 2. UTF-16 Content-Encoding: gzip decompresses cleanly on read() & aread()
+    plain = b"utf16-gzip-payload-0123456789"
+    gz_body = gzip.compress(plain)
+    gz_headers = httpx.Headers([("Content-Encoding", "gzip")], encoding="utf-16")
+
+    r_sync = httpx.Response(
+        200, headers=gz_headers, stream=_SyncChunks([gz_body[:10], gz_body[10:]])
+    )
+    assert r_sync.read() == plain
+
+    r_async = httpx.Response(
+        200, headers=gz_headers, stream=_AsyncChunks([gz_body[:10], gz_body[10:]])
+    )
+    assert await r_async.aread() == plain
+
+    # 3. UTF-16 Set-Cookie extraction & Response(200).cookies without request
+    cookie_headers = httpx.Headers(
+        [("Set-Cookie", "sid=abc; Path=/")], encoding="utf-16"
+    )
+    req = httpx.Request("GET", "https://utf16.test/login")
+    resp_cookie = httpx.Response(200, headers=cookie_headers, request=req)
+    jar = httpx.Cookies()
+    jar.extract_cookies(resp_cookie)
+    assert jar.get("sid") == "abc"
+
+    with pytest.raises(RuntimeError):
+        _ = httpx.Response(200).cookies
+
+    # 4. Empty default CookieJar set_cookie_header fast-path
+    empty_req = httpx.Request("GET", "https://example.com/")
+    httpx.Cookies().set_cookie_header(empty_req)
+    assert "cookie" not in empty_req.headers
+
+
+def test_contract_pr9_v3_request_prepare_with_explicit_utf16_headers() -> None:
+    """Request._prepare MUST encode auto-headers with explicit UTF-16 Headers."""
+    h16 = httpx.Headers([("X-Tag", "val")], encoding="utf-16")
+
+    # 1. GET with UTF-16 headers
+    req_get = httpx.Request("GET", "https://example.com/", headers=h16)
+    assert req_get.headers["host"] == "example.com"
+    assert req_get.headers["x-tag"] == "val"
+    assert dict(req_get.headers)["host"] == "example.com"
+    assert "example.com" in repr(req_get.headers)
+
+    # 2. Empty POST with UTF-16 headers
+    req_post_empty = httpx.Request("POST", "https://example.com/", headers=h16)
+    assert req_post_empty.headers["content-length"] == "0"
+    assert req_post_empty.headers["host"] == "example.com"
+
+    # 3. Streaming POST with UTF-16 headers (with and without explicit Content-Length)
+    req_post_stream = httpx.Request(
+        "POST",
+        "https://example.com/",
+        headers=h16,
+        content=iter([b"hello"]),
+    )
+    assert req_post_stream.headers["transfer-encoding"] == "chunked"
+
+    req_post_cl = httpx.Request(
+        "POST",
+        "https://example.com/",
+        headers=httpx.Headers([("Content-Length", "5")], encoding="utf-16"),
+        content=iter([b"hello"]),
+    )
+    assert "transfer-encoding" not in req_post_cl.headers
+    assert req_post_cl.headers["content-length"] == "5"
+
+    # 4. Caller UTF-16 Headers MUST remain unmutated
+    assert "host" not in h16
+    assert h16["x-tag"] == "val"

@@ -53,6 +53,7 @@ from ._utils import to_bytes_or_str, to_str
 __all__ = ["Cookies", "Headers", "Request", "Response"]
 
 SENSITIVE_HEADERS = {"authorization", "proxy-authorization"}
+_ASCII_COMPATIBLE_ENCODINGS = frozenset({"ascii", "utf-8", "iso-8859-1", "latin-1"})
 
 _T = typing.TypeVar("_T")
 _SHIELDED_CLOSE_TIMEOUT: float = 1.0
@@ -186,16 +187,29 @@ class Headers(typing.MutableMapping[str, str]):
         headers: HeaderTypes | None = None,
         encoding: str | None = None,
     ) -> None:
-        self._list = []  # type: typing.List[typing.Tuple[bytes, bytes, bytes]]
+        if headers is None:
+            self._list: list[tuple[bytes, bytes, bytes]] = []
+            self._encoding = encoding
+            self._explicit_encoding = encoding is not None
+            return
 
         if isinstance(headers, Headers):
             self._list = list(headers._list)
-        elif isinstance(headers, Mapping):
+            if encoding is None:
+                self._encoding = headers._encoding
+                self._explicit_encoding = headers._explicit_encoding
+            else:
+                self._encoding = encoding
+                self._explicit_encoding = True
+            return
+
+        self._list = []
+        if isinstance(headers, Mapping):
             for k, v in headers.items():
                 bytes_key = _normalize_header_key(k, encoding)
                 bytes_value = _normalize_header_value(v, encoding)
                 self._list.append((bytes_key, bytes_key.lower(), bytes_value))
-        elif headers is not None:
+        else:
             for k, v in headers:
                 bytes_key = _normalize_header_key(k, encoding)
                 bytes_value = _normalize_header_value(v, encoding)
@@ -211,22 +225,21 @@ class Headers(typing.MutableMapping[str, str]):
         or iso-8859-1.
         """
         if self._encoding is None:
-            for encoding in ["ascii", "utf-8"]:
-                for key, value in self.raw:
+            if all(
+                raw_key.isascii() and value.isascii()
+                for raw_key, _, value in self._list
+            ):
+                self._encoding = "ascii"
+            else:
+                for raw_key, _, value in self._list:
                     try:
-                        key.decode(encoding)
-                        value.decode(encoding)
+                        raw_key.decode("utf-8")
+                        value.decode("utf-8")
                     except UnicodeDecodeError:
+                        self._encoding = "iso-8859-1"
                         break
                 else:
-                    # The else block runs if 'break' did not occur, meaning
-                    # all values fitted the encoding.
-                    self._encoding = encoding
-                    break
-            else:
-                # The ISO-8859-1 encoding covers all 256 code points in a byte,
-                # so will never raise decode errors.
-                self._encoding = "iso-8859-1"
+                    self._encoding = "utf-8"
         return self._encoding
 
     @encoding.setter
@@ -242,13 +255,15 @@ class Headers(typing.MutableMapping[str, str]):
         return [(raw_key, value) for raw_key, _, value in self._list]
 
     def keys(self) -> typing.KeysView[str]:
-        return {key.decode(self.encoding): None for _, key, value in self._list}.keys()
+        encoding = self.encoding
+        return {key.decode(encoding): None for _, key, _ in self._list}.keys()
 
     def values(self) -> typing.ValuesView[str]:
+        encoding = self.encoding
         values_dict: dict[str, str] = {}
         for _, key, value in self._list:
-            str_key = key.decode(self.encoding)
-            str_value = value.decode(self.encoding)
+            str_key = key.decode(encoding)
+            str_value = value.decode(encoding)
             if str_key in values_dict:
                 values_dict[str_key] += f", {str_value}"
             else:
@@ -260,10 +275,11 @@ class Headers(typing.MutableMapping[str, str]):
         Return `(key, value)` items of headers. Concatenate headers
         into a single comma separated value when a key occurs multiple times.
         """
+        encoding = self.encoding
         values_dict: dict[str, str] = {}
         for _, key, value in self._list:
-            str_key = key.decode(self.encoding)
-            str_value = value.decode(self.encoding)
+            str_key = key.decode(encoding)
+            str_value = value.decode(encoding)
             if str_key in values_dict:
                 values_dict[str_key] += f", {str_value}"
             else:
@@ -276,8 +292,9 @@ class Headers(typing.MutableMapping[str, str]):
         occurrences of the same key without concatenating into a single
         comma separated value.
         """
+        encoding = self.encoding
         return [
-            (key.decode(self.encoding), value.decode(self.encoding))
+            (key.decode(encoding), value.decode(encoding))
             for _, key, value in self._list
         ]
 
@@ -297,13 +314,23 @@ class Headers(typing.MutableMapping[str, str]):
         If `split_commas=True` is passed, then any comma separated header
         values are split into multiple return strings.
         """
-        get_header_key = key.lower().encode(self.encoding)
+        if key.isascii() and (
+            not self._explicit_encoding or self._encoding in _ASCII_COMPATIBLE_ENCODINGS
+        ):
+            get_header_key = key.lower().encode("ascii")
+        else:
+            get_header_key = key.lower().encode(self.encoding)
 
-        values = [
-            item_value.decode(self.encoding)
+        raw_values = [
+            item_value
             for _, item_key, item_value in self._list
-            if item_key.lower() == get_header_key
+            if item_key == get_header_key
         ]
+        if not raw_values:
+            return []
+
+        encoding = self.encoding
+        values = [item_value.decode(encoding) for item_value in raw_values]
 
         if not split_commas:
             return values
@@ -314,14 +341,14 @@ class Headers(typing.MutableMapping[str, str]):
         return split_values
 
     def update(self, headers: HeaderTypes | None = None) -> None:  # type: ignore
+        if not headers:
+            return
         if not isinstance(headers, Headers):
-            encoding = (
-                (self._encoding or "utf-8") if self._explicit_encoding else "utf-8"
-            )
+            encoding = self._encoding if self._explicit_encoding else None
             headers = Headers(headers, encoding=encoding)
-        for key in headers.keys():
-            if key in self:
-                self.pop(key)
+        update_keys = {key for _, key, _ in headers._list}
+        if self._list:
+            self._list = [item for item in self._list if item[1] not in update_keys]
         self._list.extend(headers._list)
         if not self._explicit_encoding:
             self._encoding = None
@@ -338,18 +365,35 @@ class Headers(typing.MutableMapping[str, str]):
         If there are multiple headers with the same key, then we concatenate
         them with commas. See: https://tools.ietf.org/html/rfc7230#section-3.2.2
         """
-        normalized_key = key.lower().encode(self.encoding)
+        ascii_compat = (
+            not self._explicit_encoding or self._encoding in _ASCII_COMPATIBLE_ENCODINGS
+        )
+        if key.isascii() and ascii_compat:
+            normalized_key = key.lower().encode("ascii")
+        else:
+            normalized_key = key.lower().encode(self.encoding)
 
-        items = [
-            header_value.decode(self.encoding)
-            for _, header_key, header_value in self._list
-            if header_key == normalized_key
-        ]
+        first_value: bytes | None = None
+        items: list[bytes] | None = None
+        for _, header_key, header_value in self._list:
+            if header_key == normalized_key:
+                if first_value is None:
+                    first_value = header_value
+                else:
+                    if items is None:
+                        items = [first_value]
+                    items.append(header_value)
 
-        if items:
-            return ", ".join(items)
+        if first_value is None:
+            raise KeyError(key)
 
-        raise KeyError(key)
+        if items is None:
+            if first_value.isascii() and ascii_compat:
+                return first_value.decode("ascii")
+            return first_value.decode(self.encoding)
+
+        encoding = self.encoding
+        return ", ".join(item.decode(encoding) for item in items)
 
     def __setitem__(self, key: str, value: str) -> None:
         """
@@ -383,12 +427,17 @@ class Headers(typing.MutableMapping[str, str]):
         """
         Remove the header `key`.
         """
-        del_key = key.lower().encode(self.encoding)
+        if key.isascii() and (
+            not self._explicit_encoding or self._encoding in _ASCII_COMPATIBLE_ENCODINGS
+        ):
+            del_key = key.lower().encode("ascii")
+        else:
+            del_key = key.lower().encode(self.encoding)
 
         pop_indexes = [
             idx
             for idx, (_, item_key, _) in enumerate(self._list)
-            if item_key.lower() == del_key
+            if item_key == del_key
         ]
 
         if not pop_indexes:
@@ -403,11 +452,19 @@ class Headers(typing.MutableMapping[str, str]):
     def __contains__(self, key: typing.Any) -> bool:
         if not isinstance(key, str):
             return False
-        try:
-            header_key = key.lower().encode(self.encoding)
-        except UnicodeEncodeError:
-            return False
-        return header_key in [key for _, key, _ in self._list]
+        if key.isascii() and (
+            not self._explicit_encoding or self._encoding in _ASCII_COMPATIBLE_ENCODINGS
+        ):
+            header_key = key.lower().encode("ascii")
+        else:
+            try:
+                header_key = key.lower().encode(self.encoding)
+            except UnicodeEncodeError:
+                return False
+        for _, item_key, _ in self._list:
+            if item_key == header_key:
+                return True
+        return False
 
     def __iter__(self) -> typing.Iterator[typing.Any]:
         return iter(self.keys())
@@ -465,26 +522,29 @@ class Request:
         self.extensions = {} if extensions is None else dict(extensions)
 
         if cookies:
-            Cookies(cookies).set_cookie_header(self)
+            cookie_jar = cookies if isinstance(cookies, Cookies) else Cookies(cookies)
+            cookie_jar.set_cookie_header(self)
 
         if stream is None:
-            content_type: str | None = self.headers.get("content-type")
+            boundary: bytes | None = None
+            if files:
+                content_type: str | None = self.headers.get("content-type")
+                if content_type:
+                    boundary = get_multipart_boundary_from_content_type(
+                        content_type=content_type.encode(self.headers.encoding)
+                    )
             headers, stream = encode_request(
                 content=content,
                 data=data,
                 files=files,
                 json=json,
-                boundary=get_multipart_boundary_from_content_type(
-                    content_type=content_type.encode(self.headers.encoding)
-                    if content_type
-                    else None
-                ),
+                boundary=boundary,
             )
             self._prepare(headers)
             self.stream = stream
             # Load the request body, except for streaming content.
             if isinstance(stream, ByteStream):
-                self.read()
+                self._content = stream._stream
         else:
             # There's an important distinction between `Request(content=...)`,
             # and `Request(stream=...)`.
@@ -503,25 +563,63 @@ class Request:
             self.stream = stream
 
     def _prepare(self, default_headers: dict[str, str]) -> None:
-        for key, value in default_headers.items():
-            # Ignore Transfer-Encoding if the Content-Length has been set explicitly.
-            if key.lower() == "transfer-encoding" and "Content-Length" in self.headers:
-                continue
-            self.headers.setdefault(key, value)
+        if (
+            not self.headers._explicit_encoding
+            or self.headers._encoding in _ASCII_COMPATIBLE_ENCODINGS
+        ):
+            existing_keys = {key for _, key, _ in self.headers._list}
 
-        auto_headers: list[tuple[bytes, bytes]] = []
+            if default_headers:
+                for key, value in default_headers.items():
+                    lower_key = key.lower().encode("ascii")
+                    # Ignore Transfer-Encoding if Content-Length is set explicitly.
+                    if (
+                        lower_key == b"transfer-encoding"
+                        and b"content-length" in existing_keys
+                    ):
+                        continue
+                    if lower_key not in existing_keys:
+                        raw_key = key.encode("ascii")
+                        raw_value = value.encode("utf-8")
+                        self.headers._list.append((raw_key, lower_key, raw_value))
+                        existing_keys.add(lower_key)
 
-        has_host = "Host" in self.headers
-        has_content_length = (
-            "Content-Length" in self.headers or "Transfer-Encoding" in self.headers
-        )
+            auto_headers: list[tuple[bytes, bytes, bytes]] = []
 
-        if not has_host and self.url.host:
-            auto_headers.append((b"Host", self.url.netloc))
-        if not has_content_length and self.method in ("POST", "PUT", "PATCH"):
-            auto_headers.append((b"Content-Length", b"0"))
+            if b"host" not in existing_keys and self.url.host:
+                auto_headers.append((b"Host", b"host", self.url.netloc))
+            if (
+                b"content-length" not in existing_keys
+                and b"transfer-encoding" not in existing_keys
+                and self.method in ("POST", "PUT", "PATCH")
+            ):
+                auto_headers.append((b"Content-Length", b"content-length", b"0"))
 
-        self.headers = Headers(auto_headers + self.headers.raw)
+            if auto_headers:
+                self.headers._list[:0] = auto_headers
+        else:
+            for key, value in default_headers.items():
+                if (
+                    key.lower() == "transfer-encoding"
+                    and "content-length" in self.headers
+                ):
+                    continue
+                self.headers.setdefault(key, value)
+
+            auto_str_headers: list[tuple[str, str]] = []
+            if "host" not in self.headers and self.url.host:
+                auto_str_headers.append(("Host", self.url.netloc.decode("ascii")))
+            if (
+                "content-length" not in self.headers
+                and "transfer-encoding" not in self.headers
+                and self.method in ("POST", "PUT", "PATCH")
+            ):
+                auto_str_headers.append(("Content-Length", "0"))
+
+            if auto_str_headers:
+                self.headers._list[:0] = Headers(
+                    auto_str_headers, encoding=self.headers.encoding
+                )._list
 
     @property
     def content(self) -> bytes:
@@ -768,6 +866,10 @@ class Response:
         content, depending on the Content-Encoding used in the response.
         """
         if not hasattr(self, "_decoder"):
+            if "content-encoding" not in self.headers:
+                self._decoder: ContentDecoder = IdentityDecoder()
+                return self._decoder
+
             decoders: list[ContentDecoder] = []
             values = self.headers.get_list("content-encoding", split_commas=True)
             for value in values:
@@ -956,7 +1058,39 @@ class Response:
         Read and return the response content.
         """
         if not hasattr(self, "_content"):
-            self._content = b"".join(self.iter_bytes())
+            if (
+                not self.is_stream_consumed
+                and not self.is_closed
+                and type(self).iter_bytes is Response.iter_bytes
+                and type(self).iter_raw is Response.iter_raw
+                and isinstance(self.stream, SyncByteStream)
+            ):
+                decoder = self._get_content_decoder()
+                self.is_stream_consumed = True
+                self._num_bytes_downloaded = 0
+                chunks: list[bytes] = []
+                try:
+                    with request_context(request=self._request):
+                        if isinstance(decoder, IdentityDecoder):
+                            for raw_stream_bytes in self.stream:
+                                self._num_bytes_downloaded += len(raw_stream_bytes)
+                                if raw_stream_bytes:
+                                    chunks.append(raw_stream_bytes)
+                        else:
+                            for raw_stream_bytes in self.stream:
+                                self._num_bytes_downloaded += len(raw_stream_bytes)
+                                if raw_stream_bytes:
+                                    decoded = decoder.decode(raw_stream_bytes)
+                                    if decoded:
+                                        chunks.append(decoded)
+                            flushed = decoder.flush()
+                            if flushed:
+                                chunks.append(flushed)  # pragma: no cover
+                finally:
+                    self.close()
+                self._content = chunks[0] if len(chunks) == 1 else b"".join(chunks)
+            else:
+                self._content = b"".join(self.iter_bytes())
         return self._content
 
     def iter_bytes(self, chunk_size: int | None = None) -> typing.Iterator[bytes]:
@@ -1060,7 +1194,39 @@ class Response:
         Read and return the response content.
         """
         if not hasattr(self, "_content"):
-            self._content = b"".join([part async for part in self.aiter_bytes()])
+            if (
+                not self.is_stream_consumed
+                and not self.is_closed
+                and type(self).aiter_bytes is Response.aiter_bytes
+                and type(self).aiter_raw is Response.aiter_raw
+                and isinstance(self.stream, AsyncByteStream)
+            ):
+                decoder = self._get_content_decoder()
+                self.is_stream_consumed = True
+                self._num_bytes_downloaded = 0
+                chunks: list[bytes] = []
+                try:
+                    with request_context(request=self._request):
+                        if isinstance(decoder, IdentityDecoder):
+                            async for raw_stream_bytes in self.stream:
+                                self._num_bytes_downloaded += len(raw_stream_bytes)
+                                if raw_stream_bytes:
+                                    chunks.append(raw_stream_bytes)
+                        else:
+                            async for raw_stream_bytes in self.stream:
+                                self._num_bytes_downloaded += len(raw_stream_bytes)
+                                if raw_stream_bytes:
+                                    decoded = decoder.decode(raw_stream_bytes)
+                                    if decoded:
+                                        chunks.append(decoded)
+                            flushed = decoder.flush()
+                            if flushed:
+                                chunks.append(flushed)  # pragma: no cover
+                finally:
+                    await self.aclose()
+                self._content = chunks[0] if len(chunks) == 1 else b"".join(chunks)
+            else:
+                self._content = b"".join([part async for part in self.aiter_bytes()])
         return self._content
 
     async def aiter_bytes(
@@ -1193,6 +1359,21 @@ class Cookies(typing.MutableMapping[str, str]):
         """
         Loads any cookies based on the response `Set-Cookie` headers.
         """
+        if (
+            type(self.jar) is CookieJar
+            and response._request is not None
+            and isinstance(response.headers, Headers)
+            and (
+                not response.headers._explicit_encoding
+                or response.headers._encoding in _ASCII_COMPATIBLE_ENCODINGS
+            )
+        ):
+            for _, key, _ in response.headers._list:
+                if key == b"set-cookie" or key == b"set-cookie2":
+                    break
+            else:
+                return
+
         urllib_response = self._CookieCompatResponse(response)
         urllib_request = self._CookieCompatRequest(response.request)
 
@@ -1202,6 +1383,9 @@ class Cookies(typing.MutableMapping[str, str]):
         """
         Sets an appropriate 'Cookie:' HTTP header on the `Request`.
         """
+        if type(self.jar) is CookieJar and len(self.jar) == 0:
+            return
+
         urllib_request = self._CookieCompatRequest(request)
         self.jar.add_cookie_header(urllib_request)
 

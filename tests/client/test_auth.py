@@ -770,3 +770,323 @@ def test_sync_auth() -> None:
 
     assert response.status_code == 200
     assert response.json() == {"auth": "sync-auth"}
+
+
+@pytest.mark.anyio
+async def test_digest_auth_origin_bound_challenge_caching() -> None:
+    """
+    Cached DigestAuth challenges must only be reused for the same canonical
+    origin (scheme, host, default-normalized port), never across hosts,
+    ports, or scheme downgrades.
+    """
+    seen: list[tuple[str, str | None]] = []
+    digest_app = DigestApp()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((str(request.url), request.headers.get("Authorization")))
+        if (
+            request.url.scheme == "https"
+            and request.url.host == "example.org"
+            and request.url.port is None
+        ):
+            return digest_app(request)
+        return httpx.Response(200, text="ok")
+
+    auth = httpx.DigestAuth(username="user", password="password123")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        r1 = await client.get("https://example.org/a", auth=auth)
+        r2 = await client.get("https://example.org:443/b", auth=auth)
+        r_cross_host = await client.get("https://evil.org/x", auth=auth)
+        r_downgrade = await client.get("http://example.org/x", auth=auth)
+        r_cross_port = await client.get("https://example.org:8443/x", auth=auth)
+
+    assert r1.status_code == 200 and len(r1.history) == 1
+    assert r2.status_code == 200 and len(r2.history) == 0
+    assert (
+        r_cross_host.status_code,
+        r_downgrade.status_code,
+        r_cross_port.status_code,
+    ) == (
+        200,
+        200,
+        200,
+    )
+    assert seen[-3] == ("https://evil.org/x", None)
+    assert seen[-2] == ("http://example.org/x", None)
+    assert seen[-1] == ("https://example.org:8443/x", None)
+
+
+@pytest.mark.anyio
+async def test_digest_auth_blocks_cross_origin_redirect_401() -> None:
+    """
+    A cross-origin redirect returning 401 Digest must not receive credentials
+    or overwrite DigestAuth cached challenge state.
+    """
+    seen: list[tuple[str, str | None]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((str(request.url), request.headers.get("Authorization")))
+        if request.url.host == "trusted.org":
+            if request.url.path == "/go":
+                return httpx.Response(
+                    302, headers={"Location": "https://evil.org/trap"}
+                )
+            return httpx.Response(200, text="ok")
+        return httpx.Response(
+            401,
+            headers={
+                "WWW-Authenticate": (
+                    'Digest realm="evil", nonce="evilnonce", qop="auth", algorithm=MD5'
+                )
+            },
+        )
+
+    auth = httpx.DigestAuth(username="user", password="password123")
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), follow_redirects=True
+    ) as client:
+        resp = await client.get("https://trusted.org/go", auth=auth)
+        next_resp = await client.get("https://trusted.org/next", auth=auth)
+
+    assert resp.status_code == 401
+    assert str(resp.url) == "https://evil.org/trap"
+    assert next_resp.status_code == 200
+    assert seen == [
+        ("https://trusted.org/go", None),
+        ("https://evil.org/trap", None),
+        ("https://trusted.org/next", None),
+    ]
+
+
+@pytest.mark.anyio
+async def test_digest_auth_same_origin_redirect_then_401() -> None:
+    """
+    Following a same-origin redirect into a 401 Digest challenge must retry
+    the redirected target URL with a matching digest uri parameter.
+    """
+    digest_app = DigestApp()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/go":
+            return httpx.Response(302, headers={"Location": "/protected"})
+        return digest_app(request)
+
+    auth = httpx.DigestAuth(username="user", password="password123")
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), follow_redirects=True
+    ) as client:
+        response = await client.get("https://example.org/go", auth=auth)
+
+    assert response.status_code == 200
+    assert str(response.url) == "https://example.org/protected"
+    assert 'uri="/protected"' in response.request.headers["Authorization"]
+
+
+@pytest.mark.parametrize(
+    "auth_header",
+    [
+        b"Digest garbage_no_equals",
+        b"Digest realm=, nonce=abc",
+        b'Digest =bad, realm="r", nonce="n"',
+        b'Digest realm="r"extra, nonce="n"',
+        b'Digest realm="r", nonce="n", algorithm=UNKNOWN',
+        b'Digest realm="r", nonce="n", algorithm=SHA-512-256',
+        b'Digest realm="r\r\nX-Injected: 1", nonce="n"',
+        b'Digest realm="r", nonce="n\x00bad"',
+        b'Digest realm="caf\xc3\xa9", nonce="n", qop="auth"',
+        b'Digest realm="caf\xe9", nonce="n", qop="auth"',
+    ],
+)
+def test_digest_auth_malformed_challenges_raise_protocol_error_without_poisoning(
+    auth_header: bytes,
+) -> None:
+    digest_app = DigestApp()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/bad":
+            return httpx.Response(401, headers=[(b"WWW-Authenticate", auth_header)])
+        return digest_app(request)
+
+    auth = httpx.DigestAuth(username="user", password="password123")
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(httpx.ProtocolError):
+            client.get("https://example.org/bad", auth=auth)
+        ok = client.get("https://example.org/ok", auth=auth)
+
+    assert ok.status_code == 200
+
+
+@pytest.mark.parametrize(
+    "www_authenticate_headers",
+    [
+        [
+            (
+                "WWW-Authenticate",
+                'Digest REALM="httpx@example.org", NONCE="abc", '
+                'QOP="auth", ALGORITHM=SHA-256',
+            )
+        ],
+        [
+            (
+                "WWW-Authenticate",
+                'Basic realm="ignored", Digest realm="httpx@example.org", '
+                'nonce="abc", qop="auth", algorithm=SHA-256',
+            )
+        ],
+        [
+            (
+                "WWW-Authenticate",
+                'Basic realm="a", charset="UTF-8", Digest realm="httpx@example.org", '
+                'nonce="abc", qop="auth", algorithm=SHA-256',
+            )
+        ],
+        [
+            (
+                "WWW-Authenticate",
+                ', Digest realm="httpx@example.org", , nonce="abc", '
+                'qop="auth", algorithm=SHA-256,   ',
+            )
+        ],
+        [
+            (
+                "WWW-Authenticate",
+                'Digest realm="httpx@example.org", nonce="abc", '
+                'qop="auth", algorithm=SHA-256, Basic realm="o"',
+            )
+        ],
+        [
+            (
+                "WWW-Authenticate",
+                'Digest realm="httpx@example.org", nonce="abc", '
+                'qop="auth", algorithm=SHA-256, Bearer /abc123==',
+            )
+        ],
+        [
+            ("WWW-Authenticate", 'Basic realm="ignored"'),
+            (
+                "WWW-Authenticate",
+                'Digest realm="httpx@example.org", nonce="abc", '
+                'qop="auth", algorithm=SHA-256',
+            ),
+        ],
+    ],
+)
+def test_digest_auth_rfc9110_challenge_parsing(
+    www_authenticate_headers: list[tuple[str, str]],
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "Authorization" in request.headers:
+            return httpx.Response(200, text=request.headers["Authorization"])
+        return httpx.Response(401, headers=www_authenticate_headers)
+
+    auth = httpx.DigestAuth(username="user", password="password123")
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        response = client.get("https://example.org/resource", auth=auth)
+
+    assert response.status_code == 200
+    assert response.text.startswith("Digest ")
+    assert 'realm="httpx@example.org"' in response.text
+    assert 'nonce="abc"' in response.text
+
+
+@pytest.mark.parametrize("header", ["   ", "=bad", 'Basic realm="unclosed'])
+def test_digest_auth_ignores_non_digest_or_blank_challenges(header: str) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(401, headers={"WWW-Authenticate": header})
+
+    auth = httpx.DigestAuth(username="user", password="password123")
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        response = client.get("https://example.org/", auth=auth)
+
+    assert response.status_code == 401
+
+
+def test_digest_auth_escapes_quoted_strings_in_authorization_header() -> None:
+    captured: list[str] = []
+    wire_realm = r"realm\"with\\slash"
+    wire_opaque = r"val\"with\\chars\", username=\"admin"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        auth_hdr = request.headers.get("Authorization")
+        if auth_hdr is not None:
+            captured.append(auth_hdr)
+            return httpx.Response(200)
+        return httpx.Response(
+            401,
+            headers={
+                "WWW-Authenticate": (
+                    f'Digest realm="{wire_realm}", nonce="n1", '
+                    f'opaque="{wire_opaque}", qop="auth", algorithm=SHA-256'
+                )
+            },
+        )
+
+    auth = httpx.DigestAuth(username="alice", password="secret")
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        response = client.get("https://example.org/item", auth=auth)
+
+    assert response.status_code == 200
+    assert len(captured) == 1
+    assert f'realm="{wire_realm}"' in captured[0]
+    assert f'opaque="{wire_opaque}"' in captured[0]
+
+
+def test_digest_auth_401_set_cookie_merges_without_dropping_existing_cookies() -> None:
+    seen_cookies: list[str | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_cookies.append(request.headers.get("Cookie"))
+        if "Authorization" in request.headers:
+            return httpx.Response(200)
+        return httpx.Response(
+            401,
+            headers=[
+                ("WWW-Authenticate", 'Digest realm="r", nonce="n", qop="auth"'),
+                ("Set-Cookie", "sess=2; Path=/"),
+                ("Set-Cookie", "ignored=1; Secure"),
+                ("Set-Cookie", "other=1; Path=/other"),
+            ],
+        )
+
+    auth = httpx.DigestAuth(username="alice", password="secret")
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        response = client.get(
+            "http://example.org/app",
+            headers={"Cookie": "sid=app_val; sid=root_val"},
+            auth=auth,
+        )
+
+    assert response.status_code == 200
+    assert seen_cookies == [
+        "sid=app_val; sid=root_val",
+        "sid=app_val; sid=root_val; sess=2",
+    ]
+
+
+def test_digest_auth_401_non_applicable_set_cookie_leaves_existing_cookie_intact() -> (
+    None
+):
+    seen_cookies: list[str | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_cookies.append(request.headers.get("Cookie"))
+        if "Authorization" in request.headers:
+            return httpx.Response(200)
+        return httpx.Response(
+            401,
+            headers=[
+                ("WWW-Authenticate", 'Digest realm="r", nonce="n", qop="auth"'),
+                ("Set-Cookie", "secure_only=1; Secure"),
+            ],
+        )
+
+    auth = httpx.DigestAuth(username="alice", password="secret")
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        response = client.get(
+            "http://example.org/app",
+            headers={"Cookie": "pre=1"},
+            auth=auth,
+        )
+
+    assert response.status_code == 200
+    assert seen_cookies == ["pre=1", "pre=1"]

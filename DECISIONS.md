@@ -69,6 +69,23 @@ User engineering & git directives (synced to all 3 persistent subagents):
    - After EVERY commit on `ai-lab/httpx-hardening`, Director runs `git push github ai-lab/httpx-hardening` (target fork: `hezhaoqian1/httpx`).
    - **STRICTLY FORBIDDEN**: NEVER `--force` push, and NEVER push anything to `origin` (`encode/httpx`).
 
+## 2026-11-27 18:09 (+08:00) — Phase 3 Real-Socket Lifecycle Profiling, Before/After Optimization Discipline & Severity-Sorted `UPSTREAM_CANDIDATES.md`
+User directives (synced to all 3 persistent subagents):
+1. **Evidence-Driven Real-Socket Request Lifecycle Profiling**:
+   - Use our real `127.0.0.1:0` loopback `h11` benchmark + `cProfile` profiler to measure exact per-request time breakdown across all 3 core scenarios (**small keep-alive requests**, **concurrent requests (`pool=8`)**, and **large streaming responses**, plus multipart uploads), isolating:
+     - URL parsing (`_urlparse` / `_urls`)
+     - Headers & Cookies construction/merging (`_models` / `_client`)
+     - Connection pool lookup (`httpcore` pool / `_transports/default`)
+     - `h11` framing/encoding/decoding (`h11` / `httpcore` HTTP/1.1)
+     - Response reading & streaming decoding (`Response` / `_decoders`)
+2. **Strict Before/After Verification & 100% Compatibility**:
+   - Optimize the heaviest verified bottlenecks one clean PR at a time; every optimization MUST include real-socket before/after loopback benchmarks + zero behavioral or API compatibility regressions + 100% test coverage + `reviewer-agent` `APPROVE`.
+3. **Severity-Sorted `UPSTREAM_CANDIDATES.md`**:
+   - Reorganize and format `UPSTREAM_CANDIDATES.md` cleanly sorted by severity (`CRITICAL` -> `HIGH` -> `MEDIUM`) with an executive summary table for direct upstream PR submission.
+4. **GitHub Fork Push After Every Commit**:
+   - Continue fast-forward `git push github ai-lab/httpx-hardening` after every single commit (never `--force`, never push to `origin`).
+
+
 
 
 

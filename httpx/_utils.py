@@ -11,6 +11,8 @@ from ._types import PrimitiveData
 if typing.TYPE_CHECKING:  # pragma: no cover
     from ._urls import URL
 
+_DEFAULT_PORTS = {"ftp": 21, "http": 80, "https": 443, "ws": 80, "wss": 443}
+
 
 def primitive_value_to_str(value: PrimitiveData) -> str:
     """
@@ -64,12 +66,18 @@ def get_environment_proxies() -> dict[str, str | None]:
             #   NO_PROXY=example.com,::1,localhost,192.168.0.0/16
             if "://" in hostname:
                 mounts[hostname] = None
+            elif hostname.startswith("["):
+                mounts[f"all://{hostname}"] = None
             elif is_ipv4_hostname(hostname):
                 mounts[f"all://{hostname}"] = None
             elif is_ipv6_hostname(hostname):
-                mounts[f"all://[{hostname}]"] = None
-            elif hostname.lower() == "localhost":
-                mounts[f"all://{hostname}"] = None
+                if "/" in hostname:
+                    ip, prefix = hostname.split("/", 1)
+                    mounts[f"all://[{ip}]/{prefix}"] = None
+                else:
+                    mounts[f"all://[{hostname}]"] = None
+            elif _is_localhost_hostname(hostname):
+                mounts[f"all://{hostname.lower()}"] = None
             else:
                 mounts[f"all://*{hostname}"] = None
 
@@ -174,8 +182,14 @@ class URLPattern:
         self.scheme = "" if url.scheme == "all" else url.scheme
         self.host = "" if url.host == "*" else url.host
         self.port = url.port
+        if self.port is None and url.scheme in _DEFAULT_PORTS and "://" in pattern:
+            self.port = URL(f"all://{pattern.split('://', 1)[1]}").port
+        self._ip: ipaddress.IPv4Address | ipaddress.IPv6Address | None = None
+        self._network: ipaddress.IPv4Network | ipaddress.IPv6Network | None = None
+        self.host_regex: typing.Pattern[str] | None = None
+
         if not url.host or url.host == "*":
-            self.host_regex: typing.Pattern[str] | None = None
+            pass
         elif url.host.startswith("*."):
             # *.example.com should match "www.example.com", but not "example.com"
             domain = re.escape(url.host[2:])
@@ -185,36 +199,78 @@ class URLPattern:
             domain = re.escape(url.host[1:])
             self.host_regex = re.compile(f"^(.+\\.)?{domain}$")
         else:
-            # example.com should match "example.com" but not "www.example.com"
-            domain = re.escape(url.host)
-            self.host_regex = re.compile(f"^{domain}$")
+            try:
+                ip = ipaddress.ip_address(url.host)
+            except ValueError:
+                # example.com should match "example.com" but not "www.example.com"
+                domain = re.escape(url.host)
+                self.host_regex = re.compile(f"^{domain}$")
+            else:
+                if (
+                    len(url.path) > 1
+                    and url.path.startswith("/")
+                    and url.path[1:].isascii()
+                    and url.path[1:].isdigit()
+                ):
+                    self._network = ipaddress.ip_network(
+                        f"{url.host}{url.path}", strict=False
+                    )
+                else:
+                    self._ip = ip
 
     def matches(self, other: URL) -> bool:
         if self.scheme and self.scheme != other.scheme:
             return False
-        if (
+        if self._network is not None or self._ip is not None:
+            try:
+                other_ip = ipaddress.ip_address(other.host)
+            except ValueError:
+                return False
+            if self._network is not None:
+                if other_ip not in self._network:
+                    return False
+            elif other_ip != self._ip:
+                return False
+        elif (
             self.host
             and self.host_regex is not None
             and not self.host_regex.match(other.host)
         ):
             return False
-        if self.port is not None and self.port != other.port:
-            return False
+        if self.port is not None:
+            other_port = (
+                other.port
+                if other.port is not None
+                else _DEFAULT_PORTS.get(other.scheme)
+            )
+            if self.port != other_port:
+                return False
         return True
 
     @property
-    def priority(self) -> tuple[int, int, int]:
+    def priority(self) -> tuple[int, int, int, int]:
         """
         The priority allows URLPattern instances to be sortable, so that
         we can match from most specific to least specific.
         """
         # URLs with a port should take priority over URLs without a port.
         port_priority = 0 if self.port is not None else 1
-        # Longer hostnames should match first.
-        host_priority = -len(self.host)
+        # Exact hosts/IPs outrank wildcards/CIDR ranges, which outrank catch-all.
+        if not self.host:
+            host_tier = 2
+            specificity = 0
+        elif self._network is not None:
+            host_tier = 1
+            specificity = -self._network.prefixlen
+        elif self.host.startswith("*"):
+            host_tier = 1
+            specificity = -len(self.host.lstrip("*"))
+        else:
+            host_tier = 0
+            specificity = -len(self.host)
         # Longer schemes should match first.
         scheme_priority = -len(self.scheme)
-        return (port_priority, host_priority, scheme_priority)
+        return (port_priority, host_tier, specificity, scheme_priority)
 
     def __hash__(self) -> int:
         return hash(self.pattern)
@@ -226,9 +282,21 @@ class URLPattern:
         return isinstance(other, URLPattern) and self.pattern == other.pattern
 
 
+def _is_localhost_hostname(hostname: str) -> bool:
+    host, sep, port = hostname.partition(":")
+    if host.lower() != "localhost":
+        return False
+    return not sep or (port.isascii() and port.isdigit())
+
+
 def is_ipv4_hostname(hostname: str) -> bool:
+    host = hostname.split("/", 1)[0]
+    if "/" not in hostname and ":" in hostname:
+        candidate, port = hostname.rsplit(":", 1)
+        if port.isascii() and port.isdigit():
+            host = candidate
     try:
-        ipaddress.IPv4Address(hostname.split("/")[0])
+        ipaddress.IPv4Address(host)
     except Exception:
         return False
     return True

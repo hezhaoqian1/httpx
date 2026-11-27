@@ -51,6 +51,26 @@ Explicit user authorization & roadmap ordering (synced to all 3 persistent subag
    - **#2**: Sync & Async stream/connection/mount cleanup leaks on exceptions & cancellation (**PR-7 / RISK-3 & RISK-5**) + `Multipart` CRLF (**PR-3 / RISK-4**, already underway in `_multipart.py`).
    - **#3 (Later)**: Large-response throughput & hot-path performance optimizations (`Headers`/`Cookies`/`URL`/`Multipart`/`ByteChunker`).
 
+## 2026-11-27 17:09 (+08:00) — Cancellation/Pool-Soak Rigor, Real Loopback E2E Benchmarks & Upstream PR Candidates
+User guidance synced to all 3 persistent subagents:
+1. **Cancellation, Timeout, Early-Close & Multi-Thousand-Iteration Pool Soak (`asyncio` + `trio` + Sync)**:
+   - For RISK-3/5 stream & connection leaks, explicitly test mid-request cancellation, mid-stream cancellation, timeouts, and early client close across BOTH `asyncio` and `trio` (and sync `Client`), PLUS a multi-thousand-iteration soak test (`>= 2,000` cycles with tight `max_connections`) verifying connection-pool entries and real loopback open socket counts return strictly to `0`.
+2. **Real Local Loopback Socket Benchmarks for Phase 3 (`benchmarks/lab/bench_e2e_loopback.py`)**:
+   - Do NOT rely solely on `MockTransport` micro-benchmarks when entering Phase 3 performance work. Spin up a minimal in-process `127.0.0.1:0` loopback HTTP/1.1 server (`h11` / stdlib `http.server`, auto-closed in `finally:` so zero background servers persist) and measure real-socket keep-alive small-request latency/RPS, concurrent async throughput, and large streaming response throughput, then profile real hotspots before optimizing.
+3. **Upstream PR Catalogue (`UPSTREAM_CANDIDATES.md`)**:
+   - Maintain root `UPSTREAM_CANDIDATES.md` documenting each upstream-ready security/reliability fix with Problem, Exact `file:line`, Minimal Reproducer, Fix Summary, and Backwards-Compatibility Notes.
+
+## 2026-11-27 17:39 (+08:00) — Bounded Cancellation Shielding & GitHub Fork Push Policy
+User engineering & git directives (synced to all 3 persistent subagents):
+1. **Bounded Shielded Teardown (NEVER Unbounded `CancelScope(shield=True)`)**:
+   - Any shielded cleanup (`Response.aclose()`, `AsyncClient` teardown, `ASGITransport` cleanup) MUST enforce a short bounded timeout (e.g. `anyio.move_on_after(_SHIELDED_CLOSE_TIMEOUT, shield=True)`) so a stuck network close can NEVER deadlock user cancellation or timeouts.
+   - Add dedicated **`asyncio` + `trio`** tests proving: (a) when a real loopback server intentionally stalls without responding and the client cancels mid-request, cancellation returns within a predictable short bound AND the dirty connection is discarded (NEVER returned to the keep-alive pool); (b) when a misbehaving stream/transport `aclose()` hangs forever, bounded shielding guarantees cancellation returns promptly instead of hanging.
+2. **Fork Push Policy (`github` Remote ONLY)**:
+   - After EVERY commit on `ai-lab/httpx-hardening`, Director runs `git push github ai-lab/httpx-hardening` (target fork: `hezhaoqian1/httpx`).
+   - **STRICTLY FORBIDDEN**: NEVER `--force` push, and NEVER push anything to `origin` (`encode/httpx`).
+
+
+
 
 
 

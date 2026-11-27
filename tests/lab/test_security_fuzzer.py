@@ -873,15 +873,7 @@ def test_fuzz_digest_auth_hostile_www_authenticate_challenges() -> None:
             try:
                 resp = client.get("https://digest.example.test/fuzz")
                 assert resp.status_code in (200, 401)
-            except (
-                httpx.ProtocolError,
-                # TODO(PR-2): Remove ValueError/IndexError/KeyError once DigestAuth
-                # parser hardening wraps all malformed challenges in ProtocolError.
-                ValueError,
-                IndexError,
-                KeyError,
-                NotImplementedError,
-            ):
+            except (httpx.ProtocolError, NotImplementedError):
                 pass
         assert tracker.leaked == 0, f"Stream leaked on WWW-Authenticate={header_val!r}"
 

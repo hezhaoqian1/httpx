@@ -1274,19 +1274,17 @@ async def test_parity_redirect_then_digest_challenge() -> None:
                 chunks=[b"redir"],
             )
         auth_val = headers_dict.get("authorization", "")
-        # TODO(PR-2): DigestAuth currently re-submits the original /entry request with
-        # Digest computed for /entry; update if PR-2 changes redirect+auth URI handling.
         if _verify_digest_auth(
             auth_val,
             method=req.method,
-            uri="/entry",
+            uri="/protected",
             username="bob",
             password="pw",
             realm=realm,
             nonce=nonce,
             algorithm="MD5",
         ):
-            return RouteResponse(status_code=200, chunks=[b"unlocked-via-entry"])
+            return RouteResponse(status_code=200, chunks=[b"unlocked"])
         return RouteResponse(
             status_code=401,
             headers=[
@@ -1323,7 +1321,7 @@ async def test_parity_redirect_then_digest_challenge() -> None:
     )
     _assert_parity(sync_snap, async_snap)
     assert sync_snap.status_code == 200
-    assert sync_snap.streams_created == sync_snap.streams_closed == 4
+    assert sync_snap.streams_created == sync_snap.streams_closed == 3
 
 
 class MultiStepBodySigningAuth(httpx.Auth):

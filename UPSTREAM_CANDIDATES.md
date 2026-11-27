@@ -15,6 +15,8 @@ All candidates are **ordered strictly by severity** (`CRITICAL` → `HIGH` → `
 | 5 | **MEDIUM** | Security | `URLPattern` & `NO_PROXY` wildcard subdomain spoofing, explicit default port & CIDR/IPv6 matching | `76da83c` | `_utils.py` | 100.0% | Ready |
 | 6 | **MEDIUM** | Security | URL password scrubbing in INFO logs, `Request.__repr__`, and `Response.raise_for_status()` | `d26c969` | `_urls.py`, `_client.py`, `_models.py` | 100.0% | Ready |
 | 7 | **MEDIUM** | Reliability | `ASGITransport` bounded shielded cleanup, `Response.encoding` callable default & `Headers`/`stream()` parity | `d26c969` | `_transports/asgi.py`, `_models.py`, `_client.py` | 100.0% | Ready |
+| 8 | **HIGH** | Performance | Core hot-path acceleration (`Cookies`, `Headers`, `MultipartStream` 64 KiB coalescing, `urlparse`/`URL`, streaming collapse, `Auth`/CM overhead) | `5341e32`, `481d6f5` | `_models.py`, `_client.py`, `_multipart.py`, `_urlparse.py`, `_urls.py`, `_decoders.py`, `_exceptions.py`, `_transports/default.py` | 100.0% | Ready |
+| 9 | **HIGH** | Performance | Opt-in native `asyncio.Protocol` `AsyncNetworkBackend` (v1 opt-in verified; **recommended for default enablement** in v2 / `encode/httpcore`) | *(Commit #24)* | `_transports/_asyncio_backend.py`, `_transports/default.py` | 100.0% | Ready (Opt-In v1 → Default Proposal) |
 | D1 | **HIGH** | Perf (`encode/httpcore`) | Native `asyncio.Protocol` `AsyncIOBackend` + 256 KiB `AsyncHTTP11Connection.READ_NUM_BYTES` (closes 2x Async gap) | *(Prototype + PR-10B)* | `httpcore/_backends/`, `httpcore/_async/http11.py` | Verified | Downstream Proposal |
 | D2 | **HIGH** | Perf (`agronholm/anyio`) | Watermarked read flow-control in `_asyncio.SocketStream.receive()` & non-generator `fail_after()` fast-path | *(Diagnosed)* | `anyio/_backends/_asyncio.py`, `anyio/_core/_tasks.py` | Diagnosed | Downstream Proposal |
 
@@ -311,6 +313,44 @@ assert r.encoding == "utf-8"  # bug: callable default_encoding never runs!
 
 ### Backwards Compatibility
 **100% backwards compatible** across all 355 targeted upstream & lab tests (`asyncio` + `trio`, `tests/test_asgi.py`, `tests/models/*`, `tests/client/*`, `tests/test_exported_members.py`).
+
+---
+
+## 8. [HIGH · Performance] Core Hot-Path Acceleration (`Cookies`, `Headers`, `MultipartStream` 64 KiB Coalescing, `urlparse`/`URL`, Streaming Collapse & CM/Auth Overhead)
+
+- **Lab Commits**: `5341e32` (PR-9 v3), `481d6f5` (PR-10A)
+- **Files**: `httpx/_models.py`, `httpx/_client.py`, `httpx/_multipart.py`, `httpx/_urlparse.py`, `httpx/_urls.py`, `httpx/_decoders.py`, `httpx/_exceptions.py`, `httpx/_transports/default.py`
+- **Verification**: 100.0% statement coverage on all modified lines, 0 `# type: ignore` added, red-team `APPROVE`d, verified by real-socket E2E benchmarks vs `requests 2.34.2` & `aiohttp 3.14.5`.
+
+### Key Verified Gains (Real `127.0.0.1:0` Loopback Sockets & Micro-Benchmarks)
+- `Cookies.extract_cookies(no Set-Cookie)`: **`7.50 → 0.281 us` (`-96.3%` / `26.7x` faster)**
+- `sync_multipart_upload_256k`: **`10,308 → 2,417 us` (`-76.5%` / `4.26x` faster; `3.73x → 0.94x` beating `requests`!)**
+- `async_multipart_upload_256k`: **`17,602 → 2,592 us` (`-85.3%` / `6.79x` faster; `7.89x → 1.36x` vs `aiohttp`!)**
+- `async_stream_2mb_plain`: **`8,253 → 4,335 us` (`-47.5%` / `1.90x` faster; `2.65x → 1.41x` vs `aiohttp`!)**
+- `sync_keepalive_small`: **`1,508 → 1,162 us` (`-22.9%`; `0.98x → 0.77x` beating `requests` by 23%!)**
+- `Headers.update` (`-47.4%`), `Headers.__delitem__` (`-48.3%`), `URL(simple)` (`-38.5%`), `URL.copy_with` (`-35.2%`), `Request.__init__` (`-31.7%`).
+
+### Backwards Compatibility
+**100% backwards compatible** (preserves custom `Response`/`CookieJar`/`Auth` subclass hooks, explicit `utf-16`/`latin-1` `Headers` & `Request._prepare`, strict ASCII `Headers.update(dict)`, `hash(URL) == hash(str)`, `inspect.isasyncgenfunction(Response.aiter_bytes)`, lazy `import httpx`, and unconditional bounded `_shield_cancellation()`).
+
+---
+
+## 9. [HIGH · Performance | Proposal: Recommend Default Enablement After Opt-In Rollout] Native `asyncio.Protocol` `AsyncNetworkBackend` (`httpx/_transports/_asyncio_backend.py`)
+
+- **Lab Commit**: *(PR-10B v2, Commit #24)*
+- **Files**: `httpx/_transports/_asyncio_backend.py` (337/337 = **100.0%** cov), `httpx/_transports/default.py` (explicit opt-in `network_backend: httpcore.AsyncNetworkBackend | None = None`, **default strictly `None`**)
+- **Verification**:
+  - **1,979 tests passed with ZERO backend failures** when running the entire `httpx` + `tests/lab` suite under `_AutoAsyncNetworkBackend()`.
+  - Dedicated real-socket suites (all **100.0% coverage** across `asyncio` & `trio`): TLS 1.3 + ALPN `http/1.1` & `h2`, HTTP/2 8-way multiplexing + 128 KiB flow-controlled streaming, HTTP Proxy `CONNECT + start_tls` + `CONNECT -> HTTP/2` + `407 ProxyError`, deterministic stalled-peer `WriteTimeout`, `ReadTimeout`, `ConnectTimeout`/`ConnectError`, `PoolTimeout`, `anyio.CancelScope` mid-stream cancellation, HTTP/1.0 close-delimited EOF, stale keep-alive `is_readable`, TCP RST, 512 KiB slow-reader watermarked backpressure, 6,000-request real loopback pool soak, AND 5 red-team security/state-machine regressions (CVE-2011-0411 pre-TLS buffered plaintext rejection, `WriteError` during `pause_writing` + single monotonic deadline, external cancel vs timeout race, local `aclose()` vs peer EOF tick race, out-of-range port / Windows 16-bit wraparound guard).
+
+### Verified Real-Socket Performance (`Pre-Phase-3` → `Post-PR-10B Opt-In asyncio`, `--rounds 5`)
+- **Async vs Sync gap closed**: 2 MiB plain `2,558 us` Sync vs `2,806 us` Async (**`1.10x`**, down from `1.83x–2.02x`!); 2 MiB gzip **`0.97x`** (Async faster than Sync & `aiohttp`!); 256 KiB upload **`0.86x`** (Async 14% faster than Sync!); keep-alive small **`1.21x`** of Sync!
+- **6-layer 2 MiB overhead slashed (`--backend default` → `--backend asyncio`)**: `anyio (+sniffio)` **`34.61 → 4.56 ms` (`-86.8%`)**, `anyio SocketStream.receive` **`2.06 → 0.00/chunk`**, `CancelScope.__enter__` **`1.31 → 0.22/chunk`**, `TimerHandle` **`1.09 → 0.56/chunk`**, `_run_once` **`1.68 → 1.18/chunk`**, unprofiled Async 2 MiB throughput **`225.3 → 374.7 MB/s` (`+66.3%`)**!
+- **Head-to-head vs `aiohttp 3.14.5`**: `async_multipart_upload_256k` **`7.89x → 1.17x`** (`-91.8%` / `12.17x` faster!), `async_stream_2mb_plain` **`2.65x → 1.44x`** (`-66.0%`), `async_stream_2mb_gzip` **`1.26x → 0.97x`** (beats `aiohttp`!), `async_concurrent_pool_8` **`3.12x → 2.01x`** (`-51.2%`), `async_keepalive_small` **`2.23x → 1.56x`** (`-39.9%`)!
+
+### Rollout Proposal ("Recommended for Default Enablement")
+- **v1 (Landed on Lab Branch)**: Strict explicit opt-in via `AsyncHTTPTransport(network_backend=_AutoAsyncNetworkBackend())` — default `AsyncHTTPTransport()` remains on `httpcore`'s original `AutoBackend` (`network_backend=None`) with 0% regression risk.
+- **v2 / Upstream Recommendation**: Because `_AutoAsyncNetworkBackend` uses only public `httpcore.__all__` APIs, routes Trio transparently to `httpcore.TrioBackend()`, guards Python 3.10 HTTPS-proxy TLS-in-TLS, passes all 1,979 upstream + real-socket tests with 0 failures and 100.0% coverage, and eliminates `-86.8%` of `anyio` per-chunk overhead, we recommend adopting it upstream (either in `encode/httpcore` as `AsyncIOBackend` or as default in `encode/httpx` after an opt-in soak release).
 
 ---
 

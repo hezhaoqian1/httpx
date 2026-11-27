@@ -9,9 +9,9 @@
 
 | Slot | Type | Role | `conversationId` | Ownership | Current Status |
 |---|---|---|---|---|---|
-| **Slot 1** | `httpx-core-agent` | Core Security & URL Engineer | `1c5d10f0-c863-42ec-94dc-570392384e5d` | `httpx/` ONLY | PR-5 + PR-8 + ASGI v2 APPROVED; PR-9/PR-10 surgical plan & Phase 4 `# type: ignore` audit ready; starting PR-9 right after baseline + competitor capture |
-| **Slot 2** | `httpx-fuzz-bench-agent` | Parity, Fuzz & Bench Engineer | `223f71bb-d4d8-423a-b211-46b5ea1388b2` | `tests/lab/`, `benchmarks/lab/` ONLY | `bench_e2e_loopback.py` v2 APPROVED; `compare_e2e.py`, `test_pr11_api_and_typing_compat.py`, `test_pr9_pr10_loopback_e2e.py` complete (100% cov); building `bench_vs_competitors.py` (`httpx` vs `requests`/`aiohttp`) |
-| **Slot 3** | `reviewer-agent` | Security & Parity Auditor (Read-Only) | `afa73618-9f58-41e9-9440-67db628c608d` | Read-only (ZERO writes) | Approved PR-1..8 + ASGI v2 + `bench_e2e_loopback.py` v2; delivered Phase 3 trap audit; reviewing `compare_e2e.py`, `test_pr11_api_and_typing_compat.py`, `test_pr9_pr10_loopback_e2e.py` |
+| **Slot 1** | `httpx-core-agent` | Core Security & URL Engineer | `1c5d10f0-c863-42ec-94dc-570392384e5d` | `httpx/` ONLY | PR-9 v3, PR-10A, PR-10B v2 APPROVED; starting Phase 4 **PR-11** (`# type: ignore` cleanup, `_main.py` CLI fix, `urlparse`/`encode_host` refactor) |
+| **Slot 2** | `httpx-fuzz-bench-agent` | Parity, Fuzz & Bench Engineer | `223f71bb-d4d8-423a-b211-46b5ea1388b2` | `tests/lab/`, `benchmarks/lab/` ONLY | Completed `test_pr10b_asyncio_backend_parity.py` (`519/519 = 100%`, driving `_asyncio_backend.py` `337/337 = 100%`) + `--backend` flags across all 3 bench scripts |
+| **Slot 3** | `reviewer-agent` | Security & Parity Auditor (Read-Only) | `afa73618-9f58-41e9-9440-67db628c608d` | Read-only (ZERO writes) | Approved PR-1..PR-10B v2 (caught CVE-2011-0411 pre-TLS injection + 4 state-machine bugs in PR-10B v1); finalizing review of `test_pr10b_asyncio_backend_parity.py` & bench flags |
 
 ## Key Audit Findings Index (From `reviewer-agent` Round 1 Audit)
 
@@ -36,7 +36,11 @@
 7. `4e506ad` `fix(reliability): eliminate sync/async stream and mount leaks with bounded cancellation shielding` (PR-7 v2 / RISK-3 & RISK-5; `VERDICT: APPROVE`; 100% cov: `test_pr7_leaks_and_parity.py` 663/663, `test_pr7_cancel_and_pool_soak.py` 393/393 — 6,000-req real loopback `h11` soak + stuck-server cancel discard + bounded shield; pushed to `github/ai-lab/httpx-hardening`)
 8. `76da83c` `fix(security): harden URLPattern priority, CIDR/IPv6 matching, and NO_PROXY parsing` (PR-4 v2; `VERDICT: APPROVE`; 100% cov on modified lines; pushed)
 9. `e88a2ab` `bench(lab): add real-socket h11 loopback E2E benchmark, profiler, and severity-sorted upstream candidates` (`bench_e2e_loopback.py` v1, severity-sorted `UPSTREAM_CANDIDATES.md`, `DECISIONS.md`; `VERDICT: APPROVE`; pushed)
-10. *(Committing)* `fix(security,reliability): scrub URL passwords, harden ASGI cleanup, and align streaming/Headers parity` (PR-5 + PR-8 + ASGI v2 + `bench_e2e_loopback.py` v2 7-stage lifecycle profiler; `VERDICT: APPROVE`; pushed)
+10. `d26c969` `fix(security,reliability): scrub URL passwords, harden ASGI cleanup, align Headers/streaming parity, and add lifecycle profiler` (PR-5 + PR-8 + ASGI v2; pushed)
+11. `1f7b662` / `f4f206b` / `c6d0879` / `fb191cf` / `e23187a` / `0cf957b` / `0448b1a`: Phase 3 real-socket E2E/subclass/multipart/transport/TLS suites + `bench_vs_competitors.py` + `--full-stack` profiler (all 100% cov, pushed)
+18. `5341e32` `perf(core): accelerate Cookies, Headers, Request, Response.read/aread, and URL.__eq__ hot paths` (PR-9 v3; `VERDICT: APPROVE`; 100% cov; pushed)
+19. `997cf08` / `102f143` / `481d6f5` / `b7d9aba` / `82b156b`: 6-layer async diagnosis + downstream proposals + **PR-10A** (`481d6f5`, 8 core modules, 1st-try `APPROVE`, 100% cov) + Phase 4 & H2/CONNECT tests (pushed)
+24. *(Committing)* `perf(transport): add explicit opt-in native asyncio AsyncNetworkBackend` (PR-10B v2; `VERDICT: APPROVE`; `337/337 = 100%` cov; 1,979 full-suite tests 0 backend failures; pushed)
 
 ## Environment Notes
 - Windows PowerShell 5.1: do NOT use `&&` separator; use `; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }`.

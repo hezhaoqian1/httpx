@@ -26,11 +26,14 @@ client = httpx.Client(transport=transport)
 
 from __future__ import annotations
 
+import sys
 import typing
 from types import TracebackType
 
 if typing.TYPE_CHECKING:
     import ssl  # pragma: no cover
+
+    import httpcore  # pragma: no cover
 
     import httpx  # pragma: no cover
 
@@ -310,6 +313,7 @@ class AsyncHTTPTransport(AsyncBaseTransport):
         local_address: str | None = None,
         retries: int = 0,
         socket_options: typing.Iterable[SOCKET_OPTION] | None = None,
+        network_backend: httpcore.AsyncNetworkBackend | None = None,
     ) -> None:
         import httpcore
 
@@ -331,8 +335,16 @@ class AsyncHTTPTransport(AsyncBaseTransport):
                 local_address=local_address,
                 retries=retries,
                 socket_options=socket_options,
+                network_backend=network_backend,
             )
         elif proxy.url.scheme in ("http", "https"):
+            proxy_network_backend = (
+                None
+                if proxy.url.scheme == "https"
+                and sys.version_info < (3, 11)
+                and getattr(network_backend, "_is_httpx_asyncio_backend", False)
+                else network_backend
+            )
             self._pool = httpcore.AsyncHTTPProxy(
                 proxy_url=httpcore.URL(
                     scheme=proxy.url.raw_scheme,
@@ -350,6 +362,7 @@ class AsyncHTTPTransport(AsyncBaseTransport):
                 http1=http1,
                 http2=http2,
                 socket_options=socket_options,
+                network_backend=proxy_network_backend,
             )
         elif proxy.url.scheme in ("socks5", "socks5h"):
             try:
@@ -374,6 +387,7 @@ class AsyncHTTPTransport(AsyncBaseTransport):
                 keepalive_expiry=limits.keepalive_expiry,
                 http1=http1,
                 http2=http2,
+                network_backend=network_backend,
             )
         else:  # pragma: no cover
             raise ValueError(

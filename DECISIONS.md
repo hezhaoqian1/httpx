@@ -118,6 +118,20 @@ User directives (synced to all 3 persistent subagents):
 3. **Working-Tree Cleanliness & `HOURLY_BRIEF.md` Refresh**:
    - Merge/push reviewed working-tree changes cleanly and refresh `HOURLY_BRIEF.md` with the full diagnosis + before/after results. Push every commit to `github/ai-lab/httpx-hardening`.
 
+## 2026-11-27 22:54 (+08:00) — PR-10B Native `asyncio` Backend Hard Requirements (Opt-In v1, Quantified Benefit First, 100% Parity)
+User engineering directives (synced to all 3 persistent subagents):
+1. **PR-10A Proceeds Normally**: Keep landing all `httpx`-owned hot-path optimizations (`MultipartStream`, `urlparse`, `Headers`, streaming collapse, `Auth`/CM overhead) with full before/after verification.
+2. **PR-10B Hard Requirement #1 — Quantify Incremental Benefit on Top of PR-10A First**:
+   - Benchmark the native `asyncio` backend prototype **on top of PR-10A** to measure exactly how much it shrinks the `1.83x` Async-vs-Sync gap (across 2 MiB download, keep-alive, `pool=8`/`pool=32`, and 256 KiB upload) before committing to it.
+3. **PR-10B Hard Requirement #2 — 100% Exact Behavioral Parity & Full-Suite Verification**:
+   - Exact parity across all 4 timeouts (`connect`, `read`, `write`, `pool`), cancellation, TLS, proxy `CONNECT` + `start_tls`, HTTP/2, HTTP/1.0 EOF, and stale keep-alive connections (`is_readable`).
+   - Run the ENTIRE `httpx` async test suite + all our real-socket edge suites against the opt-in backend and pass 100%.
+4. **PR-10B Hard Requirement #3 — Explicit Opt-In Only in v1 (Default Backend Unchanged)**:
+   - Default `AsyncHTTPTransport` / `AsyncClient` MUST remain on the original `httpcore` default backend (`network_backend=None`).
+   - Expose the native `asyncio` backend strictly via explicit opt-in in v1 (preserving 100% backwards-compatible default behavior and `httpx.__all__` / `AsyncClient` signature contracts). Once proven stable across all tests & benchmarks, document a "Recommended for default enablement" proposal in `UPSTREAM_CANDIDATES.md`.
+5. **Push Every Commit**: Continue `git push github ai-lab/httpx-hardening` after every commit (never force push, never push upstream).
+
+
 
 
 

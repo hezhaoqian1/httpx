@@ -458,11 +458,10 @@ class _AsyncIONetworkBackend(httpcore.AsyncNetworkBackend):
         if local_address is not None:
             try:
                 parsed_ip = ipaddress.ip_address(local_address)
-            except ValueError as exc:
-                raise httpcore.ConnectError(
-                    f"Invalid local_address: {local_address!r}"
-                ) from exc
-            family = socket.AF_INET6 if parsed_ip.version == 6 else socket.AF_INET
+            except ValueError:
+                pass
+            else:
+                family = socket.AF_INET6 if parsed_ip.version == 6 else socket.AF_INET
             local_addr = (local_address, 0)
             happy_eyeballs_delay = None
 
@@ -483,7 +482,7 @@ class _AsyncIONetworkBackend(httpcore.AsyncNetworkBackend):
             )
         except TimeoutError as exc:
             raise httpcore.ConnectTimeout("Timed out connecting to host.") from exc
-        except (OSError, OverflowError) as exc:
+        except (OSError, OverflowError, UnicodeError) as exc:
             raise httpcore.ConnectError(str(exc)) from exc
 
         assert isinstance(transport, asyncio.Transport)
@@ -504,8 +503,8 @@ class _AsyncIONetworkBackend(httpcore.AsyncNetworkBackend):
         socket_options: typing.Iterable[SOCKET_OPTION] | None = None,
     ) -> httpcore.AsyncNetworkStream:
         if sys.platform == "win32":
-            raise httpcore.ConnectError(
-                "Unix domain sockets are not supported on Windows."
+            raise RuntimeError(
+                "Attempted to connect to a UNIX socket on a Windows system."
             )
 
         loop = asyncio.get_running_loop()  # pragma: no cover

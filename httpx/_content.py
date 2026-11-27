@@ -64,6 +64,12 @@ class IteratorByteStream(SyncByteStream):
             for part in self._stream:
                 yield part
 
+    def close(self) -> None:
+        if self._is_generator:
+            close = getattr(self._stream, "close", None)
+            if close is not None:
+                close()
+
 
 class AsyncIteratorByteStream(AsyncByteStream):
     CHUNK_SIZE = 65_536
@@ -88,6 +94,12 @@ class AsyncIteratorByteStream(AsyncByteStream):
             # Otherwise iterate.
             async for part in self._stream:
                 yield part
+
+    async def aclose(self) -> None:
+        if self._is_generator:
+            aclose = getattr(self._stream, "aclose", None)
+            if aclose is not None:
+                await aclose()
 
 
 class UnattachedStream(AsyncByteStream, SyncByteStream):

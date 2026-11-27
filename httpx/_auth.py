@@ -9,7 +9,7 @@ from base64 import b64encode
 
 from ._exceptions import ProtocolError
 from ._models import Cookies, Request, Response
-from ._utils import to_bytes, to_str, unquote
+from ._utils import canonical_host, to_bytes, to_str, unquote
 
 if typing.TYPE_CHECKING:  # pragma: no cover
     from hashlib import _Hash
@@ -27,7 +27,7 @@ _QUOTED_PAIR_RE = re.compile(r"\\(.)", re.DOTALL)
 
 def _url_origin(url: URL) -> tuple[str, bytes, int | None]:
     port = url.port if url.port is not None else _DEFAULT_PORTS.get(url.scheme)
-    return (url.scheme, url.raw_host, port)
+    return (url.scheme, canonical_host(url.raw_host), port)
 
 
 def _has_invalid_header_bytes(value: bytes) -> bool:

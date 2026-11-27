@@ -38,6 +38,7 @@ if typing.TYPE_CHECKING:
     import httpx  # pragma: no cover
 
 from .._config import DEFAULT_LIMITS, Limits, Proxy, create_ssl_context
+from .._content import AsyncIteratorByteStream, IteratorByteStream
 from .._exceptions import (
     ConnectError,
     ConnectTimeout,
@@ -54,7 +55,7 @@ from .._exceptions import (
     WriteError,
     WriteTimeout,
 )
-from .._models import Request, Response
+from .._models import Request, Response, _shield_cancellation
 from .._types import AsyncByteStream, CertTypes, ProxyTypes, SyncByteStream
 from .._urls import URL
 from .base import AsyncBaseTransport, BaseTransport
@@ -267,8 +268,18 @@ class HTTPTransport(BaseTransport):
             content=request.stream,
             extensions=request.extensions,
         )
-        with _MAP_HTTPCORE_EXCEPTIONS:
-            resp = self._pool.handle_request(req)
+        try:
+            with _MAP_HTTPCORE_EXCEPTIONS:
+                resp = self._pool.handle_request(req)
+        except BaseException as exc:
+            if (
+                isinstance(request.stream, IteratorByteStream)
+                and request.stream._is_stream_consumed
+            ):
+                request.stream.close()
+            if type(exc) is UnicodeError:
+                raise ConnectError(str(exc)) from exc
+            raise
 
         assert isinstance(resp.stream, typing.Iterable)
 
@@ -322,6 +333,7 @@ class AsyncHTTPTransport(AsyncBaseTransport):
 
         proxy = Proxy(url=proxy) if isinstance(proxy, (str, URL)) else proxy
         ssl_context = create_ssl_context(verify=verify, cert=cert, trust_env=trust_env)
+        self._uds = uds if proxy is None else None
 
         if proxy is None:
             self._pool = httpcore.AsyncConnectionPool(
@@ -426,8 +438,28 @@ class AsyncHTTPTransport(AsyncBaseTransport):
             content=request.stream,
             extensions=request.extensions,
         )
-        with _MAP_HTTPCORE_EXCEPTIONS:
-            resp = await self._pool.handle_async_request(req)
+        try:
+            with _MAP_HTTPCORE_EXCEPTIONS:
+                resp = await self._pool.handle_async_request(req)
+        except BaseException as exc:
+            if (
+                isinstance(request.stream, AsyncIteratorByteStream)
+                and request.stream._is_stream_consumed
+            ):
+                with _shield_cancellation():
+                    await request.stream.aclose()
+            if type(exc) is UnicodeError:
+                raise ConnectError(str(exc)) from exc
+            if (
+                isinstance(exc, AttributeError)
+                and self._uds is not None
+                and sys.platform == "win32"
+                and "AF_UNIX" in str(exc)
+            ):
+                raise RuntimeError(
+                    "Attempted to connect to a UNIX socket on a Windows system."
+                ) from exc
+            raise
 
         assert isinstance(resp.stream, typing.AsyncIterable)
 

@@ -872,13 +872,13 @@ def test_pr10b_v2_red_team_security_and_lifecycle_regressions(
         with pytest.raises(httpcore.ConnectError, match="Invalid port"):
             await backend.connect_tcp("127.0.0.1", -1, timeout=2.0)
 
-        # 5. Windows connect_unix_socket raises ConnectError cleanly (direct + auto)
+        # 5. Windows connect_unix_socket raises RuntimeError cleanly (direct + auto)
         monkeypatch.setattr(sys, "platform", "win32")
-        with pytest.raises(httpcore.ConnectError, match="Windows"):
+        with pytest.raises(RuntimeError, match="Windows"):
             await backend.connect_unix_socket("/tmp/x.sock")
         auto_backend = _AutoAsyncNetworkBackend()
         assert auto_backend._is_httpx_asyncio_backend is True
-        with pytest.raises(httpcore.ConnectError, match="Windows"):
+        with pytest.raises(RuntimeError, match="Windows"):
             await auto_backend.connect_unix_socket("/tmp/x.sock")
 
     asyncio.run(_run())

@@ -308,3 +308,14 @@ def is_ipv6_hostname(hostname: str) -> bool:
     except Exception:
         return False
     return True
+
+
+def canonical_host(raw_host: bytes) -> bytes:
+    if b":" not in raw_host:
+        return raw_host
+    try:
+        return ipaddress.IPv6Address(raw_host.decode("ascii")).compressed.encode(
+            "ascii"
+        )
+    except ValueError:  # pragma: no cover
+        return raw_host

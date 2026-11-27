@@ -574,16 +574,16 @@ def test_url_copy_with_injection_vectors_cve_2021_41945() -> None:
         {"fragment": "ok\r\nX-Evil: 1"},
         {"host": "evil.test:8080"},
         {"host": "evil.test\r\n"},
+        {"host": "user@evil.test"},
         {"netloc": b"evil.test:notaport"},
     ]
     for kwargs in rejected_kwargs:
         with pytest.raises(httpx.InvalidURL):
             base.copy_with(**kwargs)
 
-    # Host injection strings containing '/', '?', '#', '@' MUST NOT escape host boundary
+    # Host injection strings containing '/', '?', '#' MUST NOT escape host boundary
     for hostile_host in (
         "evil.test/steal",
-        "user@evil.test",
         "evil.test?x=1",
         "evil.test#frag",
     ):

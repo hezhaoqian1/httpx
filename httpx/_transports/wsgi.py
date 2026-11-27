@@ -30,7 +30,11 @@ def _skip_leading_empty_chunks(body: typing.Iterable[_T]) -> typing.Iterable[_T]
 class WSGIByteStream(SyncByteStream):
     def __init__(self, result: typing.Iterable[bytes]) -> None:
         self._close = getattr(result, "close", None)
-        self._result = _skip_leading_empty_chunks(result)
+        try:
+            self._result = _skip_leading_empty_chunks(result)
+        except BaseException:
+            self.close()
+            raise
 
     def __iter__(self) -> typing.Iterator[bytes]:
         for part in self._result:
@@ -38,7 +42,9 @@ class WSGIByteStream(SyncByteStream):
 
     def close(self) -> None:
         if self._close is not None:
-            self._close()
+            close = self._close
+            self._close = None
+            close()
 
 
 class WSGITransport(BaseTransport):
@@ -134,16 +140,19 @@ class WSGITransport(BaseTransport):
         result = self.app(environ, start_response)
 
         stream = WSGIByteStream(result)
+        try:
+            assert seen_status is not None
+            assert seen_response_headers is not None
+            if seen_exc_info and seen_exc_info[0] and self.raise_app_exceptions:
+                raise seen_exc_info[1]
 
-        assert seen_status is not None
-        assert seen_response_headers is not None
-        if seen_exc_info and seen_exc_info[0] and self.raise_app_exceptions:
-            raise seen_exc_info[1]
+            status_code = int(seen_status.split()[0])
+            headers = [
+                (key.encode("ascii"), value.encode("ascii"))
+                for key, value in seen_response_headers
+            ]
 
-        status_code = int(seen_status.split()[0])
-        headers = [
-            (key.encode("ascii"), value.encode("ascii"))
-            for key, value in seen_response_headers
-        ]
-
-        return Response(status_code, headers=headers, stream=stream)
+            return Response(status_code, headers=headers, stream=stream)
+        except BaseException:
+            stream.close()
+            raise

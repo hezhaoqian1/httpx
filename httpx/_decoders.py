@@ -109,8 +109,18 @@ class GZipDecoder(ContentDecoder):
         self.decompressor = zlib.decompressobj(zlib.MAX_WBITS | 16)
 
     def decode(self, data: bytes) -> bytes:
+        if not data:
+            return b""
         try:
-            return self.decompressor.decompress(data)
+            output = self.decompressor.decompress(data)
+            if not (self.decompressor.eof and self.decompressor.unused_data):
+                return output
+            parts = [output]
+            while self.decompressor.eof and self.decompressor.unused_data:
+                unused_data = self.decompressor.unused_data
+                self.decompressor = zlib.decompressobj(zlib.MAX_WBITS | 16)
+                parts.append(self.decompressor.decompress(unused_data))
+            return b"".join(parts)
         except zlib.error as exc:
             raise DecodingError(str(exc)) from exc
 
@@ -169,6 +179,11 @@ class BrotliDecoder(ContentDecoder):
                 # will never actually emit any data. However, it will potentially throw
                 # errors if a truncated or damaged data stream has been used.
                 self.decompressor.finish()  # pragma: no cover
+            elif (
+                hasattr(self.decompressor, "is_finished")
+                and not self.decompressor.is_finished()
+            ):
+                raise DecodingError("Brotli data is incomplete")
             return b""
         except brotli.error as exc:  # pragma: no cover
             raise DecodingError(str(exc)) from exc
@@ -194,6 +209,8 @@ class ZStandardDecoder(ContentDecoder):
         self.seen_data = False
 
     def decode(self, data: bytes) -> bytes:
+        if not data:
+            return b""
         assert zstandard is not None
         self.seen_data = True
         output = io.BytesIO()
@@ -210,7 +227,10 @@ class ZStandardDecoder(ContentDecoder):
     def flush(self) -> bytes:
         if not self.seen_data:
             return b""
-        ret = self.decompressor.flush()  # note: this is a no-op
+        try:
+            ret = self.decompressor.flush()  # note: this is a no-op
+        except zstandard.ZstdError as exc:  # pragma: no cover
+            raise DecodingError(str(exc)) from exc
         if not self.decompressor.eof:
             raise DecodingError("Zstandard data is incomplete")  # pragma: no cover
         return bytes(ret)

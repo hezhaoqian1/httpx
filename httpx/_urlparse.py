@@ -150,7 +150,7 @@ COMPONENT_REGEX = {
     "query": re.compile("[^#]*"),
     "fragment": re.compile(".*"),
     "userinfo": re.compile("[^@]*"),
-    "host": re.compile(r"(\[[^\[\]]*\]|[^:\[\]]*)"),
+    "host": re.compile(r"(\[[^\[\]]*\]|[^:@\[\]]*)"),
     "port": re.compile(".*"),
 }
 
@@ -395,12 +395,17 @@ def urlparse(url: str = "", **kwargs: str | None) -> ParseResult:
     )
 
 
+_UNSAFE_IDNA_HOST_CHARS = frozenset('\\"`{}|@ ')
+
+
 def _encode_punycode_host(host: str, lower_host: str) -> str:
     try:
         return idna.encode(lower_host).decode("ascii")
     except idna.InvalidCodepoint:
         # Preserve WHATWG/IDNA-2003 compatibility for valid punycode
         # hostnames disallowed by strict IDNA-2008 (e.g. "xn--n3h").
+        if any(ch in _UNSAFE_IDNA_HOST_CHARS for ch in lower_host):
+            raise InvalidURL(f"Invalid IDNA hostname: {host!r}")
         stripped = lower_host[:-1] if lower_host.endswith(".") else lower_host
         labels = stripped.split(".")
         if len(stripped) > 253 or any(not label or len(label) > 63 for label in labels):

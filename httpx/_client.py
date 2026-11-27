@@ -19,6 +19,7 @@ from ._config import (
     Proxy,
     Timeout,
 )
+from ._content import AsyncIteratorByteStream, IteratorByteStream
 from ._decoders import SUPPORTED_DECODERS
 from ._exceptions import (
     InvalidURL,
@@ -46,7 +47,7 @@ from ._types import (
     TimeoutTypes,
 )
 from ._urls import URL, QueryParams
-from ._utils import URLPattern, get_environment_proxies
+from ._utils import URLPattern, canonical_host, get_environment_proxies
 
 if typing.TYPE_CHECKING:
     import ssl  # pragma: no cover
@@ -63,7 +64,9 @@ def _is_https_redirect(url: URL, location: URL) -> bool:
     """
     Return 'True' if 'location' is a HTTPS upgrade of 'url'
     """
-    if not url.raw_host or url.raw_host != location.raw_host:
+    if not url.raw_host or canonical_host(url.raw_host) != canonical_host(
+        location.raw_host
+    ):
         return False
 
     return (
@@ -87,7 +90,7 @@ def _same_origin(url: URL, other: URL) -> bool:
     return (
         bool(url.raw_host)
         and url.scheme == other.scheme
-        and url.raw_host == other.raw_host
+        and canonical_host(url.raw_host) == canonical_host(other.raw_host)
         and _port_or_default(url) == _port_or_default(other)
     )
 
@@ -568,10 +571,14 @@ class BaseClient:
             headers["Host"] = url.netloc.decode("ascii")
 
         if method != request.method and method == "GET":
-            # If we've switch to a 'GET' request, then strip any headers which
+            # If we've switched to a 'GET' request, then strip any headers which
             # are only relevant to the request body.
             headers.pop("Content-Length", None)
             headers.pop("Transfer-Encoding", None)
+            headers.pop("Content-Type", None)
+            headers.pop("Content-Encoding", None)
+            headers.pop("Content-Language", None)
+            headers.pop("Content-Location", None)
 
         # We should use the client cookie store to determine any cookie header,
         # rather than whatever was on the original outgoing request.
@@ -1045,8 +1052,16 @@ class Client(BaseClient):
                 "Attempted to send an async request with a sync Client instance."
             )
 
-        with request_context(request=request):
-            response = transport.handle_request(request)
+        try:
+            with request_context(request=request):
+                response = transport.handle_request(request)
+        except BaseException:
+            if (
+                isinstance(request.stream, IteratorByteStream)
+                and request.stream._is_stream_consumed
+            ):
+                request.stream.close()
+            raise
 
         assert isinstance(response.stream, SyncByteStream)
 
@@ -1814,8 +1829,17 @@ class AsyncClient(BaseClient):
                 "Attempted to send a sync request with an AsyncClient instance."
             )
 
-        with request_context(request=request):
-            response = await transport.handle_async_request(request)
+        try:
+            with request_context(request=request):
+                response = await transport.handle_async_request(request)
+        except BaseException:
+            if (
+                isinstance(request.stream, AsyncIteratorByteStream)
+                and request.stream._is_stream_consumed
+            ):
+                with _shield_cancellation():
+                    await request.stream.aclose()
+            raise
 
         assert isinstance(response.stream, AsyncByteStream)
         response.request = request

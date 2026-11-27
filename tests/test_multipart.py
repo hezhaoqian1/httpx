@@ -467,3 +467,153 @@ class TestHeaderParamHTML5Formatting:
         files = {"upload": (filename, b"<file content>")}
         request = httpx.Request("GET", "https://www.example.com", files=files)
         assert expected in request.read()
+
+
+@pytest.mark.parametrize(
+    "content_type",
+    [
+        "text/plain\r\nX-Injected: 1",
+        "text/plain\nX-Injected: 1",
+        "text/plain\rX-Injected: 1",
+        "text/plain\x00evil",
+        "text/plain\x7fevil",
+    ],
+)
+def test_multipart_rejects_crlf_and_control_chars_in_part_content_type(
+    content_type: str,
+) -> None:
+    files = {"file": ("a.txt", b"hello", content_type)}
+    with pytest.raises(ValueError, match="Invalid multipart header value"):
+        httpx.Request("POST", "https://www.example.com/", files=files)
+
+
+@pytest.mark.parametrize(
+    "header_name,header_value",
+    [
+        ("X-Bad\r\nName", "ok"),
+        ("Bad Name", "ok"),
+        ("X-Bad:Name", "ok"),
+        ("", "ok"),
+        ("X-Test", "val\r\n--BOUNDARY\r\nInjected: 1"),
+        ("X-Test", "val\nInjected: 1"),
+        ("X-Test", "val\x00null"),
+        ("X-Test", "val\x7fdel"),
+    ],
+)
+def test_multipart_rejects_invalid_custom_part_headers(
+    header_name: str, header_value: str
+) -> None:
+    files = {"file": ("a.txt", b"hello", "text/plain", {header_name: header_value})}
+    with pytest.raises(ValueError, match="Invalid multipart header"):
+        httpx.Request("POST", "https://www.example.com/", files=files)
+
+
+def test_multipart_allows_htab_in_custom_part_header_value() -> None:
+    files = {"file": ("a.txt", b"hello", "text/plain", {"X-Note": "a\tb"})}
+    request = httpx.Request(
+        "POST",
+        "https://www.example.com/",
+        headers={"Content-Type": "multipart/form-data; boundary=BOUNDARY"},
+        files=files,
+    )
+    assert b"X-Note: a\tb\r\n" in request.read()
+
+
+@pytest.mark.parametrize(
+    "boundary",
+    [
+        b"",
+        b"abc; evil=1",
+        b"abc def",
+        b"abc\r\nX-Injected: 1",
+        b'abc"def',
+        b"abc\\def",
+        b"abc\x80def",
+    ],
+)
+def test_multipart_rejects_invalid_explicit_boundary(boundary: bytes) -> None:
+    with pytest.raises(ValueError, match="Invalid multipart boundary"):
+        httpx._multipart.MultipartStream(
+            data={}, files={"file": ("a.txt", b"hello")}, boundary=boundary
+        )
+
+
+def test_multipart_boundary_from_content_type_edge_cases() -> None:
+    # Exact case-insensitive media-type matching; prefix spoofing ignored.
+    request = httpx.Request(
+        "POST",
+        "https://www.example.com/",
+        headers={"Content-Type": 'MULTIPART/FORM-DATA; BOUNDARY="MY-BOUNDARY"'},
+        files={"file": ("a.txt", b"hello")},
+    )
+    assert b"--MY-BOUNDARY\r\n" in request.read()
+
+    assert (
+        httpx._multipart.get_multipart_boundary_from_content_type(
+            b"multipart/form-data-extra; boundary=abc"
+        )
+        is None
+    )
+    assert (
+        httpx._multipart.get_multipart_boundary_from_content_type(
+            b"multipart/form-data; charset=utf-8"
+        )
+        is None
+    )
+    assert (
+        httpx._multipart.get_multipart_boundary_from_content_type(
+            b'multipart/form-data; boundary=""'
+        )
+        is None
+    )
+    assert (
+        httpx._multipart.get_multipart_boundary_from_content_type(
+            b"multipart/form-data; boundary=abc; evil=1"
+        )
+        == b"abc"
+    )
+    with pytest.raises(ValueError, match="Invalid multipart boundary"):
+        httpx.Request(
+            "POST",
+            "https://www.example.com/",
+            headers={"Content-Type": 'multipart/form-data; boundary="unclosed'},
+            files={"file": ("a.txt", b"hello")},
+        )
+
+
+def test_multipart_does_not_mutate_caller_headers_and_matches_exact_content_type() -> (
+    None
+):
+    from types import MappingProxyType
+
+    caller_headers = {"X-Original-Content-Type": "application/xml"}
+    readonly_headers = MappingProxyType(caller_headers)
+
+    request = httpx.Request(
+        "POST",
+        "https://www.example.com/",
+        headers={"Content-Type": "multipart/form-data; boundary=BOUNDARY"},
+        files={"file": ("a.txt", b"hello", "text/plain", readonly_headers)},
+    )
+    body = request.read()
+    assert caller_headers == {"X-Original-Content-Type": "application/xml"}
+    assert b"X-Original-Content-Type: application/xml\r\n" in body
+    assert b"Content-Type: text/plain\r\n" in body
+
+
+@pytest.mark.parametrize(
+    "bad_tuple",
+    [
+        (b"only-one",),
+        ("a.txt", b"data", "text/plain", {}, "extra"),
+    ],
+)
+def test_multipart_rejects_invalid_file_tuple_length(
+    bad_tuple: tuple[typing.Any, ...],
+) -> None:
+    with pytest.raises(ValueError, match="Invalid file tuple length"):
+        httpx.Request(
+            "POST",
+            "https://www.example.com/",
+            files={"file": bad_tuple},
+        )

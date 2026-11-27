@@ -28,6 +28,7 @@ _HTML5_FORM_ENCODING_REPLACEMENTS.update(
 _HTML5_FORM_ENCODING_RE = re.compile(
     r"|".join([re.escape(c) for c in _HTML5_FORM_ENCODING_REPLACEMENTS.keys()])
 )
+_HEADER_NAME_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
 
 
 def _format_form_param(name: str, value: str) -> bytes:
@@ -56,14 +57,20 @@ def _guess_content_type(filename: str | None) -> str | None:
 def get_multipart_boundary_from_content_type(
     content_type: bytes | None,
 ) -> bytes | None:
-    if not content_type or not content_type.startswith(b"multipart/form-data"):
+    if not content_type:
+        return None
+    media_type, _, params = content_type.partition(b";")
+    if media_type.strip(b" \t").lower() != b"multipart/form-data":
         return None
     # parse boundary according to
     # https://www.rfc-editor.org/rfc/rfc2046#section-5.1.1
-    if b";" in content_type:
-        for section in content_type.split(b";"):
-            if section.strip().lower().startswith(b"boundary="):
-                return section.strip()[len(b"boundary=") :].strip(b'"')
+    for section in params.split(b";"):
+        stripped = section.strip(b" \t")
+        if stripped.lower().startswith(b"boundary="):
+            boundary = stripped[len(b"boundary=") :]
+            if len(boundary) >= 2 and boundary[:1] == boundary[-1:] == b'"':
+                boundary = boundary[1:-1]
+            return boundary or None
     return None
 
 
@@ -138,9 +145,15 @@ class FileField:
                 filename, fileobj = value
             elif len(value) == 3:
                 filename, fileobj, content_type = value
-            else:
+            elif len(value) == 4:
                 # all 4 parameters included
-                filename, fileobj, content_type, headers = value  # type: ignore
+                filename, fileobj, content_type, raw_headers = value
+                headers = dict(raw_headers)
+            else:
+                raise ValueError(
+                    "Invalid file tuple length. Expected 2, 3, or 4 elements, "
+                    f"got {len(value)}."
+                )
         else:
             filename = Path(str(getattr(value, "name", "upload"))).name
             fileobj = value
@@ -148,12 +161,21 @@ class FileField:
         if content_type is None:
             content_type = _guess_content_type(filename)
 
-        has_content_type_header = any("content-type" in key.lower() for key in headers)
+        has_content_type_header = any(key.lower() == "content-type" for key in headers)
         if content_type is not None and not has_content_type_header:
             # note that unlike requests, we ignore the content_type provided in the 3rd
             # tuple element if it is also included in the headers requests does
             # the opposite (it overwrites the headerwith the 3rd tuple element)
             headers["Content-Type"] = content_type
+
+        for header_name, header_value in headers.items():
+            if not _HEADER_NAME_RE.fullmatch(header_name):
+                raise ValueError(f"Invalid multipart header name: {header_name!r}")
+            if any(
+                (ord(ch) < 0x20 and ch != "\t") or ord(ch) == 0x7F
+                for ch in header_value
+            ):
+                raise ValueError(f"Invalid multipart header value: {header_value!r}")
 
         if isinstance(fileobj, io.StringIO):
             raise TypeError(
@@ -234,6 +256,10 @@ class MultipartStream(SyncByteStream, AsyncByteStream):
     ) -> None:
         if boundary is None:
             boundary = os.urandom(16).hex().encode("ascii")
+        elif not boundary or any(
+            b <= 0x20 or b >= 0x7F or b in b';\\"' for b in boundary
+        ):
+            raise ValueError("Invalid multipart boundary.")
 
         self.boundary = boundary
         self.content_type = "multipart/form-data; boundary=%s" % boundary.decode(

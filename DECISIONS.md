@@ -98,6 +98,17 @@ User directives (synced to all 3 persistent subagents):
 3. **Zero Regressions & Continuous Push**:
    - Strict Sync & Async behavioral parity; zero regressions on any prior security/reliability fixes; push every commit immediately to `github/ai-lab/httpx-hardening`.
 
+## 2026-11-27 21:54 (+08:00) — Deep Async vs Sync 2x Performance Gap Investigation & Closure
+User directive (synced to all 3 persistent subagents):
+1. **Diagnose Why `AsyncClient` Is ~2x Slower Than `Client` on Identical Local Loopback**:
+   - Baseline showed `AsyncClient` lagging `Client` by ~2x across the board (2 MiB stream: 594 vs 317 MB/s; 256 KiB upload: 24 vs 13 MB/s; keep-alive: 1.46 ms vs 1.98 ms).
+   - Profile the ENTIRE call stack of async 2 MiB streaming download (including `httpx`, `httpcore`, `anyio`, `h11`, `asyncio`, chunk counts, buffer sizes, per-chunk `await` count, and scheduling overhead) to find the systemic async bottleneck(s) and close the Async-vs-Sync gap as tightly as safely possible.
+2. **Record `httpx` vs `requests`/`aiohttp` Table & Before/After Results in `HOURLY_BRIEF.md`**:
+   - Already added Pre-Phase-3 head-to-head table to `HOURLY_BRIEF.md` (`f4f206b`); update with Post-PR-9 and Post-PR-10 before/after numbers.
+3. **Zero Security/Parity Regressions & Continuous Push**:
+   - Maintain 100% Sync/Async semantic parity and zero security/cancellation-shielding regressions; push every commit immediately to `github/ai-lab/httpx-hardening`.
+
+
 
 
 

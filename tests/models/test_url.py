@@ -861,3 +861,69 @@ def test_ipv6_url_copy_with_host(url_str, new_host):
     assert url.host == "::ffff:192.168.0.1"
     assert url.netloc == b"[::ffff:192.168.0.1]:1234"
     assert str(url) == "http://[::ffff:192.168.0.1]:1234"
+
+
+def test_url_uppercase_scheme_normalizes_default_port():
+    assert httpx.URL("HTTPS://example.com:443/").port is None
+    assert httpx.URL("HTTP://example.com:80/").port is None
+    assert httpx.URL("HTTPS://example.com:443/") == httpx.URL("https://example.com/")
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "http://example.com:-1/",
+        "http://example.com:+80/",
+        "http://example.com:8_0/",
+        "http://example.com: 80/",
+        "http://example.com:٨٠/",
+        "http://[::1]8080/",
+        "http://[abc]8080/",
+        "http://foo]bar/",
+        "http://[::1%eth0]/",
+        "http://[::1%foo bar]/",
+        "https://xn--/",
+        "https://xn--n3h.xn--/",
+        f"https://{'a' * 64}.xn--n3h/",
+        "https://xn--n3h..example/",
+        "https://xn--invalid---label.example/",
+    ],
+)
+def test_url_rejects_malformed_authority_port_ipv6_and_idna(bad_url):
+    with pytest.raises(httpx.InvalidURL):
+        httpx.URL(bad_url)
+
+
+def test_url_copy_with_invalid_host_and_ipv6_netloc():
+    base = httpx.URL("https://example.com/path")
+
+    with pytest.raises(httpx.InvalidURL):
+        base.copy_with(host="foo]bar")
+
+    with pytest.raises(httpx.InvalidURL):
+        base.copy_with(netloc=b"[::1]8080")
+
+    with pytest.raises(httpx.InvalidURL):
+        base.copy_with(netloc=b"[::1")
+
+    ipv6_with_port = base.copy_with(netloc=b"[::1]:8080")
+    assert ipv6_with_port.host == "::1"
+    assert ipv6_with_port.port == 8080
+    assert ipv6_with_port.netloc == b"[::1]:8080"
+
+    ipv6_no_port = base.copy_with(netloc=b"[2001:DB8::1]")
+    assert ipv6_no_port.host == "2001:db8::1"
+    assert ipv6_no_port.port is None
+    assert ipv6_no_port.netloc == b"[2001:db8::1]"
+
+
+def test_url_multi_label_idna_and_whatwg_punycode_compat():
+    multi = httpx.URL("https://www.xn--fiqs8s.icom.museum/")
+    assert multi.host == "www.中国.icom.museum"
+    assert multi.raw_host == b"www.xn--fiqs8s.icom.museum"
+
+    # Preserve WHATWG / IDNA-2003 compatibility for valid punycode labels
+    # such as xn--n3h while keeping .host safe without raising IDNAError.
+    compat = httpx.URL("https://xn--n3h/")
+    assert compat.raw_host == b"xn--n3h"
+    assert compat.host == "xn--n3h"

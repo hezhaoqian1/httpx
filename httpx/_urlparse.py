@@ -124,11 +124,14 @@ URL_REGEX = re.compile(
 # :{port}        (optional)
 AUTHORITY_REGEX = re.compile(
     (
-        r"(?:(?P<userinfo>{userinfo})@)?" r"(?P<host>{host})" r":?(?P<port>{port})?"
+        r"(?:(?P<userinfo>{userinfo})@)?"
+        r"(?P<host>{host})"
+        r"(?::(?P<port>{port}))?"
     ).format(
         userinfo=".*",  # Any character sequence.
-        host="(\\[.*\\]|[^:@]*)",  # Either any character sequence excluding ':' or '@',
-        # or an IPv6 address enclosed within square brackets.
+        host=r"(\[[^\[\]]*\]|[^:@\[\]]*)",  # Either an IPv6 address enclosed
+        # within square brackets, or any character sequence excluding
+        # ':', '@', '[', or ']'.
         port=".*",  # Any character sequence.
     )
 )
@@ -144,7 +147,7 @@ COMPONENT_REGEX = {
     "query": re.compile("[^#]*"),
     "fragment": re.compile(".*"),
     "userinfo": re.compile("[^@]*"),
-    "host": re.compile("(\\[.*\\]|[^:]*)"),
+    "host": re.compile(r"(\[[^\[\]]*\]|[^:\[\]]*)"),
     "port": re.compile(".*"),
 }
 
@@ -236,10 +239,17 @@ def urlparse(url: str = "", **kwargs: str | None) -> ParseResult:
         port = kwargs["port"]
         kwargs["port"] = str(port) if isinstance(port, int) else port
 
-    # Replace "netloc" with "host and "port".
+    # Replace "netloc" with "host" and "port".
     if "netloc" in kwargs:
         netloc = kwargs.pop("netloc") or ""
-        kwargs["host"], _, kwargs["port"] = netloc.partition(":")
+        if netloc.startswith("["):
+            host, sep, rest = netloc.partition("]")
+            if not sep or (rest and not rest.startswith(":")):
+                raise InvalidURL("Invalid URL component 'netloc'")
+            kwargs["host"] = host + sep
+            kwargs["port"] = rest[1:] if rest else None
+        else:
+            kwargs["host"], _, kwargs["port"] = netloc.partition(":")
 
     # Replace "username" and/or "password" with "userinfo".
     if "username" in kwargs or "password" in kwargs:
@@ -257,7 +267,7 @@ def urlparse(url: str = "", **kwargs: str | None) -> ParseResult:
     # Ensure that IPv6 "host" addresses are always escaped with "[...]".
     if "host" in kwargs:
         host = kwargs.get("host") or ""
-        if ":" in host and not (host.startswith("[") and host.endswith("]")):
+        if ":" in host and "[" not in host and "]" not in host:
             kwargs["host"] = f"[{host}]"
 
     # If any keyword arguments are provided, ensure they are valid.
@@ -301,9 +311,9 @@ def urlparse(url: str = "", **kwargs: str | None) -> ParseResult:
     query = kwargs.get("query", url_dict["query"])
     frag = kwargs.get("fragment", url_dict["fragment"])
 
-    # The AUTHORITY_REGEX will always match, but may have empty components.
-    authority_match = AUTHORITY_REGEX.match(authority)
-    assert authority_match is not None
+    authority_match = AUTHORITY_REGEX.fullmatch(authority)
+    if authority_match is None:
+        raise InvalidURL(f"Invalid authority: {authority!r}")
     authority_dict = authority_match.groupdict()
 
     # * 'userinfo' and 'host' may be empty strings.
@@ -318,7 +328,7 @@ def urlparse(url: str = "", **kwargs: str | None) -> ParseResult:
     parsed_scheme: str = scheme.lower()
     parsed_userinfo: str = quote(userinfo, safe=USERINFO_SAFE)
     parsed_host: str = encode_host(host)
-    parsed_port: int | None = normalize_port(port, scheme)
+    parsed_port: int | None = normalize_port(port, parsed_scheme)
 
     has_scheme = parsed_scheme != ""
     has_authority = (
@@ -370,11 +380,14 @@ def encode_host(host: str) -> str:
         # [RFC3513] or later, is distinguished by enclosing the IP literal
         # within square brackets ("[" and "]").  This is the only place where
         # square bracket characters are allowed in the URI syntax."
+        inner = host[1:-1]
+        if "%" in inner:
+            raise InvalidURL(f"Invalid IPv6 address: {host!r}")
         try:
-            ipaddress.IPv6Address(host[1:-1])
+            ipaddress.IPv6Address(inner)
         except ipaddress.AddressValueError:
             raise InvalidURL(f"Invalid IPv6 address: {host!r}")
-        return host[1:-1]
+        return inner.lower()
 
     elif host.isascii():
         # Regular ASCII hostnames
@@ -383,7 +396,26 @@ def encode_host(host: str) -> str:
         #
         # reg-name    = *( unreserved / pct-encoded / sub-delims )
         WHATWG_SAFE = '"`{}%|\\'
-        return quote(host.lower(), safe=SUB_DELIMS + WHATWG_SAFE)
+        lower_host = host.lower()
+        if lower_host.startswith("xn--") or ".xn--" in lower_host:
+            try:
+                return idna.encode(lower_host).decode("ascii")
+            except idna.InvalidCodepoint:
+                # Preserve WHATWG/IDNA-2003 compatibility for valid punycode
+                # hostnames disallowed by strict IDNA-2008 (e.g. "xn--n3h").
+                stripped = lower_host[:-1] if lower_host.endswith(".") else lower_host
+                labels = stripped.split(".")
+                if len(stripped) > 253 or any(
+                    not label or len(label) > 63 for label in labels
+                ):
+                    raise InvalidURL(f"Invalid IDNA hostname: {host!r}")
+                try:
+                    lower_host.encode("ascii").decode("idna")
+                except UnicodeError:
+                    raise InvalidURL(f"Invalid IDNA hostname: {host!r}")
+            except idna.IDNAError:
+                raise InvalidURL(f"Invalid IDNA hostname: {host!r}")
+        return quote(lower_host, safe=SUB_DELIMS + WHATWG_SAFE)
 
     # IDNA hostnames
     try:
@@ -405,14 +437,17 @@ def normalize_port(port: str | int | None, scheme: str) -> int | None:
     if port is None or port == "":
         return None
 
+    port_str = str(port)
     try:
-        port_as_int = int(port)
+        if not (port_str.isascii() and port_str.isdigit()):
+            raise ValueError
+        port_as_int = int(port_str)
     except ValueError:
         raise InvalidURL(f"Invalid port: {port!r}")
 
     # See https://url.spec.whatwg.org/#url-miscellaneous
     default_port = {"ftp": 21, "http": 80, "https": 443, "ws": 80, "wss": 443}.get(
-        scheme
+        scheme.lower()
     )
     if port_as_int == default_port:
         return None

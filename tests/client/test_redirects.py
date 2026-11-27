@@ -445,3 +445,72 @@ async def test_async_invalid_redirect():
             await client.get(
                 "http://example.org/invalid_redirect", follow_redirects=True
             )
+
+
+@pytest.mark.parametrize(
+    "start_url,target_url,expect_proxy_auth",
+    [
+        ("https://example.org/start", "https://example.org/next", True),
+        ("https://example.org/start", "https://example.org:443/next", True),
+        ("https://example.org/start", "https://other.org/next", False),
+        ("http://example.org/start", "https://example.org/next", False),
+        ("https://example.org/start", "http://example.org/next", False),
+        ("https://example.org/start", "https://example.org:8443/next", False),
+    ],
+)
+@pytest.mark.anyio
+async def test_redirect_proxy_authorization_stripping(
+    start_url: str, target_url: str, expect_proxy_auth: bool
+) -> None:
+    seen_headers: list[httpx.Headers] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_headers.append(request.headers)
+        if request.url.path == "/start":
+            return httpx.Response(302, headers={"Location": target_url})
+        return httpx.Response(200)
+
+    headers = {
+        "Proxy-Authorization": "Basic cHJveHk6c2VjcmV0",
+        "Authorization": "Bearer token",
+    }
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), follow_redirects=True
+    ) as client:
+        response = await client.get(start_url, headers=headers)
+
+    assert response.status_code == 200
+    assert len(seen_headers) == 2
+    assert ("Proxy-Authorization" in seen_headers[1]) is expect_proxy_auth
+
+
+@pytest.mark.parametrize(
+    "bad_location",
+    [
+        "https://xn--/",
+        "https://[::1%eth0]/",
+        "http://[::1]8080/",
+        "http://example.org:-1/",
+    ],
+)
+@pytest.mark.anyio
+async def test_redirect_malformed_location_raises_remote_protocol_error(
+    bad_location: str,
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(302, headers={"Location": bad_location})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), follow_redirects=True
+    ) as client:
+        with pytest.raises(httpx.RemoteProtocolError):
+            await client.get("https://example.org/start")
+
+
+def test_same_origin_and_https_redirect_reject_empty_host() -> None:
+    from httpx._client import _is_https_redirect, _same_origin
+
+    rel_a = httpx.URL("/a")
+    rel_b = httpx.URL("/b")
+    assert not _same_origin(rel_a, rel_b)
+    assert not _is_https_redirect(httpx.URL("http:///a"), httpx.URL("https:///a"))

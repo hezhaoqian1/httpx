@@ -159,7 +159,9 @@ class FileField:
             raise TypeError(
                 "Multipart file uploads require 'io.BytesIO', not 'io.StringIO'."
             )
-        if isinstance(fileobj, io.TextIOBase):
+        if isinstance(fileobj, io.TextIOBase) or isinstance(
+            getattr(fileobj, "file", None), io.TextIOBase
+        ):
             raise TypeError(
                 "Multipart file uploads must be opened in binary mode, not text mode."
             )

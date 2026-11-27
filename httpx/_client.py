@@ -63,7 +63,7 @@ def _is_https_redirect(url: URL, location: URL) -> bool:
     """
     Return 'True' if 'location' is a HTTPS upgrade of 'url'
     """
-    if url.host != location.host:
+    if not url.raw_host or url.raw_host != location.raw_host:
         return False
 
     return (
@@ -85,8 +85,9 @@ def _same_origin(url: URL, other: URL) -> bool:
     Return 'True' if the given URLs share the same origin.
     """
     return (
-        url.scheme == other.scheme
-        and url.host == other.host
+        bool(url.raw_host)
+        and url.scheme == other.scheme
+        and url.raw_host == other.raw_host
         and _port_or_default(url) == _port_or_default(other)
     )
 
@@ -522,24 +523,24 @@ class BaseClient:
 
         try:
             url = URL(location)
+
+            # Handle malformed 'Location' headers that are "absolute" form,
+            # have no host. See: https://github.com/encode/httpx/issues/771
+            if url.scheme and not url.host:
+                url = url.copy_with(host=request.url.host)
+
+            # Facilitate relative 'Location' headers, as allowed by RFC 7231.
+            # (e.g. '/path/to/resource' instead of 'http://domain.tld/path/to/resource')
+            if url.is_relative_url:
+                url = request.url.join(url)
+
+            # Attach previous fragment if needed (RFC 7231 7.1.2)
+            if request.url.fragment and not url.fragment:
+                url = url.copy_with(fragment=request.url.fragment)
         except InvalidURL as exc:
             raise RemoteProtocolError(
                 f"Invalid URL in location header: {exc}.", request=request
             ) from None
-
-        # Handle malformed 'Location' headers that are "absolute" form, have no host.
-        # See: https://github.com/encode/httpx/issues/771
-        if url.scheme and not url.host:
-            url = url.copy_with(host=request.url.host)
-
-        # Facilitate relative 'Location' headers, as allowed by RFC 7231.
-        # (e.g. '/path/to/resource' instead of 'http://domain.tld/path/to/resource')
-        if url.is_relative_url:
-            url = request.url.join(url)
-
-        # Attach previous fragment if needed (RFC 7231 7.1.2)
-        if request.url.fragment and not url.fragment:
-            url = url.copy_with(fragment=request.url.fragment)
 
         return url
 
@@ -554,6 +555,11 @@ class BaseClient:
                 # Strip Authorization headers when responses are redirected
                 # away from the origin. (Except for direct HTTP to HTTPS redirects.)
                 headers.pop("Authorization", None)
+
+            # Always strip Proxy-Authorization headers when responses are redirected
+            # away from the origin, including HTTP to HTTPS upgrades where a
+            # different proxy or CONNECT tunnel may be used.
+            headers.pop("Proxy-Authorization", None)
 
             # Update the Host header.
             headers["Host"] = url.netloc.decode("ascii")

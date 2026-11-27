@@ -332,6 +332,8 @@ def _requests_sync_multipart_upload(
 
 def _make_httpx_async_small(
     concurrency: int,
+    *,
+    backend: str = "default",
 ) -> typing.Callable[[_e2e._LoopbackBenchServer, int, int, int], list[int]]:
     def _runner(
         server: _e2e._LoopbackBenchServer, warmup: int, rounds: int, count: int
@@ -350,9 +352,10 @@ def _make_httpx_async_small(
                 base_quota + (1 if idx < rem else 0) for idx in range(concurrency)
             ]
             timings_ns: list[int] = []
+            transport = _e2e.make_async_transport(backend, limits=limits)
             async with httpx.AsyncClient(
+                transport=transport,
                 base_url=server.base_url,
-                limits=limits,
                 headers=headers,
                 trust_env=False,
             ) as client:
@@ -447,6 +450,8 @@ def _make_aiohttp_async_small(
 
 def _make_httpx_async_stream(
     path: str,
+    *,
+    backend: str = "default",
 ) -> typing.Callable[[_e2e._LoopbackBenchServer, int, int, int], list[int]]:
     def _runner(
         server: _e2e._LoopbackBenchServer, warmup: int, rounds: int, count: int
@@ -454,8 +459,9 @@ def _make_httpx_async_stream(
         async def _run() -> list[int]:
             limits = httpx.Limits(max_connections=1, max_keepalive_connections=1)
             timings_ns: list[int] = []
+            transport = _e2e.make_async_transport(backend, limits=limits)
             async with httpx.AsyncClient(
-                base_url=server.base_url, limits=limits, trust_env=False
+                transport=transport, base_url=server.base_url, trust_env=False
             ) as client:
                 for r_idx in range(warmup + rounds):
                     gc.collect()
@@ -528,42 +534,52 @@ def _make_aiohttp_async_stream(
     return _runner
 
 
-def _httpx_async_multipart_upload(
-    server: _e2e._LoopbackBenchServer, warmup: int, rounds: int, count: int
-) -> list[int]:
-    fields, blob = _e2e._make_upload_fixtures()
+def _make_httpx_async_multipart_upload(
+    *, backend: str = "default"
+) -> typing.Callable[[_e2e._LoopbackBenchServer, int, int, int], list[int]]:
+    def _runner(
+        server: _e2e._LoopbackBenchServer, warmup: int, rounds: int, count: int
+    ) -> list[int]:
+        fields, blob = _e2e._make_upload_fixtures()
 
-    async def _run() -> list[int]:
-        limits = httpx.Limits(max_connections=1, max_keepalive_connections=1)
-        timings_ns: list[int] = []
-        async with httpx.AsyncClient(
-            base_url=server.base_url, limits=limits, trust_env=False
-        ) as client:
-            for r_idx in range(warmup + rounds):
-                gc.collect()
-                start = time.perf_counter_ns()
-                for _ in range(count):
-                    resp = await client.post(
-                        "/upload",
-                        data=fields,
-                        files={
-                            "artifact": (
-                                "payload.bin",
-                                io.BytesIO(blob),
-                                "application/octet-stream",
+        async def _run() -> list[int]:
+            limits = httpx.Limits(max_connections=1, max_keepalive_connections=1)
+            timings_ns: list[int] = []
+            transport = _e2e.make_async_transport(backend, limits=limits)
+            async with httpx.AsyncClient(
+                transport=transport, base_url=server.base_url, trust_env=False
+            ) as client:
+                for r_idx in range(warmup + rounds):
+                    gc.collect()
+                    start = time.perf_counter_ns()
+                    for _ in range(count):
+                        resp = await client.post(
+                            "/upload",
+                            data=fields,
+                            files={
+                                "artifact": (
+                                    "payload.bin",
+                                    io.BytesIO(blob),
+                                    "application/octet-stream",
+                                )
+                            },
+                        )
+                        if resp.status_code != 200:
+                            raise AssertionError(
+                                f"Unexpected status: {resp.status_code}"
                             )
-                        },
-                    )
-                    if resp.status_code != 200:
-                        raise AssertionError(f"Unexpected status: {resp.status_code}")
-                    if int(resp.json()["received"]) <= UPLOAD_FILE_BYTES:
-                        raise AssertionError("Multipart payload truncated on server.")
-                elapsed = time.perf_counter_ns() - start
-                if r_idx >= warmup:
-                    timings_ns.append(elapsed)
-        return timings_ns
+                        if int(resp.json()["received"]) <= UPLOAD_FILE_BYTES:
+                            raise AssertionError(
+                                "Multipart payload truncated on server."
+                            )
+                    elapsed = time.perf_counter_ns() - start
+                    if r_idx >= warmup:
+                        timings_ns.append(elapsed)
+            return timings_ns
 
-    return asyncio.run(_run())
+        return asyncio.run(_run())
+
+    return _runner
 
 
 def _aiohttp_async_multipart_upload(
@@ -617,7 +633,7 @@ def _aiohttp_async_multipart_upload(
 # ---------------------------------------------------------------------------
 
 
-def build_head_to_head_specs() -> list[HeadToHeadSpec]:
+def build_head_to_head_specs(*, backend: str = "default") -> list[HeadToHeadSpec]:
     return [
         # Sync: httpx.Client vs requests.Session
         HeadToHeadSpec(
@@ -663,7 +679,7 @@ def build_head_to_head_specs() -> list[HeadToHeadSpec]:
             competitor="aiohttp",
             requests_per_round=500,
             bytes_per_request=0,
-            run_httpx=_make_httpx_async_small(1),
+            run_httpx=_make_httpx_async_small(1, backend=backend),
             run_other=_make_aiohttp_async_small(1),
         ),
         HeadToHeadSpec(
@@ -672,7 +688,7 @@ def build_head_to_head_specs() -> list[HeadToHeadSpec]:
             competitor="aiohttp",
             requests_per_round=500,
             bytes_per_request=0,
-            run_httpx=_make_httpx_async_small(8),
+            run_httpx=_make_httpx_async_small(8, backend=backend),
             run_other=_make_aiohttp_async_small(8),
         ),
         HeadToHeadSpec(
@@ -681,7 +697,7 @@ def build_head_to_head_specs() -> list[HeadToHeadSpec]:
             competitor="aiohttp",
             requests_per_round=640,
             bytes_per_request=0,
-            run_httpx=_make_httpx_async_small(32),
+            run_httpx=_make_httpx_async_small(32, backend=backend),
             run_other=_make_aiohttp_async_small(32),
         ),
         HeadToHeadSpec(
@@ -690,7 +706,7 @@ def build_head_to_head_specs() -> list[HeadToHeadSpec]:
             competitor="aiohttp",
             requests_per_round=10,
             bytes_per_request=LARGE_PAYLOAD_BYTES,
-            run_httpx=_make_httpx_async_stream("/large-plain"),
+            run_httpx=_make_httpx_async_stream("/large-plain", backend=backend),
             run_other=_make_aiohttp_async_stream("/large-plain"),
         ),
         HeadToHeadSpec(
@@ -699,7 +715,7 @@ def build_head_to_head_specs() -> list[HeadToHeadSpec]:
             competitor="aiohttp",
             requests_per_round=10,
             bytes_per_request=LARGE_PAYLOAD_BYTES,
-            run_httpx=_make_httpx_async_stream("/large-gzip"),
+            run_httpx=_make_httpx_async_stream("/large-gzip", backend=backend),
             run_other=_make_aiohttp_async_stream("/large-gzip"),
         ),
         HeadToHeadSpec(
@@ -708,7 +724,7 @@ def build_head_to_head_specs() -> list[HeadToHeadSpec]:
             competitor="aiohttp",
             requests_per_round=20,
             bytes_per_request=UPLOAD_FILE_BYTES,
-            run_httpx=_httpx_async_multipart_upload,
+            run_httpx=_make_httpx_async_multipart_upload(backend=backend),
             run_other=_aiohttp_async_multipart_upload,
         ),
     ]
@@ -784,6 +800,7 @@ def format_comparison_table(
         (
             f"- **Config**: warmup={metadata['warmup']} | "
             f"rounds={metadata['rounds']} | scale={metadata['scale']} | "
+            f"backend={metadata.get('backend', 'default')} | "
             f"2MiB gzip wire={metadata['large_gzip_wire_bytes']:,} B"
         ),
         (
@@ -840,6 +857,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Optional substring filter on scenario, category, or competitor.",
     )
     parser.add_argument(
+        "--backend",
+        choices=("default", "asyncio"),
+        default="default",
+        help="Async network backend for httpx: 'default' or 'asyncio' (opt-in).",
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         dest="as_json",
@@ -861,7 +884,7 @@ def main(argv: list[str] | None = None) -> int:
         "aiohttp": aiohttp_mod,
     }
 
-    specs = build_head_to_head_specs()
+    specs = build_head_to_head_specs(backend=args.backend)
     if args.filter:
         needle = args.filter.lower()
         specs = [
@@ -877,6 +900,7 @@ def main(argv: list[str] | None = None) -> int:
             "python_version": platform.python_version(),
             "platform": platform.platform(),
             "httpx_version": httpx.__version__,
+            "backend": args.backend,
             "requests_version": _module_version(requests_mod),
             "aiohttp_version": _module_version(aiohttp_mod),
             "warmup": args.warmup,

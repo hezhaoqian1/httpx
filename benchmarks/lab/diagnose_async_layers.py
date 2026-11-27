@@ -261,11 +261,13 @@ def _measure_async_download(
     warmup: int,
     reqs: int,
     profile: bool,
+    backend: str = "default",
 ) -> tuple[float, int, cProfile.Profile | None]:
     async def _run() -> tuple[float, int, cProfile.Profile | None]:
         limits = httpx.Limits(max_connections=1, max_keepalive_connections=1)
+        transport = _e2e.make_async_transport(backend, limits=limits)
         async with httpx.AsyncClient(
-            base_url=server.base_url, limits=limits, trust_env=False
+            transport=transport, base_url=server.base_url, trust_env=False
         ) as client:
             for _ in range(warmup):
                 async with client.stream("GET", "/large-plain") as w:
@@ -296,7 +298,9 @@ def _measure_async_download(
     return asyncio.run(_run())
 
 
-def run_diagnostic(*, reqs: int, warmup: int) -> DiagnosticReport:
+def run_diagnostic(
+    *, reqs: int, warmup: int, backend: str = "default"
+) -> DiagnosticReport:
     httpx_dir_norm = os.path.normcase(os.path.dirname(os.path.abspath(httpx.__file__)))
     httpx_prefix_norm = httpx_dir_norm + os.sep
 
@@ -306,7 +310,7 @@ def run_diagnostic(*, reqs: int, warmup: int) -> DiagnosticReport:
             server, warmup=warmup, reqs=reqs, profile=False
         )
         async_wall_ms, async_chunks, _ = _measure_async_download(
-            server, warmup=warmup, reqs=reqs, profile=False
+            server, warmup=warmup, reqs=reqs, profile=False, backend=backend
         )
 
         # 2. Profiled runs for 6-layer attribution & per-chunk async counters
@@ -314,7 +318,7 @@ def run_diagnostic(*, reqs: int, warmup: int) -> DiagnosticReport:
             server, warmup=1, reqs=reqs, profile=True
         )
         _, async_prof_chunks, async_pr = _measure_async_download(
-            server, warmup=1, reqs=reqs, profile=True
+            server, warmup=1, reqs=reqs, profile=True, backend=backend
         )
 
     assert sync_pr is not None and async_pr is not None
@@ -357,7 +361,8 @@ def format_report(report: DiagnosticReport, metadata: dict[str, typing.Any]) -> 
     lines = [
         (
             f"## HTTPX Async vs Sync 2 MiB Download Layer Diagnostic "
-            f"(Python {metadata['python_version']}, httpx {metadata['httpx_version']})"
+            f"(Python {metadata['python_version']}, httpx {metadata['httpx_version']}, "
+            f"backend={metadata.get('backend', 'default')})"
         ),
         "",
         "### 1. Unprofiled Wall Time & Throughput",
@@ -465,6 +470,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Number of warmup downloads before timing (default: 2).",
     )
     parser.add_argument(
+        "--backend",
+        choices=("default", "asyncio"),
+        default="default",
+        help="Async network backend: 'default' (httpcore) or 'asyncio' (opt-in).",
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         dest="as_json",
@@ -481,12 +492,13 @@ def main(argv: list[str] | None = None) -> int:
         "python_version": platform.python_version(),
         "platform": platform.platform(),
         "httpx_version": httpx.__version__,
+        "backend": args.backend,
         "reqs": args.reqs,
         "warmup": args.warmup,
         "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
     }
 
-    report = run_diagnostic(reqs=args.reqs, warmup=args.warmup)
+    report = run_diagnostic(reqs=args.reqs, warmup=args.warmup, backend=args.backend)
     if args.as_json:
         print(
             json.dumps(

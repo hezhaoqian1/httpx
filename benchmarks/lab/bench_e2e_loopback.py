@@ -386,6 +386,24 @@ def _make_upload_fixtures() -> tuple[dict[str, str], bytes]:
     return fields, blob
 
 
+def make_async_transport(
+    backend: str,
+    *,
+    limits: httpx.Limits,
+) -> httpx.AsyncHTTPTransport:
+    if backend == "asyncio":
+        from httpx._transports._asyncio_backend import _AsyncIONetworkBackend
+
+        return httpx.AsyncHTTPTransport(
+            limits=limits,
+            trust_env=False,
+            network_backend=_AsyncIONetworkBackend(),
+        )
+    if backend == "default":
+        return httpx.AsyncHTTPTransport(limits=limits, trust_env=False)
+    raise ValueError(f"Unsupported backend: {backend!r}")
+
+
 def _bench_sync_keepalive_small(
     server: _LoopbackBenchServer, warmup: int, rounds: int, count: int
 ) -> list[int]:
@@ -412,77 +430,93 @@ def _bench_sync_keepalive_small(
     return timings_ns
 
 
-def _bench_async_keepalive_small(
-    server: _LoopbackBenchServer, warmup: int, rounds: int, count: int
-) -> list[int]:
-    async def _run() -> list[int]:
-        limits = httpx.Limits(max_connections=1, max_keepalive_connections=1)
-        params = {"page": "2", "sort": "desc"}
-        headers = {"Accept": "application/json", "X-Client-Trace": "bench-async"}
-        timings_ns: list[int] = []
-        async with httpx.AsyncClient(
-            base_url=server.base_url,
-            limits=limits,
-            headers=headers,
-            trust_env=False,
-        ) as client:
-            for r_idx in range(warmup + rounds):
-                gc.collect()
-                start = time.perf_counter_ns()
-                for _ in range(count):
-                    resp = await client.get("/small", params=params)
-                    if resp.status_code != 200 or len(resp.content) == 0:
-                        raise AssertionError(f"Unexpected response: {resp.status_code}")
-                elapsed = time.perf_counter_ns() - start
-                if r_idx >= warmup:
-                    timings_ns.append(elapsed)
-        return timings_ns
+def _make_async_keepalive_small(
+    backend: str = "default",
+) -> typing.Callable[[_LoopbackBenchServer, int, int, int], list[int]]:
+    def _runner(
+        server: _LoopbackBenchServer, warmup: int, rounds: int, count: int
+    ) -> list[int]:
+        async def _run() -> list[int]:
+            limits = httpx.Limits(max_connections=1, max_keepalive_connections=1)
+            params = {"page": "2", "sort": "desc"}
+            headers = {"Accept": "application/json", "X-Client-Trace": "bench-async"}
+            timings_ns: list[int] = []
+            transport = make_async_transport(backend, limits=limits)
+            async with httpx.AsyncClient(
+                transport=transport,
+                base_url=server.base_url,
+                headers=headers,
+                trust_env=False,
+            ) as client:
+                for r_idx in range(warmup + rounds):
+                    gc.collect()
+                    start = time.perf_counter_ns()
+                    for _ in range(count):
+                        resp = await client.get("/small", params=params)
+                        if resp.status_code != 200 or len(resp.content) == 0:
+                            raise AssertionError(
+                                f"Unexpected response: {resp.status_code}"
+                            )
+                    elapsed = time.perf_counter_ns() - start
+                    if r_idx >= warmup:
+                        timings_ns.append(elapsed)
+            return timings_ns
 
-    return asyncio.run(_run())
+        return asyncio.run(_run())
+
+    return _runner
 
 
-def _bench_async_concurrent_pool_8(
-    server: _LoopbackBenchServer, warmup: int, rounds: int, count: int
-) -> list[int]:
+def _make_async_concurrent_pool_8(
+    backend: str = "default",
+) -> typing.Callable[[_LoopbackBenchServer, int, int, int], list[int]]:
     concurrency = 8
 
-    async def _run() -> list[int]:
-        limits = httpx.Limits(
-            max_connections=concurrency, max_keepalive_connections=concurrency
-        )
-        params = {"page": "2", "sort": "desc"}
-        headers = {"Accept": "application/json", "X-Client-Trace": "bench-pool8"}
-        timings_ns: list[int] = []
-        async with httpx.AsyncClient(
-            base_url=server.base_url,
-            limits=limits,
-            headers=headers,
-            trust_env=False,
-        ) as client:
-            base_quota, rem = divmod(count, concurrency)
-            worker_quotas = [
-                base_quota + (1 if idx < rem else 0) for idx in range(concurrency)
-            ]
+    def _runner(
+        server: _LoopbackBenchServer, warmup: int, rounds: int, count: int
+    ) -> list[int]:
+        async def _run() -> list[int]:
+            limits = httpx.Limits(
+                max_connections=concurrency, max_keepalive_connections=concurrency
+            )
+            params = {"page": "2", "sort": "desc"}
+            headers = {"Accept": "application/json", "X-Client-Trace": "bench-pool8"}
+            timings_ns: list[int] = []
+            transport = make_async_transport(backend, limits=limits)
+            async with httpx.AsyncClient(
+                transport=transport,
+                base_url=server.base_url,
+                headers=headers,
+                trust_env=False,
+            ) as client:
+                base_quota, rem = divmod(count, concurrency)
+                worker_quotas = [
+                    base_quota + (1 if idx < rem else 0) for idx in range(concurrency)
+                ]
 
-            async def _worker(n_reqs: int) -> None:
-                for _ in range(n_reqs):
-                    resp = await client.get("/small", params=params)
-                    if resp.status_code != 200 or len(resp.content) == 0:
-                        raise AssertionError(f"Unexpected response: {resp.status_code}")
+                async def _worker(n_reqs: int) -> None:
+                    for _ in range(n_reqs):
+                        resp = await client.get("/small", params=params)
+                        if resp.status_code != 200 or len(resp.content) == 0:
+                            raise AssertionError(
+                                f"Unexpected response: {resp.status_code}"
+                            )
 
-            for r_idx in range(warmup + rounds):
-                gc.collect()
-                start = time.perf_counter_ns()
-                async with anyio.create_task_group() as tg:
-                    for quota in worker_quotas:
-                        if quota > 0:
-                            tg.start_soon(_worker, quota)
-                elapsed = time.perf_counter_ns() - start
-                if r_idx >= warmup:
-                    timings_ns.append(elapsed)
-        return timings_ns
+                for r_idx in range(warmup + rounds):
+                    gc.collect()
+                    start = time.perf_counter_ns()
+                    async with anyio.create_task_group() as tg:
+                        for quota in worker_quotas:
+                            if quota > 0:
+                                tg.start_soon(_worker, quota)
+                    elapsed = time.perf_counter_ns() - start
+                    if r_idx >= warmup:
+                        timings_ns.append(elapsed)
+            return timings_ns
 
-    return asyncio.run(_run())
+        return asyncio.run(_run())
+
+    return _runner
 
 
 def _make_sync_stream_runner(
@@ -522,6 +556,8 @@ def _make_sync_stream_runner(
 
 def _make_async_stream_runner(
     path: str,
+    *,
+    backend: str = "default",
 ) -> typing.Callable[[_LoopbackBenchServer, int, int, int], list[int]]:
     def _runner(
         server: _LoopbackBenchServer, warmup: int, rounds: int, count: int
@@ -529,8 +565,9 @@ def _make_async_stream_runner(
         async def _run() -> list[int]:
             limits = httpx.Limits(max_connections=1, max_keepalive_connections=1)
             timings_ns: list[int] = []
+            transport = make_async_transport(backend, limits=limits)
             async with httpx.AsyncClient(
-                base_url=server.base_url, limits=limits, trust_env=False
+                transport=transport, base_url=server.base_url, trust_env=False
             ) as client:
                 for r_idx in range(warmup + rounds):
                     gc.collect()
@@ -592,45 +629,55 @@ def _bench_sync_multipart_upload(
     return timings_ns
 
 
-def _bench_async_multipart_upload(
-    server: _LoopbackBenchServer, warmup: int, rounds: int, count: int
-) -> list[int]:
-    fields, blob = _make_upload_fixtures()
+def _make_async_multipart_upload(
+    backend: str = "default",
+) -> typing.Callable[[_LoopbackBenchServer, int, int, int], list[int]]:
+    def _runner(
+        server: _LoopbackBenchServer, warmup: int, rounds: int, count: int
+    ) -> list[int]:
+        fields, blob = _make_upload_fixtures()
 
-    async def _run() -> list[int]:
-        limits = httpx.Limits(max_connections=1, max_keepalive_connections=1)
-        timings_ns: list[int] = []
-        async with httpx.AsyncClient(
-            base_url=server.base_url, limits=limits, trust_env=False
-        ) as client:
-            for r_idx in range(warmup + rounds):
-                gc.collect()
-                start = time.perf_counter_ns()
-                for _ in range(count):
-                    resp = await client.post(
-                        "/upload",
-                        data=fields,
-                        files={
-                            "artifact": (
-                                "payload.bin",
-                                io.BytesIO(blob),
-                                "application/octet-stream",
+        async def _run() -> list[int]:
+            limits = httpx.Limits(max_connections=1, max_keepalive_connections=1)
+            timings_ns: list[int] = []
+            transport = make_async_transport(backend, limits=limits)
+            async with httpx.AsyncClient(
+                transport=transport, base_url=server.base_url, trust_env=False
+            ) as client:
+                for r_idx in range(warmup + rounds):
+                    gc.collect()
+                    start = time.perf_counter_ns()
+                    for _ in range(count):
+                        resp = await client.post(
+                            "/upload",
+                            data=fields,
+                            files={
+                                "artifact": (
+                                    "payload.bin",
+                                    io.BytesIO(blob),
+                                    "application/octet-stream",
+                                )
+                            },
+                        )
+                        if resp.status_code != 200:
+                            raise AssertionError(
+                                f"Unexpected status: {resp.status_code}"
                             )
-                        },
-                    )
-                    if resp.status_code != 200:
-                        raise AssertionError(f"Unexpected status: {resp.status_code}")
-                    if int(resp.json()["received"]) <= UPLOAD_FILE_BYTES:
-                        raise AssertionError("Multipart payload truncated on server.")
-                elapsed = time.perf_counter_ns() - start
-                if r_idx >= warmup:
-                    timings_ns.append(elapsed)
-        return timings_ns
+                        if int(resp.json()["received"]) <= UPLOAD_FILE_BYTES:
+                            raise AssertionError(
+                                "Multipart payload truncated on server."
+                            )
+                    elapsed = time.perf_counter_ns() - start
+                    if r_idx >= warmup:
+                        timings_ns.append(elapsed)
+            return timings_ns
 
-    return asyncio.run(_run())
+        return asyncio.run(_run())
+
+    return _runner
 
 
-def build_e2e_benchmarks() -> list[E2EBenchmarkSpec]:
+def build_e2e_benchmarks(*, backend: str = "default") -> list[E2EBenchmarkSpec]:
     return [
         E2EBenchmarkSpec(
             name="sync_keepalive_small",
@@ -644,14 +691,14 @@ def build_e2e_benchmarks() -> list[E2EBenchmarkSpec]:
             category="keepalive",
             requests_per_round=500,
             bytes_per_request=0,
-            run_suite=_bench_async_keepalive_small,
+            run_suite=_make_async_keepalive_small(backend),
         ),
         E2EBenchmarkSpec(
             name="async_concurrent_pool_8",
             category="pool",
             requests_per_round=500,
             bytes_per_request=0,
-            run_suite=_bench_async_concurrent_pool_8,
+            run_suite=_make_async_concurrent_pool_8(backend),
         ),
         E2EBenchmarkSpec(
             name="sync_stream_2mb_plain",
@@ -665,7 +712,7 @@ def build_e2e_benchmarks() -> list[E2EBenchmarkSpec]:
             category="stream",
             requests_per_round=10,
             bytes_per_request=LARGE_PAYLOAD_BYTES,
-            run_suite=_make_async_stream_runner("/large-plain"),
+            run_suite=_make_async_stream_runner("/large-plain", backend=backend),
         ),
         E2EBenchmarkSpec(
             name="sync_stream_2mb_gzip",
@@ -679,7 +726,7 @@ def build_e2e_benchmarks() -> list[E2EBenchmarkSpec]:
             category="stream",
             requests_per_round=10,
             bytes_per_request=LARGE_PAYLOAD_BYTES,
-            run_suite=_make_async_stream_runner("/large-gzip"),
+            run_suite=_make_async_stream_runner("/large-gzip", backend=backend),
         ),
         E2EBenchmarkSpec(
             name="sync_multipart_upload_256k",
@@ -693,7 +740,7 @@ def build_e2e_benchmarks() -> list[E2EBenchmarkSpec]:
             category="multipart",
             requests_per_round=20,
             bytes_per_request=UPLOAD_FILE_BYTES,
-            run_suite=_bench_async_multipart_upload,
+            run_suite=_make_async_multipart_upload(backend),
         ),
     ]
 
@@ -746,8 +793,8 @@ def format_benchmark_table(
         f"HTTPX Real-Socket Loopback E2E Benchmarks "
         f"(Python {metadata['python_version']}, httpx {metadata['httpx_version']})",
         f"Warmup: {metadata['warmup']} | Rounds: {metadata['rounds']} | "
-        f"Scale: {metadata['scale']} | 2MiB gzip wire: "
-        f"{metadata['large_gzip_wire_bytes']:,} B",
+        f"Scale: {metadata['scale']} | Backend: {metadata.get('backend', 'default')} | "
+        f"2MiB gzip wire: {metadata['large_gzip_wire_bytes']:,} B",
         "",
         header,
         "-" * 92,
@@ -901,6 +948,8 @@ def _classify_profile_frame(
             if qualname.startswith(("BoundSyncStream.", "BoundAsyncStream.")):
                 return ("response_read_decode", rel_path)
             return ("client_and_other", rel_path)
+        if rel_path == "_transports/_asyncio_backend.py":
+            return ("socket_io_and_loop", rel_path)
         if rel_path == "_transports/default.py":
             if qualname.startswith(("ResponseStream.", "AsyncResponseStream.")):
                 return ("response_read_decode", rel_path)
@@ -1054,6 +1103,7 @@ def _run_profiles(
     scale: float,
     full_stack: bool = False,
     name_filter: str = "",
+    backend: str = "default",
 ) -> list[ProfileReport]:
     small_n = max(10, int(round(1000 * scale)))
     pool_n = max(16, int(round(1000 * scale)))
@@ -1097,9 +1147,11 @@ def _run_profiles(
     if _want("async_keepalive_small"):
 
         async def _profile_async_small() -> tuple[cProfile.Profile, float]:
+            limits = httpx.Limits(max_connections=1, max_keepalive_connections=1)
+            transport = make_async_transport(backend, limits=limits)
             async with httpx.AsyncClient(
+                transport=transport,
                 base_url=server.base_url,
-                limits=httpx.Limits(max_connections=1, max_keepalive_connections=1),
                 headers={
                     "Accept": "application/json",
                     "X-Client-Trace": "profile-async",
@@ -1140,9 +1192,10 @@ def _run_profiles(
                 max_connections=concurrency, max_keepalive_connections=concurrency
             )
             params = {"page": "2", "sort": "desc"}
+            transport = make_async_transport(backend, limits=limits)
             async with httpx.AsyncClient(
+                transport=transport,
                 base_url=server.base_url,
-                limits=limits,
                 headers={
                     "Accept": "application/json",
                     "X-Client-Trace": "profile-pool8",
@@ -1240,9 +1293,11 @@ def _run_profiles(
         async def _profile_async_stream(
             target_path: str = path,
         ) -> tuple[cProfile.Profile, float, int]:
+            limits = httpx.Limits(max_connections=1, max_keepalive_connections=1)
+            transport = make_async_transport(backend, limits=limits)
             async with httpx.AsyncClient(
+                transport=transport,
                 base_url=server.base_url,
-                limits=httpx.Limits(max_connections=1, max_keepalive_connections=1),
                 trust_env=False,
             ) as aclient:
                 async with aclient.stream("GET", target_path) as warm:
@@ -1449,6 +1504,12 @@ def main(argv: list[str] | None = None) -> int:
         help="With --profile, also include Top-20 full-stack frames across ALL libs.",
     )
     parser.add_argument(
+        "--backend",
+        choices=("default", "asyncio"),
+        default="default",
+        help="Async network backend: 'default' (httpcore) or 'asyncio' (opt-in).",
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         dest="as_json",
@@ -1468,6 +1529,7 @@ def main(argv: list[str] | None = None) -> int:
             "python_version": platform.python_version(),
             "platform": platform.platform(),
             "httpx_version": httpx.__version__,
+            "backend": args.backend,
             "warmup": args.warmup,
             "rounds": args.rounds,
             "scale": args.scale,
@@ -1483,6 +1545,7 @@ def main(argv: list[str] | None = None) -> int:
                 scale=args.scale,
                 full_stack=args.full_stack,
                 name_filter=args.filter,
+                backend=args.backend,
             )
             if args.as_json:
                 print(
@@ -1498,7 +1561,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(format_profile_reports(reports, metadata))
             return 0
 
-        specs = build_e2e_benchmarks()
+        specs = build_e2e_benchmarks(backend=args.backend)
         if args.filter:
             needle = args.filter.lower()
             specs = [

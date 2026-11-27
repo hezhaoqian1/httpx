@@ -9,9 +9,9 @@
 
 | Slot | Type | Role | `conversationId` | Ownership | Current Status |
 |---|---|---|---|---|---|
-| **Slot 1** | `httpx-core-agent` | Core Security & URL Engineer | `1c5d10f0-c863-42ec-94dc-570392384e5d` | `httpx/` ONLY | Round 1: Implementing PR-1 (Proxy-Auth strip, URL/port/IPv6/IDNA hardening, Windows multipart fix) |
-| **Slot 2** | `httpx-fuzz-bench-agent` | Parity, Fuzz & Bench Engineer | `223f71bb-d4d8-423a-b211-46b5ea1388b2` | `tests/lab/`, `benchmarks/lab/` ONLY | Round 1: Building `test_sync_async_parity.py`, `test_security_fuzzer.py`, `bench_core.py` |
-| **Slot 3** | `reviewer-agent` | Security & Parity Auditor (Read-Only) | `afa73618-9f58-41e9-9440-67db628c608d` | Read-only (ZERO writes) | Audit complete! Round 1B: Deep compatibility spec for PR-2/PR-3/PR-6 while PR-1 finishes |
+| **Slot 1** | `httpx-core-agent` | Core Security & URL Engineer | `1c5d10f0-c863-42ec-94dc-570392384e5d` | `httpx/` ONLY | Round 2: Implementing PR-2 (RISK-2: `DigestAuth` RFC 9110/7616 hardening) |
+| **Slot 2** | `httpx-fuzz-bench-agent` | Parity, Fuzz & Bench Engineer | `223f71bb-d4d8-423a-b211-46b5ea1388b2` | `tests/lab/`, `benchmarks/lab/` ONLY | Round 2B: Building `tests/lab/test_pr2_digest_auth.py` |
+| **Slot 3** | `reviewer-agent` | Security & Parity Auditor (Read-Only) | `afa73618-9f58-41e9-9440-67db628c608d` | Read-only (ZERO writes) | Approved PR-1 v3 + Lab Suites; standing by for PR-2 red-team review |
 
 ## Key Audit Findings Index (From `reviewer-agent` Round 1 Audit)
 
@@ -27,7 +27,9 @@
 - **Perf Hotspots**: `Headers.update` O(N*M) + encoding bug, `Headers.__contains__` list alloc & redundant `.lower()`, `Cookies.extract_cookies` unconditional `email.message.Message` allocation when no `Set-Cookie`, `urlparse` char loop & `quote()` regex on non-`%` strings, `ByteChunker`/`TextChunker`/`LineDecoder` buffer copies.
 
 ## Commits Landed on `ai-lab/httpx-hardening`
-- *(Pending Round 0 docs + PR-1 verification & red-team APPROVE)*
+1. `fe9b10e` `chore(lab): initialize baseline, roadmap, decisions, and agent registry`
+2. `17ee981` `fix(security): harden cross-origin Proxy-Authorization, URL/IPv6/IDNA parsing, and Windows multipart validation` (PR-1 v3 + RISK-1; `VERDICT: APPROVE`; 100% cov on all modified files)
+3. `fff7cd5` `test(lab): add deterministic Sync/Async parity harness, security fuzzer, and core micro-benchmarks` (251 lab tests, 28 benchmarks; `VERDICT: APPROVE`; 100% cov on `tests/lab/*`)
 
 ## Environment Notes
 - Windows PowerShell 5.1: do NOT use `&&` separator; use `; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }`.

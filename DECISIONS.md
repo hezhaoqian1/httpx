@@ -42,6 +42,16 @@ User hourly check-in confirmed next-hour priorities (synced to all 3 persistent 
    - Immediately transition to Phase 3 (**Large response streaming / Multipart / Headers / URL hot-path optimizations + `mypy` strictness**) with before/after `benchmarks/lab/bench_core.py` comparisons.
 3. **Host Resource Guard**: Single-process `pytest`, single heavy-task slot serialized via Director, lightweight benchmark defaults remain strictly active.
 
+## 2026-11-27 16:39 (+08:00) — User Priority Alignment & Test-Only System Proxy Isolation
+Explicit user authorization & roadmap ordering (synced to all 3 persistent subagents):
+1. **Commit Cadence**: Keep landing solid, red-team-reviewed PRs cleanly (minor non-blocking review suggestions tracked as follow-ups rather than stalling commits; deep security reviews encouraged). PR-1 v3 (`17ee981`) + Round 1 Lab Suites (`fff7cd5`) + Lab Docs (`fe9b10e`) already landed.
+2. **Test-Only Windows System Proxy Isolation**: Host Windows Registry sets system proxy `127.0.0.1:7890` which leaks into upstream `urllib.request.getproxies()` tests. Explicitly authorized adding a test-only `monkeypatch` fixture in `tests/conftest.py` (`clean_environ`) to isolate OS registry proxy lookup (`getproxies_registry`) while keeping `os.environ` proxy tests intact — NEVER change `httpx/` business logic for this.
+3. **Priority Order Locked**:
+   - **#1**: `DigestAuth` security hardening (**PR-2 / RISK-2**) — highest security priority (currently in deep red-team review).
+   - **#2**: Sync & Async stream/connection/mount cleanup leaks on exceptions & cancellation (**PR-7 / RISK-3 & RISK-5**) + `Multipart` CRLF (**PR-3 / RISK-4**, already underway in `_multipart.py`).
+   - **#3 (Later)**: Large-response throughput & hot-path performance optimizations (`Headers`/`Cookies`/`URL`/`Multipart`/`ByteChunker`).
+
+
 
 
 

@@ -4,6 +4,7 @@ import os
 import threading
 import time
 import typing
+import urllib.request
 
 import pytest
 import trustme
@@ -32,8 +33,14 @@ ENVIRONMENT_VARIABLES = {
 
 
 @pytest.fixture(scope="function", autouse=True)
-def clean_environ():
+def clean_environ(monkeypatch: pytest.MonkeyPatch) -> typing.Iterator[None]:
     """Keeps os.environ clean for every test without having to mock os.environ"""
+    monkeypatch.setattr(
+        urllib.request, "getproxies", urllib.request.getproxies_environment
+    )
+    monkeypatch.setattr(
+        httpx._utils, "getproxies", urllib.request.getproxies_environment
+    )
     original_environ = os.environ.copy()
     os.environ.clear()
     os.environ.update(

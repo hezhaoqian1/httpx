@@ -3,8 +3,8 @@
 Branch: `ai-lab/httpx-hardening` | Base: `e347fb5` (`0.29.0`) | Gate: Full Tests + `mypy --strict` + `ruff` + `reviewer-agent` `VERDICT: APPROVE` before every commit.
 
 ## Phase 1 — P0/P1 HTTP Security & Protocol Boundary Hardening
-- **PR-1 (In Progress — Slot 1)**: Redirect `Proxy-Authorization` cross-origin/upgrade stripping, `_redirect_url` full `InvalidURL` wrapping, `urlparse` uppercase-scheme default port, strict ASCII `0..65535` port validation, `AUTHORITY_REGEX` mandatory `:` before port (`[::1]8080` fix), IPv6 `netloc` `copy_with` + lowercase normalization, multi-label IDNA decoding & invalid punycode validation, and Windows `_TemporaryFileWrapper` text-mode multipart fix.
-- **PR-2 (Queued — P0)**: `DigestAuth` comprehensive security hardening (`_auth.py`, `_utils.py`):
+- **PR-1 (`17ee981` — DONE, APPROVED, 100% cov)**: Redirect `Proxy-Authorization` cross-origin/upgrade stripping, `_redirect_url` full `InvalidURL` wrapping, `urlparse` uppercase-scheme default port, strict ASCII port validation, `AUTHORITY_REGEX` & `COMPONENT_REGEX["host"]` anti-backtracking (`[::1]8080`, `[abc]8080`, `foo]bar`), IPv6 `netloc` `copy_with` + lowercase + `%zone` rejection, multi-label IDNA decoding + invalid punycode + `xn--n3h..` empty/overlong label validation, and Windows `_TemporaryFileWrapper` text-mode multipart fix.
+- **PR-2 (In Progress — Slot 1 & Slot 2 — P0 / RISK-2)**: `DigestAuth` comprehensive security hardening (`_auth.py`, `_utils.py`):
   - Origin-bound challenge caching (`scheme, host, port`) so credentials/nonces never leak across origins or HTTP downgrades.
   - Cross-origin redirect 401 guard (refuse to sign attacker-controlled cross-origin 401 challenges; handle same-origin redirect target URL properly).
   - Quoted-string escaping & CRLF/control-char rejection; case-insensitive RFC 7616 auth-param keys.
@@ -17,7 +17,7 @@ Branch: `ai-lab/httpx-hardening` | Base: `e347fb5` (`0.29.0`) | Gate: Full Tests
 - **PR-5 (Queued — P1)**: URL credential scrubbing in INFO logs, `Request.__repr__`, and `Response.raise_for_status()` (`_urls.py`, `_client.py`, `_models.py`) without altering `URL.__str__()`.
 
 ## Phase 2 — Dual-Stack Sync/Async Symmetry & Resource Leak Elimination
-- **PR-6 (In Progress — Slot 2)**: Build `tests/lab/test_sync_async_parity.py`, `tests/lab/test_security_fuzzer.py`, and `benchmarks/lab/bench_core.py`.
+- **PR-6 (`fff7cd5` — DONE, APPROVED, 100% cov)**: Built `tests/lab/test_sync_async_parity.py` (122 tests), `tests/lab/test_security_fuzzer.py` (71 tests), `tests/lab/test_pr1_hardening.py` (58 tests), and `benchmarks/lab/bench_core.py` (28 micro-benchmarks).
 - **PR-7 (Queued — P0/P1)**: Eliminate Sync/Async connection, transport, and generator leaks (`_client.py`, `_auth.py`, `_transports/default.py`):
   - Wrap post-transport `extract_cookies`/`logger.info` in `_send_single_request` with close-on-error.
   - Use rollback/stack cleanup in `Client.__enter__`/`__aenter__` and resilient close-all in `close`/`aclose`/`__exit__`/`__aexit__`.

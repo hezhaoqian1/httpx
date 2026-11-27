@@ -1,41 +1,40 @@
-# HTTPX Hardening Lab — Hourly Brief (12 Commits Landed & Pushed)
+# HTTPX Hardening Lab — Hourly Brief (18 Commits Landed & Pushed)
 
-- **Updated**: `2026-11-27 21:40 +08:00` | **Branch**: `ai-lab/httpx-hardening` (synced to `github/ai-lab/httpx-hardening`, base `encode/httpx@e347fb5`, HTTPX `0.29.0`)
+- **Updated**: `2026-11-27 22:36 +08:00` | **Branch**: `ai-lab/httpx-hardening` (synced to `github/ai-lab/httpx-hardening`, base `encode/httpx@e347fb5`, HTTPX `0.29.0`)
 - **Quality Gate**: Every commit passed `ruff format --diff`, `ruff check`, `mypy --strict`, single-process `pytest` + coverage, AND explicit read-only `reviewer-agent` `VERDICT: APPROVE`.
 
-## 1. Commits Landed & Pushed (12 Total)
-1. `fe9b10e` `chore(lab)`: Initialized `BASELINE.md`, `ROADMAP.md`, `MEMORY.md`, `DECISIONS.md`, `HOURLY_BRIEF.md`.
-2. `17ee981` **PR-1 v3 (Security)**: Stripped cross-origin & HTTP→HTTPS `Proxy-Authorization`, wrapped full `_redirect_url`, fixed IPv6 `%zone`/bracket backtracking/`netloc` `copy_with`, uppercase scheme default ports, multi-label IDNA, Windows text-mode multipart (100% cov).
-3. `fff7cd5` **PR-6 (Lab Harness)**: Added `test_sync_async_parity.py` (122 tests), `test_security_fuzzer.py` (71 tests), `bench_core.py` (28 micro-benchmarks) — 100% cov.
-4. `7a59b80` **Env Isolation**: Isolated host Windows registry proxy (`127.0.0.1:7890`) in `tests/conftest.py` (`clean_environ`), restoring 147/147 proxy/client/utils/exceptions tests.
-5. `fc97ce2` **PR-2 v2 (CRITICAL Security)**: Hardened `DigestAuth` origin binding, cross-origin 401 redirect hijack guard, O(N) RFC 9110 challenge parser, anti-poisoning commit order, quote escaping, 401 `Set-Cookie` merge (`_auth.py` 310/310 = 100%).
-6. `2edee08` **PR-3 v2 (HIGH Security)**: Prevented body-level multipart MIME header CRLF injection & boundary smuggling/desync, copied caller `Mapping`, eliminated `# type: ignore` (`_multipart.py` 178/178 = 100%).
-7. `4e506ad` **PR-7 v2 (HIGH Reliability)**: Eliminated Sync/Async stream, mount & auth-generator leaks using **bounded** cancellation shielding (`anyio.move_on_after`), mapped transport/stream `close`/`aclose` exceptions, fixed `max_redirects`/history, `DeflateDecoder` 0/1-byte chunks, `chunk_size <= 0`; verified with **6,000-request real loopback `h11` pool soak** + stuck-server cancel discard across Sync, `asyncio`, and `trio` (100% cov).
-8. `76da83c` **PR-4 v2 (MEDIUM Security)**: Hardened `URLPattern` 4-tuple priority, explicit default port preservation, IPv4/IPv6 CIDR & bracketed IPv6 matching, and `NO_PROXY` `ip:port`/`localhost:port` subdomain-spoofing defense (100% cov).
-9. `e88a2ab` **Loopback Bench + Upstream Catalogue**: Landed real-socket `127.0.0.1:0` `h11` E2E benchmark & profiler (`benchmarks/lab/bench_e2e_loopback.py`) and severity-sorted `UPSTREAM_CANDIDATES.md` (`CRITICAL` → `HIGH` → `MEDIUM`).
-10. `d26c969` **PR-5 + PR-8 + ASGI v2 + Bench v2**: URL password scrubbing (`_masked_str()`) in INFO logs, `Request.__repr__`, and `Response.raise_for_status()`; `ASGITransport` bounded shielded cleanup (`99/99 = 100%`, zero double-`aclose()`); `Response.encoding` callable default fix, `stream()` cookies deprecation parity, `Headers` `_explicit_encoding`/`__contains__`/`__eq__` hardening, `Cookies.set` `# type: ignore` removal; `bench_e2e_loopback.py` v2 (7-stage lifecycle profiler), `compare_e2e.py`, `test_pr11_api_and_typing_compat.py` (100% cov).
-11. `1f7b662` **Real-Socket Wire-Integrity Suite**: Added `tests/lab/test_pr9_pr10_loopback_e2e.py` (`8 passed`, `272/272 = 100.0%` cov across Sync, `asyncio`, and `trio` verifying keep-alive, `pool=8`, 256 KiB plain/gzip SHA-256, and multipart wire integrity).
-12. *(Committing now)* **Head-to-Head Competitor Suite (`bench_vs_competitors.py`)**: Fair local `127.0.0.1:0` loopback comparison (`httpx 0.29.0` vs `requests 2.34.2` & `aiohttp 3.14.5`) + competitor comparator in `compare_e2e.py` + `test_pr8_streaming_and_headers_edge.py` 100% coverage polish.
+## 1. Recent Commits Landed & Pushed (Commits #10–#18, All Synced to `github`)
+- `d26c969` **PR-5 + PR-8 + ASGI v2**: URL password scrubbing (`_masked_str`), `ASGITransport` bounded shielded cleanup (`99/99 = 100%`), `Response.encoding`/`stream()`/`Headers`/`Cookies.set` (`# type: ignore` removed), `bench_e2e_loopback.py` v2 (7-stage profiler), `compare_e2e.py`, `test_pr11_api_and_typing_compat.py` (100% cov).
+- `1f7b662` / `f4f206b` / `c6d0879` / `fb191cf` / `e23187a` / `0cf957b` / `0448b1a`: Real-socket wire-integrity & transport edge suites (`test_pr9_pr10_loopback_e2e.py`, `test_pr9_subclass_and_edge_contracts.py`, `test_pr10_multipart_and_urlparse_edges.py`, `test_pr10_client_auth_and_logging_contracts.py`, `test_pr10b_async_transport_edges.py`, `test_pr10b_tls_and_socket_edges.py` — all **100.0% genuine coverage** across Sync/`asyncio`/`trio`) + `bench_vs_competitors.py` + `bench_e2e_loopback.py --full-stack`.
+- `5341e32` **PR-9 v3 (Core Hot-Path Speedup)**: `Cookies.extract_cookies` zero-alloc fast-path (**`7.50 → 0.355 us`, `21.1x` faster!**), `Headers.update` (**`-45.8%`**), `Headers.__delitem__` (**`-44.7%`**), zero-alloc `Headers.__contains__`/`__getitem__`, `Request._prepare` direct prepend (with UTF-16 fallback), `Response.read()`/`aread()` direct fast-path, `URL.__eq__` fast-path (`InvalidURL → False`, `hash(URL) == hash(str)` preserved).
 
-## 2. Pre-Phase-3 Head-to-Head Baseline (`httpx 0.29.0` vs `requests 2.34.2` & `aiohttp 3.14.5`)
-Measured on Commit `1f7b662` against the **same local `127.0.0.1:0` `h11` loopback server** (`--rounds 5 --warmup 1`, `trust_env=False`, matched pool sizes):
+## 2. Full-Stack Diagnosis: Why Async 2 MiB Download Is ~1.83x–2x Slower Than Sync
+Measured on Commit `5341e32` (`20 × 2 MiB` plain streaming on local `127.0.0.1:0` `h11` server; unprofiled **Sync `86.0 ms` (`487.4 MB/s`) vs Async `157.9 ms` (`265.6 MB/s`) = `1.83x`**; chunk size identical at `64,927 B`, `32.0 chunks/req`):
 
-| Scenario | Competitor | `httpx` Pre-Opt (us/req · req/s · MB/s) | Competitor (us/req · req/s · MB/s) | Pre-Opt Ratio (`httpx / comp`) |
-|---|---|---:|---:|---:|
-| `async_multipart_upload_256k` | `aiohttp` | `17,601.7 us` · `56.8/s` · `14.9 MB/s` | `2,230.1 us` · `448.4/s` · `117.6 MB/s` | **`7.89x` slower** |
-| `sync_multipart_upload_256k` | `requests` | `10,307.6 us` · `97.0/s` · `25.4 MB/s` | `2,760.6 us` · `362.2/s` · `95.0 MB/s` | **`3.73x` slower** |
-| `async_concurrent_pool_32` | `aiohttp` | `2,810.3 us` · `355.8/s` | `773.1 us` · `1,293.5/s` | **`3.63x` slower** |
-| `async_concurrent_pool_8` | `aiohttp` | `2,481.3 us` · `403.0/s` | `796.1 us` · `1,256.2/s` | **`3.12x` slower** |
-| `async_stream_2mb_plain` | `aiohttp` | `8,253.3 us` · `121.2/s` · `254.1 MB/s` | `3,118.3 us` · `320.7/s` · `672.5 MB/s` | **`2.65x` slower** |
-| `async_keepalive_small` | `aiohttp` | `1,883.9 us` · `530.8/s` | `845.9 us` · `1,182.2/s` | **`2.23x` slower** |
-| `async_stream_2mb_gzip` | `aiohttp` | `12,541.6 us` · `79.7/s` · `167.2 MB/s` | `9,955.2 us` · `100.4/s` · `210.7 MB/s` | `1.26x` slower |
-| `sync_stream_2mb_plain` | `requests` | `4,106.9 us` · `243.5/s` · `510.6 MB/s` | `3,891.2 us` · `257.0/s` · `538.9 MB/s` | `1.06x` slower |
-| `sync_keepalive_small` | `requests` | `1,508.1 us` · `663.1/s` | `1,545.6 us` · `647.0/s` | `0.98x` (tied) |
-| `sync_stream_2mb_gzip` | `requests` | `11,701.6 us` · `85.5/s` · `179.2 MB/s` | `12,734.2 us` · `78.5/s` · `164.7 MB/s` | `0.92x` (faster) |
+| Layer | Sync Self (ms / %) | Async Self (ms / %) | Async − Sync Extra | Calls/Chunk (Sync → Async) |
+|---|---:|---:|---:|---:|
+| **`httpx`** | `13.31 ms` (`7.4%`) | `14.65 ms` (`5.3%`) | `+1.34 ms` (`1.4%` of gap) | `12.3 → 17.3` |
+| **`httpcore`** | `19.52 ms` (`10.8%`) | `24.65 ms` (`8.8%`) | `+5.13 ms` (`5.3%` of gap) | `15.6 → 21.6` |
+| **`anyio (+sniffio)`** | `0.00 ms` (`0.0%`) | **`35.77 ms` (`12.8%`)** | **`+35.77 ms` (`36.7%` of gap!)** | `0.0 → 33.6` |
+| **`h11`** | `39.41 ms` (`21.8%`) | `41.07 ms` (`14.7%`) | `+1.66 ms` (`1.7%` of gap) | `37.2 → 37.2` |
+| **`asyncio / OS socket`** | `80.59 ms` (`44.5%`) | **`113.90 ms` (`40.9%`)** | **`+33.31 ms` (`34.1%` of gap!)** | `2.6 → 91.9` |
+| **`stdlib / other`** (`contextlib`, etc.) | `28.11 ms` (`15.5%`) | **`48.59 ms` (`17.4%`)** | **`+20.48 ms` (`21.0%` of gap!)** | `61.9 → 124.3` |
 
-## 3. Root-Cause 7-Stage Lifecycle Breakdown & Active Phase 3 Plan
-- **Top 3 Verified Bottlenecks (from `bench_e2e_loopback.py --profile`)**:
-  1. **Multipart tiny-fragment storm (`7.89x` async / `3.73x` sync)**: `MultipartStream.iter_chunks()` yields ~89 tiny fragments/upload (`1,780` chunks / 20 reqs -> `61,334` `h11` calls + `12,422` socket calls). **PR-10** coalesces small metadata/form buffers up to `64 KiB` while keeping large files streaming incrementally.
-  2. **URL + Headers/Cookies + `Response.aread()`/`aclose()` per-request CPU (`2.23x`–`3.63x` async small & concurrent)**: `urlparse` (`164k` calls / 1k reqs, `10.3%` sync wall) + `Headers`/`Cookies` (`146k` calls / 1k reqs, `8.6%` sync wall — `Headers.encoding` `39k`x, unconditional `_CookieCompatRequest` + `email.message.Message` on 0-cookie responses) + `Response.aread()`/`aclose()` (`534 ms` / `250 ms` cum per 1k async reqs). **PR-9 (in flight now)** + **PR-10** attack all three directly.
-  3. **Multi-layer async streaming generators (`2.65x` on `async_stream_2mb_plain`)**: 5 nested generator/chunker/decoder layers (`aiter_bytes` → `_aclosing_iter` → `aiter_raw` → `ByteChunker` → `IdentityDecoder` → `BoundAsyncStream` → `AsyncResponseStream`). **PR-10** bypasses `ByteChunker` + `IdentityDecoder` when `chunk_size is None` (while preserving empty-chunk filtering and deterministic teardown).
-- **Next**: Complete & measure **PR-9** (`Before -> After` table right here!) → **PR-10** (`MultipartStream` coalescing + `urlparse`/`URL` + streaming bypass) → **PR-11** (`# type: ignore` elimination & complexity refactoring).
+- **Exact Per-Chunk Async Overhead**: **`8` chained `await` frames/chunk** (`2.03–2.09` gen resumes/chunk), **`1.50`–`1.68` event-loop `_run_once` turns/chunk**, **`1.09` `asyncio.TimerHandle` (`call_at`) scheduled & cancelled/chunk** (`anyio.fail_after`), **`0.54` `Future`/chunk**, and **`1.50` Windows IOCP `_loop_reading()` restarts/chunk** (caused by `anyio`'s per-chunk `pause_reading()`/`resume_reading()`).
+- **Verdict**: **~92% of the 2 MiB Async-vs-Sync gap sits in `anyio` + `asyncio/IOCP` + `contextlib` driven by `httpcore`'s `AnyIOBackend` & 64 KiB `READ_NUM_BYTES`** (documented as Downstream Candidates **D1 (`encode/httpcore`)** and **D2 (`agronholm/anyio`)** in `UPSTREAM_CANDIDATES.md`), while `httpx`'s own overhead dominates small keep-alive (`urlparse`/`Headers`/`Auth`/CMs) and multipart uploads (89 tiny fragments/upload).
+
+## 3. Head-to-Head Baseline (`httpx` vs `requests 2.34.2` & `aiohttp 3.14.5`) + Prototype Validation
+| Scenario | Competitor | Pre-Opt Ratio (`1f7b662`) | Post-PR-9 Ratio (`5341e32`) | Local Native-`asyncio` Prototype Impact (Same Server) |
+|---|---|---:|---:|---|
+| `sync_keepalive_small` | `requests` | `0.98x` | **`0.85x` (15% faster!)** | `headers_and_cookies` stage share `-67%` (`8.6% → 2.8%`) |
+| `async_keepalive_small` | `aiohttp` | `2.23x` | **`2.05x`** | `Proto-B` (`NativeIO+256K`): `2,362 → 1,532 us` (**`1.54x` faster**) |
+| `async_concurrent_pool_8` | `aiohttp` | `3.12x` | **`2.69x`** | PR-10A (`Auth`/CM/`urlparse`) + PR-10B (`NativeIO`) next |
+| `async_concurrent_pool_32` | `aiohttp` | `3.63x` | `3.71x` | `Proto-A`: `6,404 → 3,498 us` (**`1.83x`**); `Proto-B`: **`2,364 us` (`2.71x`!)** |
+| `async_stream_2mb_plain` | `aiohttp` | `2.65x` | `2.57x` | `Proto-A` (`64K`): `236 MB/s`; `Proto-B` (`256K`): **`417.8 MB/s` (`1.77x`!)** |
+| `async_multipart_upload_256k` | `aiohttp` | `7.89x` | `6.58x` | `Proto-A` (`64K`): **`10.0 → 109.9 MB/s` (`11.0x`!)**; `Proto-B`: **`125.4 MB/s`** |
+| `sync_multipart_upload_256k` | `requests` | `3.73x` | `4.16x` | **PR-10A** `MultipartStream` 64 KiB coalescing in flight now |
+
+## 4. Immediate Execution Plan
+1. **PR-10A (In Flight Now — `httpx-core-agent`)**: Fix every `httpx`-owned hotspot (`MultipartStream` 64 KiB coalescing, `urlparse`/`URL` compiled regex + zero-reparse, `BoundAsyncStream`/`aiter_bytes` layer collapse, `type(auth) is Auth`, `logger.isEnabledFor(INFO)`, non-generator `request_context`/`map_httpcore_exceptions`/`_shield_cancellation`) → measure & record Post-PR-10A table.
+2. **PR-10B (Next — `httpx/_transports/_asyncio_backend.py`)**: Integrate our `reviewer-agent`-vetted 8-invariant zero-copy `deque` native `asyncio` `AsyncNetworkBackend` via `httpcore`'s public `network_backend` API (Trio stays 100% on `httpcore.TrioBackend()`, zero monkey-patching, gated by all 18 real-socket TLS/ALPN/RST/`WriteTimeout`/cancel/soak tests) → measure & record Post-PR-10B table vs `requests` & `aiohttp`.
+3. **PR-11 (Final Phase 4)**: Eliminate 5–6 remaining `# type: ignore` suppressions, decompose `urlparse` (cc=50) & `encode_host` (cc=19), run final full-suite regression gate, and push to `github/ai-lab/httpx-hardening`.

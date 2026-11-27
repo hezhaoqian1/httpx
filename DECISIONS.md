@@ -108,6 +108,17 @@ User directive (synced to all 3 persistent subagents):
 3. **Zero Security/Parity Regressions & Continuous Push**:
    - Maintain 100% Sync/Async semantic parity and zero security/cancellation-shielding regressions; push every commit immediately to `github/ai-lab/httpx-hardening`.
 
+## 2026-11-27 22:24 (+08:00) — Stop-and-Diagnose Full-Stack 2 MiB Async Breakdown & Downstream Upstream Candidates
+User directives (synced to all 3 persistent subagents):
+1. **Exact Layer-by-Layer 2 MiB Async Download Diagnosis**:
+   - Run full-stack profiler on 2 MiB async download and report exact time share across **`httpx`**, **`httpcore`**, **`anyio`**, **`h11`**, and **`asyncio` / OS socket**, plus exact **average `await` / event-loop suspensions per chunk**.
+2. **Two-Track Remediation**:
+   - Bottlenecks inside **`httpx/`** -> fix directly in `httpx/` (**PR-10A**).
+   - Bottlenecks inside downstream **`httpcore`** / **`anyio`** -> build local prototype/backend fix (measuring exact speedup via `httpcore`'s public `network_backend` API in **PR-10B**), AND document root cause, profiler evidence, and fix in `UPSTREAM_CANDIDATES.md` explicitly noting which upstream repo (`encode/httpcore` / `agronholm/anyio`) each belongs to (**NEVER push to any upstream repo**).
+3. **Working-Tree Cleanliness & `HOURLY_BRIEF.md` Refresh**:
+   - Merge/push reviewed working-tree changes cleanly and refresh `HOURLY_BRIEF.md` with the full diagnosis + before/after results. Push every commit to `github/ai-lab/httpx-hardening`.
+
+
 
 
 

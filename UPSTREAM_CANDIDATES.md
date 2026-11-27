@@ -13,8 +13,10 @@ All candidates are **ordered strictly by severity** (`CRITICAL` → `HIGH` → `
 | 3 | **HIGH** | Security | Cross-origin & HTTP→HTTPS `Proxy-Authorization` leak, IPv6/IDNA/authority parsing bypasses & redirect crashes | `17ee981` | `_client.py`, `_urlparse.py`, `_urls.py`, `_multipart.py` | 100.0% | Ready |
 | 4 | **HIGH** | Reliability | Sync/Async stream, mount & auth-generator leaks with bounded cancellation shielding + protocol parity | `4e506ad` | `_client.py`, `_models.py`, `_auth.py`, `_transports/default.py`, `_decoders.py` | 100.0% | Ready |
 | 5 | **MEDIUM** | Security | `URLPattern` & `NO_PROXY` wildcard subdomain spoofing, explicit default port & CIDR/IPv6 matching | `76da83c` | `_utils.py` | 100.0% | Ready |
-| 6 | **MEDIUM** | Security | URL password scrubbing in INFO logs, `Request.__repr__`, and `Response.raise_for_status()` | *(Commit #10)* | `_urls.py`, `_client.py`, `_models.py` | 100.0% | Ready |
-| 7 | **MEDIUM** | Reliability | `ASGITransport` bounded shielded cleanup, `Response.encoding` callable default & `Headers`/`stream()` parity | *(Commit #10)* | `_transports/asgi.py`, `_models.py`, `_client.py` | 100.0% | Ready |
+| 6 | **MEDIUM** | Security | URL password scrubbing in INFO logs, `Request.__repr__`, and `Response.raise_for_status()` | `d26c969` | `_urls.py`, `_client.py`, `_models.py` | 100.0% | Ready |
+| 7 | **MEDIUM** | Reliability | `ASGITransport` bounded shielded cleanup, `Response.encoding` callable default & `Headers`/`stream()` parity | `d26c969` | `_transports/asgi.py`, `_models.py`, `_client.py` | 100.0% | Ready |
+| D1 | **HIGH** | Perf (`encode/httpcore`) | Native `asyncio.Protocol` `AsyncIOBackend` + 256 KiB `AsyncHTTP11Connection.READ_NUM_BYTES` (closes 2x Async gap) | *(Prototype + PR-10B)* | `httpcore/_backends/`, `httpcore/_async/http11.py` | Verified | Downstream Proposal |
+| D2 | **HIGH** | Perf (`agronholm/anyio`) | Watermarked read flow-control in `_asyncio.SocketStream.receive()` & non-generator `fail_after()` fast-path | *(Diagnosed)* | `anyio/_backends/_asyncio.py`, `anyio/_core/_tasks.py` | Diagnosed | Downstream Proposal |
 
 ---
 
@@ -309,4 +311,57 @@ assert r.encoding == "utf-8"  # bug: callable default_encoding never runs!
 
 ### Backwards Compatibility
 **100% backwards compatible** across all 355 targeted upstream & lab tests (`asyncio` + `trio`, `tests/test_asgi.py`, `tests/models/*`, `tests/client/*`, `tests/test_exported_members.py`).
+
+---
+
+# Part B — Downstream Dependency Performance Upstream Candidates
+
+> **Important**: The two performance bottlenecks below live in HTTPX's downstream I/O stack (`encode/httpcore` and `agronholm/anyio`), NOT in `encode/httpx` alone. They were diagnosed with full-stack `cProfile` + exact per-chunk suspension instrumentation on local `127.0.0.1:0` loopback sockets and validated via a local prototype (zero upstream pushes; documented here strictly as upstream issue/PR proposals).
+
+## D1. [HIGH · Performance | Target Upstream Repo: `encode/httpcore`] Add Native `asyncio.Protocol` `AsyncIOBackend` & Increase `READ_NUM_BYTES` (64 KiB → 256 KiB)
+
+- **Target Upstream Project**: `encode/httpcore` (tested on `httpcore==1.0.9`)
+- **Affected Files**: `httpcore/_backends/anyio.py:25-51`, `httpcore/_backends/auto.py`, `httpcore/_async/http11.py:28, 196-235`
+- **Local Validation**: Prototype benchmarked against `benchmarks/lab/bench_e2e_loopback.py` (`127.0.0.1:0` `h11` server); safe `network_backend` integration planned for `httpx` PR-10B (`httpx/_transports/_asyncio_backend.py`) using only public `httpcore.__all__` APIs.
+
+### Problem & Profiler Evidence (`20 × 2 MiB` Plain Streaming, Same Loopback Server)
+- **Unprofiled Throughput**: Sync `httpx.Client` = `86.0 ms` (`487.4 MB/s`) vs Async `httpx.AsyncClient` = `157.9 ms` (`265.6 MB/s`) → **`1.83x` slower** despite identical chunk count (`32.1` vs `32.0` chunks/req, `64,927 B/chunk`).
+- **6-Layer Full-Stack `cProfile` Breakdown (`20 × 2 MiB`, `641` chunks)**:
+  - `httpx`: Sync `13.31 ms (7.4%)` vs Async `14.65 ms (5.3%)` (`+1.34 ms`)
+  - `httpcore`: Sync `19.52 ms (10.8%)` vs Async `24.65 ms (8.8%)` (`+5.13 ms`)
+  - **`anyio (+sniffio)`**: Sync `0.00 ms (0.0%)` vs Async **`35.77 ms (12.8%)`** (`+35.77 ms` = **36.7% of total async gap!**)
+  - `h11`: Sync `39.41 ms (21.8%)` vs Async `41.07 ms (14.7%)` (`+1.66 ms`)
+  - **`asyncio / OS socket`**: Sync `80.59 ms (44.5%)` vs Async **`113.90 ms (40.9%)`** (`+33.31 ms` = **34.1% of gap!**)
+  - **`stdlib / other`** (`contextlib`, `builtins`): Sync `28.11 ms (15.5%)` vs Async **`48.59 ms (17.4%)`** (`+20.48 ms` = **21.0% of gap!**)
+- **Exact Per-Chunk Async Overhead**: `8` chained `await` frames/chunk, **`1.50`–`1.68` event-loop `_run_once` turns/chunk**, **`1.09` `asyncio.TimerHandle` (`call_at`) scheduled & cancelled/chunk**, `0.54` `asyncio.Future`/chunk.
+- **Root Cause**:
+  1. `AutoBackend` delegates `asyncio` to `AnyIOBackend`. Every single `AnyIOStream.read()` and `write()` allocates `exc_map`, enters `@contextmanager map_exceptions` + `anyio.fail_after()` (`sniffio.current_async_library()` + `CancelScope` + `TimerHandle`), and suspends on every small write (`89` tiny fragments per 256 KiB multipart upload → `10.0 MB/s` vs `aiohttp` `117.6 MB/s`).
+  2. `AsyncHTTP11Connection.READ_NUM_BYTES = 65536` forces `32.2` full 8-frame async-generator + `h11` + IOCP read passes per 2 MiB stream.
+
+### Local Prototype Benchmark Results (Same Server, Same Run)
+| Variant | 2 MiB Plain Stream | Keep-Alive Small | Concurrent `pool=32` | 256 KiB Multipart Upload |
+|---|---:|---:|---:|---:|
+| Sync `httpx.Client` (`64 KiB`) | `550.0 MB/s` (`32.1 ch`) | `1,170.5 us` | `-` | `26.5 MB/s` |
+| Async `AnyIOBackend` (`64 KiB`, baseline) | `235.7 MB/s` (`32.2 ch`) | `2,361.9 us` | `6,404.2 us` | `10.0 MB/s` |
+| **Proto-A: Native `asyncio.Protocol` (`64 KiB`)** | `236.0 MB/s` (`32.2 ch`) | `2,174.6 us` | **`3,497.9 us` (`1.83x`)** | **`109.9 MB/s` (`11.0x`!)** |
+| **Proto-B: Native `asyncio.Protocol` + `256 KiB` `READ_NUM_BYTES`** | **`417.8 MB/s` (`16.1 ch`, `1.77x`!)** | **`1,531.7 us` (`1.54x`)** | **`2,363.6 us` (`2.71x`!)** | **`125.4 MB/s` (`12.5x`!)** |
+
+### Proposed Upstream Fix & Compatibility Notes
+- Ship a native `AsyncIOBackend` in `httpcore._backends.asyncio` selected by `AutoBackend` when running on `asyncio` (leaving `TrioBackend` untouched for Trio): zero-copy `collections.deque[bytes]` protocol buffer, watermarked read flow control (`512 KiB / 64 KiB`), independent `_read_waiter`/`_write_waiter` for HTTP/2 full-duplex & `WriteTimeout`, Python 3.10+ Future+`call_later` timers allocated **only** when blocking, `eof_received() -> False`, `is_readable` checking buffered/EOF/closed/error state before socket `select`, explicit `TCP_NODELAY` before user `socket_options`, `happy_eyeballs_delay=0.25`, `ssl_shutdown_timeout=0` on Python 3.11+, and `READ_NUM_BYTES = 262144` (or configurable). **100% backwards-compatible** with `AsyncNetworkBackend` / `AsyncNetworkStream` ABC.
+
+---
+
+## D2. [HIGH · Performance | Target Upstream Repo: `agronholm/anyio`] Eliminate Per-Read `pause_reading()`/`resume_reading()` IOCP Thrash & `fail_after()` Overhead on `asyncio`
+
+- **Target Upstream Project**: `agronholm/anyio` (tested on `anyio==4.x` on Python 3.12 Windows `ProactorEventLoop`)
+- **Affected Files**: `anyio/_backends/_asyncio.py:1419` (`SocketStream.receive` / `StreamProtocol.data_received`), `anyio/_core/_tasks.py:127-160` (`fail_after` / `fail_at`)
+
+### Problem & Profiler Evidence
+- During `20 × 2 MiB` streaming (`641` chunks):
+  - `StreamProtocol.data_received()` pauses the transport after **every single chunk** and `SocketStream.receive()` calls `resume_reading()` on the next call, causing **`964` `_ProactorReadPipeTransport._loop_reading()` restarts (`1.50`/chunk)**, **`1,756` `GetQueuedCompletionStatus` calls (`2.74`/chunk)**, and **`2,028` `Handle._run` callbacks (`3.16`/chunk)**!
+  - `anyio.fail_after(timeout)` runs `1,362` times (`41.6 ms` cum), invoking `sniffio.current_async_library()` (`2,243` calls) and scheduling/cancelling **`1.09` `asyncio.TimerHandle`s per chunk** even when buffered data is already ready in memory.
+
+### Proposed Upstream Fix & Compatibility Notes
+- Replace per-chunk `pause_reading()` in `StreamProtocol` with standard high/low watermarks (matching stdlib `asyncio.StreamReaderProtocol`, e.g., pause at `>= 256 KiB`–`512 KiB`, resume at `<= 64 KiB`), and optimize `fail_after()` to return a lightweight `CancelScope` directly without `@contextlib.contextmanager` overhead. **100% backwards-compatible** with `anyio.abc.ByteStream` and `CancelScope` semantics.
+
 

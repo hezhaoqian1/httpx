@@ -35,6 +35,10 @@ class _TlsAndSocketHandler(socketserver.BaseRequestHandler):
         h11_conn = h11.Connection(h11.SERVER)
         req_target = ""
         try:
+            if server.stall_reads:
+                raw_sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+                server.release_event.wait(timeout=5.0)
+                return
             conn_sock: socket.socket = (
                 server.ssl_context.wrap_socket(raw_sock, server_side=True)
                 if server.ssl_context is not None
@@ -140,8 +144,15 @@ class _TlsAndSocketServer(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
     daemon_threads = True
 
-    def __init__(self, *, ssl_context: ssl.SSLContext | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        ssl_context: ssl.SSLContext | None = None,
+        stall_reads: bool = False,
+    ) -> None:
         self.ssl_context = ssl_context
+        self.stall_reads = stall_reads
+        self.release_event = threading.Event()
         self.stream_128k: bytes = bytes(
             (i * 43 + 5) % 256 for i in range(STREAM_128K_BYTES)
         )
@@ -192,6 +203,7 @@ class _TlsAndSocketServer(socketserver.ThreadingTCPServer):
         self._thread.start()
 
     def stop(self) -> None:
+        self.release_event.set()
         self.shutdown()
         self.server_close()
         self._thread.join(timeout=5.0)
@@ -199,9 +211,11 @@ class _TlsAndSocketServer(socketserver.ThreadingTCPServer):
 
 @contextlib.contextmanager
 def _run_server(
-    *, ssl_context: ssl.SSLContext | None = None
+    *,
+    ssl_context: ssl.SSLContext | None = None,
+    stall_reads: bool = False,
 ) -> typing.Iterator[_TlsAndSocketServer]:
-    server = _TlsAndSocketServer(ssl_context=ssl_context)
+    server = _TlsAndSocketServer(ssl_context=ssl_context, stall_reads=stall_reads)
     server.start()
     try:
         yield server
@@ -221,9 +235,11 @@ async def test_pr10b_tls_handshake_keepalive_streaming_and_untrusted_ca() -> Non
 
     server_ssl_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     server_cert.configure_cert(server_ssl_ctx)
+    server_ssl_ctx.set_alpn_protocols(["http/1.1"])
 
     trusted_client_ctx = ssl.create_default_context(ssl.Purpose.SERVER_AUTH)
     ca.configure_trust(trusted_client_ctx)
+    trusted_client_ctx.set_alpn_protocols(["http/1.1"])
 
     untrusted_ca = trustme.CA()
     untrusted_client_ctx = ssl.create_default_context(ssl.Purpose.SERVER_AUTH)
@@ -234,7 +250,7 @@ async def test_pr10b_tls_handshake_keepalive_streaming_and_untrusted_ca() -> Non
     with _run_server(ssl_context=server_ssl_ctx) as server:
         expected_128k_sha = hashlib.sha256(server.stream_128k).hexdigest()
 
-        # Trusted CA: keep-alive reuse + 128 KiB streaming + ssl_object extra info
+        # Trusted CA: keep-alive reuse + 128 KiB streaming + ssl_object & ALPN
         async with httpx.AsyncClient(
             base_url=server.base_url,
             verify=trusted_client_ctx,
@@ -245,7 +261,9 @@ async def test_pr10b_tls_handshake_keepalive_streaming_and_untrusted_ca() -> Non
             assert r1.status_code == 200
             assert r1.text == "peer=127.0.0.1"
             net_stream1 = r1.extensions["network_stream"]
-            assert net_stream1.get_extra_info("ssl_object") is not None
+            ssl_obj1 = net_stream1.get_extra_info("ssl_object")
+            assert ssl_obj1 is not None
+            assert ssl_obj1.selected_alpn_protocol() == "http/1.1"
 
             async with client.stream("GET", "/stream-128k") as r2:
                 assert r2.status_code == 200
@@ -343,5 +361,44 @@ async def test_pr10b_slow_reader_watermarked_backpressure_512k() -> None:
                 assert total == STREAM_512K_BYTES
                 assert hasher.hexdigest() == expected_512k_sha
 
+        assert await anyio.to_thread.run_sync(server.wait_zero_sockets) is True
+        assert server.active_sockets == 0
+
+
+# ---------------------------------------------------------------------------
+# 4. Stalled-Peer WriteTimeout (asyncio & trio)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_pr10b_stalled_peer_write_timeout_and_cleanup() -> None:
+    """Streaming to a peer that never reads MUST raise WriteTimeout promptly."""
+
+    async def _bounded_chunks() -> typing.AsyncIterator[bytes]:
+        chunk = b"W" * 65536
+        for _ in range(64):
+            yield chunk
+
+    with _run_server(stall_reads=True) as server:
+        transport = httpx.AsyncHTTPTransport(
+            socket_options=[(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)],
+            trust_env=False,
+        )
+        async with httpx.AsyncClient(
+            transport=transport,
+            base_url=server.base_url,
+            timeout=httpx.Timeout(5.0, write=0.1),
+            trust_env=False,
+        ) as client:
+            t0 = time.monotonic()
+            with pytest.raises(httpx.WriteTimeout):
+                await client.post(
+                    "/stalled",
+                    content=_bounded_chunks(),
+                    headers={"Content-Length": str(64 * 65536)},
+                )
+            assert (time.monotonic() - t0) < 2.0
+
+        server.release_event.set()
         assert await anyio.to_thread.run_sync(server.wait_zero_sockets) is True
         assert server.active_sockets == 0

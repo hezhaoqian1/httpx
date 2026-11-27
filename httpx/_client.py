@@ -113,6 +113,7 @@ class UseClientDefault:
 
 
 USE_CLIENT_DEFAULT = UseClientDefault()
+_DEFAULT_AUTH = Auth()
 
 
 logger = logging.getLogger("httpx")
@@ -151,8 +152,7 @@ class BoundSyncStream(SyncByteStream):
         self._start = start
 
     def __iter__(self) -> typing.Iterator[bytes]:
-        for chunk in self._stream:
-            yield chunk
+        return iter(self._stream)
 
     def close(self) -> None:
         elapsed = time.perf_counter() - self._start
@@ -173,9 +173,8 @@ class BoundAsyncStream(AsyncByteStream):
         self._response = response
         self._start = start
 
-    async def __aiter__(self) -> typing.AsyncIterator[bytes]:
-        async for chunk in self._stream:
-            yield chunk
+    def __aiter__(self) -> typing.AsyncIterator[bytes]:
+        return self._stream.__aiter__()
 
     async def aclose(self) -> None:
         elapsed = time.perf_counter() - self._start
@@ -394,7 +393,7 @@ class BaseClient:
         Merge a URL argument together with any 'base_url' on the client,
         to create the URL used for the outgoing request.
         """
-        merge_url = URL(url)
+        merge_url = url if isinstance(url, URL) else URL(url)
         if merge_url.is_relative_url:
             # To merge URLs we always append to the base URL. To get this
             # behaviour correct we always ensure the base URL ends in a '/'
@@ -470,11 +469,12 @@ class BaseClient:
         if auth is not None:
             return auth
 
-        username, password = request.url.username, request.url.password
-        if username or password:
-            return BasicAuth(username=username, password=password)
+        if request.url._uri_reference.userinfo:
+            username, password = request.url.username, request.url.password
+            if username or password:
+                return BasicAuth(username=username, password=password)
 
-        return Auth()
+        return _DEFAULT_AUTH
 
     def _build_redirect_request(self, request: Request, response: Response) -> Request:
         """
@@ -951,6 +951,13 @@ class Client(BaseClient):
         follow_redirects: bool,
         history: list[Response],
     ) -> Response:
+        if type(auth) is Auth:
+            return self._send_handling_redirects(
+                request,
+                follow_redirects=follow_redirects,
+                history=history,
+            )
+
         auth_flow = auth.sync_auth_flow(request)
         response: Response | None = None
         try:
@@ -992,8 +999,11 @@ class Client(BaseClient):
         history: list[Response],
     ) -> Response:
         while True:
-            redirect_count = sum(1 for r in history if r.has_redirect_location)
-            if redirect_count > self.max_redirects:
+            if (
+                history
+                and sum(1 for r in history if r.has_redirect_location)
+                > self.max_redirects
+            ):
                 raise TooManyRedirects(
                     "Exceeded maximum allowed redirects.", request=request
                 )
@@ -1048,14 +1058,15 @@ class Client(BaseClient):
             self.cookies.extract_cookies(response)
             response.default_encoding = self._default_encoding
 
-            logger.info(
-                'HTTP Request: %s %s "%s %d %s"',
-                request.method,
-                request.url._masked_str(),
-                response.http_version,
-                response.status_code,
-                response.reason_phrase,
-            )
+            if logger.isEnabledFor(logging.INFO):
+                logger.info(
+                    'HTTP Request: %s %s "%s %d %s"',
+                    request.method,
+                    request.url._masked_str(),
+                    response.http_version,
+                    response.status_code,
+                    response.reason_phrase,
+                )
         except BaseException:
             response.close()
             raise
@@ -1708,6 +1719,13 @@ class AsyncClient(BaseClient):
         follow_redirects: bool,
         history: list[Response],
     ) -> Response:
+        if type(auth) is Auth:
+            return await self._send_handling_redirects(
+                request,
+                follow_redirects=follow_redirects,
+                history=history,
+            )
+
         auth_flow = auth.async_auth_flow(request)
         response: Response | None = None
         try:
@@ -1749,8 +1767,11 @@ class AsyncClient(BaseClient):
         history: list[Response],
     ) -> Response:
         while True:
-            redirect_count = sum(1 for r in history if r.has_redirect_location)
-            if redirect_count > self.max_redirects:
+            if (
+                history
+                and sum(1 for r in history if r.has_redirect_location)
+                > self.max_redirects
+            ):
                 raise TooManyRedirects(
                     "Exceeded maximum allowed redirects.", request=request
                 )
@@ -1805,14 +1826,15 @@ class AsyncClient(BaseClient):
             self.cookies.extract_cookies(response)
             response.default_encoding = self._default_encoding
 
-            logger.info(
-                'HTTP Request: %s %s "%s %d %s"',
-                request.method,
-                request.url._masked_str(),
-                response.http_version,
-                response.status_code,
-                response.reason_phrase,
-            )
+            if logger.isEnabledFor(logging.INFO):
+                logger.info(
+                    'HTTP Request: %s %s "%s %d %s"',
+                    request.method,
+                    request.url._masked_str(),
+                    response.http_version,
+                    response.status_code,
+                    response.reason_phrase,
+                )
         except BaseException:
             await response.aclose()
             raise

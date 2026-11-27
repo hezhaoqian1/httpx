@@ -33,8 +33,8 @@ Our exception hierarchy:
 
 from __future__ import annotations
 
-import contextlib
 import typing
+from types import TracebackType
 
 if typing.TYPE_CHECKING:
     from ._models import Request, Response  # pragma: no cover
@@ -361,17 +361,25 @@ class RequestNotRead(StreamError):
         super().__init__(message)
 
 
-@contextlib.contextmanager
-def request_context(
-    request: Request | None = None,
-) -> typing.Iterator[None]:
+class request_context:
     """
     A context manager that can be used to attach the given request context
     to any `RequestError` exceptions that are raised within the block.
     """
-    try:
-        yield
-    except RequestError as exc:
-        if request is not None:
-            exc.request = request
-        raise exc
+
+    __slots__ = ("_request",)
+
+    def __init__(self, request: Request | None = None) -> None:
+        self._request = request
+
+    def __enter__(self) -> None:
+        return None
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None = None,
+        exc_value: BaseException | None = None,
+        traceback: TracebackType | None = None,
+    ) -> None:
+        if isinstance(exc_value, RequestError) and self._request is not None:
+            exc_value.request = self._request

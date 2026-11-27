@@ -26,7 +26,6 @@ client = httpx.Client(transport=transport)
 
 from __future__ import annotations
 
-import contextlib
 import typing
 from types import TracebackType
 
@@ -92,18 +91,27 @@ def _load_httpcore_exceptions() -> dict[type[Exception], type[httpx.HTTPError]]:
     }
 
 
-@contextlib.contextmanager
-def map_httpcore_exceptions() -> typing.Iterator[None]:
-    global HTTPCORE_EXC_MAP
-    if len(HTTPCORE_EXC_MAP) == 0:
-        HTTPCORE_EXC_MAP = _load_httpcore_exceptions()
-    try:
-        yield
-    except Exception as exc:
+class _MapHttpcoreExceptions:
+    __slots__ = ()
+
+    def __enter__(self) -> None:
+        global HTTPCORE_EXC_MAP
+        if not HTTPCORE_EXC_MAP:
+            HTTPCORE_EXC_MAP = _load_httpcore_exceptions()
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None = None,
+        exc_value: BaseException | None = None,
+        traceback: TracebackType | None = None,
+    ) -> None:
+        if exc_value is None or not isinstance(exc_value, Exception):
+            return
+
         mapped_exc = None
 
         for from_exc, to_exc in HTTPCORE_EXC_MAP.items():
-            if not isinstance(exc, from_exc):
+            if not isinstance(exc_value, from_exc):
                 continue
             # We want to map to the most specific exception we can find.
             # Eg if `exc` is an `httpcore.ReadTimeout`, we want to map to
@@ -111,11 +119,18 @@ def map_httpcore_exceptions() -> typing.Iterator[None]:
             if mapped_exc is None or issubclass(to_exc, mapped_exc):
                 mapped_exc = to_exc
 
-        if mapped_exc is None:  # pragma: no cover
-            raise
+        if mapped_exc is None:
+            return
 
-        message = str(exc)
-        raise mapped_exc(message) from exc
+        message = str(exc_value)
+        raise mapped_exc(message) from exc_value
+
+
+_MAP_HTTPCORE_EXCEPTIONS = _MapHttpcoreExceptions()
+
+
+def map_httpcore_exceptions() -> _MapHttpcoreExceptions:
+    return _MAP_HTTPCORE_EXCEPTIONS
 
 
 class ResponseStream(SyncByteStream):
@@ -123,13 +138,13 @@ class ResponseStream(SyncByteStream):
         self._httpcore_stream = httpcore_stream
 
     def __iter__(self) -> typing.Iterator[bytes]:
-        with map_httpcore_exceptions():
+        with _MAP_HTTPCORE_EXCEPTIONS:
             for part in self._httpcore_stream:
                 yield part
 
     def close(self) -> None:
         if hasattr(self._httpcore_stream, "close"):
-            with map_httpcore_exceptions():
+            with _MAP_HTTPCORE_EXCEPTIONS:
                 self._httpcore_stream.close()
 
 
@@ -149,6 +164,9 @@ class HTTPTransport(BaseTransport):
         socket_options: typing.Iterable[SOCKET_OPTION] | None = None,
     ) -> None:
         import httpcore
+
+        self._httpcore_request = httpcore.Request
+        self._httpcore_url = httpcore.URL
 
         proxy = Proxy(url=proxy) if isinstance(proxy, (str, URL)) else proxy
         ssl_context = create_ssl_context(verify=verify, cert=cert, trust_env=trust_env)
@@ -225,7 +243,7 @@ class HTTPTransport(BaseTransport):
         exc_value: BaseException | None = None,
         traceback: TracebackType | None = None,
     ) -> None:
-        with map_httpcore_exceptions():
+        with _MAP_HTTPCORE_EXCEPTIONS:
             self._pool.__exit__(exc_type, exc_value, traceback)
 
     def handle_request(
@@ -233,11 +251,10 @@ class HTTPTransport(BaseTransport):
         request: Request,
     ) -> Response:
         assert isinstance(request.stream, SyncByteStream)
-        import httpcore
 
-        req = httpcore.Request(
+        req = self._httpcore_request(
             method=request.method,
-            url=httpcore.URL(
+            url=self._httpcore_url(
                 scheme=request.url.raw_scheme,
                 host=request.url.raw_host,
                 port=request.url.port,
@@ -247,7 +264,7 @@ class HTTPTransport(BaseTransport):
             content=request.stream,
             extensions=request.extensions,
         )
-        with map_httpcore_exceptions():
+        with _MAP_HTTPCORE_EXCEPTIONS:
             resp = self._pool.handle_request(req)
 
         assert isinstance(resp.stream, typing.Iterable)
@@ -260,7 +277,7 @@ class HTTPTransport(BaseTransport):
         )
 
     def close(self) -> None:
-        with map_httpcore_exceptions():
+        with _MAP_HTTPCORE_EXCEPTIONS:
             self._pool.close()
 
 
@@ -269,13 +286,13 @@ class AsyncResponseStream(AsyncByteStream):
         self._httpcore_stream = httpcore_stream
 
     async def __aiter__(self) -> typing.AsyncIterator[bytes]:
-        with map_httpcore_exceptions():
+        with _MAP_HTTPCORE_EXCEPTIONS:
             async for part in self._httpcore_stream:
                 yield part
 
     async def aclose(self) -> None:
         if hasattr(self._httpcore_stream, "aclose"):
-            with map_httpcore_exceptions():
+            with _MAP_HTTPCORE_EXCEPTIONS:
                 await self._httpcore_stream.aclose()
 
 
@@ -295,6 +312,9 @@ class AsyncHTTPTransport(AsyncBaseTransport):
         socket_options: typing.Iterable[SOCKET_OPTION] | None = None,
     ) -> None:
         import httpcore
+
+        self._httpcore_request = httpcore.Request
+        self._httpcore_url = httpcore.URL
 
         proxy = Proxy(url=proxy) if isinstance(proxy, (str, URL)) else proxy
         ssl_context = create_ssl_context(verify=verify, cert=cert, trust_env=trust_env)
@@ -371,7 +391,7 @@ class AsyncHTTPTransport(AsyncBaseTransport):
         exc_value: BaseException | None = None,
         traceback: TracebackType | None = None,
     ) -> None:
-        with map_httpcore_exceptions():
+        with _MAP_HTTPCORE_EXCEPTIONS:
             await self._pool.__aexit__(exc_type, exc_value, traceback)
 
     async def handle_async_request(
@@ -379,11 +399,10 @@ class AsyncHTTPTransport(AsyncBaseTransport):
         request: Request,
     ) -> Response:
         assert isinstance(request.stream, AsyncByteStream)
-        import httpcore
 
-        req = httpcore.Request(
+        req = self._httpcore_request(
             method=request.method,
-            url=httpcore.URL(
+            url=self._httpcore_url(
                 scheme=request.url.raw_scheme,
                 host=request.url.raw_host,
                 port=request.url.port,
@@ -393,7 +412,7 @@ class AsyncHTTPTransport(AsyncBaseTransport):
             content=request.stream,
             extensions=request.extensions,
         )
-        with map_httpcore_exceptions():
+        with _MAP_HTTPCORE_EXCEPTIONS:
             resp = await self._pool.handle_async_request(req)
 
         assert isinstance(resp.stream, typing.AsyncIterable)
@@ -406,5 +425,5 @@ class AsyncHTTPTransport(AsyncBaseTransport):
         )
 
     async def aclose(self) -> None:
-        with map_httpcore_exceptions():
+        with _MAP_HTTPCORE_EXCEPTIONS:
             await self._pool.aclose()

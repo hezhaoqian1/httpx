@@ -18,6 +18,7 @@ required.
 
 from __future__ import annotations
 
+import functools
 import ipaddress
 import re
 import typing
@@ -33,8 +34,10 @@ UNRESERVED_CHARACTERS = (
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
 )
 SUB_DELIMS = "!$&'()*+,;="
+HOST_SAFE = SUB_DELIMS + '"`{}%|\\'
 
 PERCENT_ENCODED_REGEX = re.compile("%[A-Fa-f0-9]{2}")
+_INVALID_ASCII_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 # https://url.spec.whatwg.org/#percent-encoded-bytes
 
@@ -187,8 +190,29 @@ class ParseResult(typing.NamedTuple):
         )
 
     def copy_with(self, **kwargs: str | None) -> ParseResult:
-        if not kwargs:
-            return self
+        if kwargs.keys() <= {"query", "fragment"}:
+            query = self.query
+            if "query" in kwargs:
+                query = _validate_and_quote(kwargs["query"], "query", QUERY_SAFE)
+            fragment = self.fragment
+            if "fragment" in kwargs:
+                fragment = _validate_and_quote(
+                    kwargs["fragment"], "fragment", FRAG_SAFE
+                )
+            return self._replace(query=query, fragment=fragment)
+
+        if kwargs.keys() == {"raw_path"} and self.scheme and self.host:
+            raw_path = kwargs["raw_path"] or ""
+            raw_p, sep, raw_q = raw_path.partition("?")
+            _validate_component("path", raw_p)
+            validate_path(raw_p, has_scheme=True, has_authority=True)
+            parsed_path = quote(normalize_path(raw_p), safe=PATH_SAFE)
+            if sep:
+                _validate_component("query", raw_q)
+                parsed_query: str | None = quote(raw_q, safe=QUERY_SAFE)
+            else:
+                parsed_query = None
+            return self._replace(path=parsed_path, query=parsed_query)
 
         defaults = {
             "scheme": self.scheme,
@@ -213,6 +237,34 @@ class ParseResult(typing.NamedTuple):
         )
 
 
+def _validate_component(key: str, value: str) -> None:
+    if len(value) > MAX_URL_LENGTH:
+        raise InvalidURL(f"URL component '{key}' too long")
+
+    # If a component includes any ASCII control characters including \t, \r, \n,
+    # then treat it as invalid.
+    control_match = _INVALID_ASCII_CONTROL_RE.search(value)
+    if control_match is not None:
+        char = control_match.group(0)
+        idx = control_match.start()
+        error = (
+            f"Invalid non-printable ASCII character in URL {key} component, "
+            f"{char!r} at position {idx}."
+        )
+        raise InvalidURL(error)
+
+    # Ensure that keyword arguments match as a valid regex.
+    if not COMPONENT_REGEX[key].fullmatch(value):
+        raise InvalidURL(f"Invalid URL component '{key}'")
+
+
+def _validate_and_quote(value: str | None, key: str, safe: str) -> str | None:
+    if value is None:
+        return None
+    _validate_component(key, value)
+    return quote(value, safe=safe)
+
+
 def urlparse(url: str = "", **kwargs: str | None) -> ParseResult:
     # Initial basic checks on allowable URLs.
     # ---------------------------------------
@@ -223,9 +275,10 @@ def urlparse(url: str = "", **kwargs: str | None) -> ParseResult:
 
     # If a URL includes any ASCII control characters including \t, \r, \n,
     # then treat it as invalid.
-    if any(char.isascii() and not char.isprintable() for char in url):
-        char = next(char for char in url if char.isascii() and not char.isprintable())
-        idx = url.find(char)
+    control_match = _INVALID_ASCII_CONTROL_RE.search(url)
+    if control_match is not None:
+        char = control_match.group(0)
+        idx = control_match.start()
         error = (
             f"Invalid non-printable ASCII character in URL, {char!r} at position {idx}."
         )
@@ -275,25 +328,7 @@ def urlparse(url: str = "", **kwargs: str | None) -> ParseResult:
 
     for key, value in kwargs.items():
         if value is not None:
-            if len(value) > MAX_URL_LENGTH:
-                raise InvalidURL(f"URL component '{key}' too long")
-
-            # If a component includes any ASCII control characters including \t, \r, \n,
-            # then treat it as invalid.
-            if any(char.isascii() and not char.isprintable() for char in value):
-                char = next(
-                    char for char in value if char.isascii() and not char.isprintable()
-                )
-                idx = value.find(char)
-                error = (
-                    f"Invalid non-printable ASCII character in URL {key} component, "
-                    f"{char!r} at position {idx}."
-                )
-                raise InvalidURL(error)
-
-            # Ensure that keyword arguments match as a valid regex.
-            if not COMPONENT_REGEX[key].fullmatch(value):
-                raise InvalidURL(f"Invalid URL component '{key}'")
+            _validate_component(key, value)
 
     # The URL_REGEX will always match, but may have empty components.
     url_match = URL_REGEX.match(url)
@@ -395,7 +430,6 @@ def encode_host(host: str) -> str:
         # From https://datatracker.ietf.org/doc/html/rfc3986/#section-3.2.2
         #
         # reg-name    = *( unreserved / pct-encoded / sub-delims )
-        WHATWG_SAFE = '"`{}%|\\'
         lower_host = host.lower()
         if lower_host.startswith("xn--") or ".xn--" in lower_host:
             try:
@@ -415,7 +449,7 @@ def encode_host(host: str) -> str:
                     raise InvalidURL(f"Invalid IDNA hostname: {host!r}")
             except idna.IDNAError:
                 raise InvalidURL(f"Invalid IDNA hostname: {host!r}")
-        return quote(lower_host, safe=SUB_DELIMS + WHATWG_SAFE)
+        return quote(lower_host, safe=HOST_SAFE)
 
     # IDNA hostnames
     try:
@@ -510,6 +544,29 @@ def normalize_path(path: str) -> str:
     return "/".join(output)
 
 
+_ASCII_PERCENT = {chr(i): f"%{i:02X}" for i in range(128)}
+
+
+@functools.lru_cache(maxsize=32)
+def _build_safe_entry(safe: str) -> tuple[str, frozenset[str]]:
+    non_escaped = UNRESERVED_CHARACTERS + safe
+    return non_escaped, frozenset(non_escaped)
+
+
+_SAFE_CHARS_CACHE: dict[str, tuple[str, frozenset[str]]] = {
+    safe: _build_safe_entry(safe)
+    for safe in (
+        HOST_SAFE,
+        FRAG_SAFE,
+        QUERY_SAFE,
+        PATH_SAFE,
+        USERNAME_SAFE,
+        PASSWORD_SAFE,
+        USERINFO_SAFE,
+    )
+}
+
+
 def PERCENT(string: str) -> str:
     return "".join([f"%{byte:02X}" for byte in string.encode("utf-8")])
 
@@ -518,14 +575,21 @@ def percent_encoded(string: str, safe: str) -> str:
     """
     Use percent-encoding to quote a string.
     """
-    NON_ESCAPED_CHARS = UNRESERVED_CHARACTERS + safe
+    non_escaped_chars, non_escaped_set = _SAFE_CHARS_CACHE.get(
+        safe
+    ) or _build_safe_entry(safe)
 
     # Fast path for strings that don't need escaping.
-    if not string.rstrip(NON_ESCAPED_CHARS):
+    if not string.rstrip(non_escaped_chars):
         return string
 
     return "".join(
-        [char if char in NON_ESCAPED_CHARS else PERCENT(char) for char in string]
+        [
+            char
+            if char in non_escaped_set
+            else (_ASCII_PERCENT.get(char) or PERCENT(char))
+            for char in string
+        ]
     )
 
 
@@ -540,9 +604,14 @@ def quote(string: str, safe: str) -> str:
         need to be escaped. Unreserved characters are always treated as safe.
         See: https://www.rfc-editor.org/rfc/rfc3986#section-2.3
     """
+    if not string:
+        return ""
+    if "%" not in string:
+        return percent_encoded(string, safe=safe)
+
     parts = []
     current_position = 0
-    for match in re.finditer(PERCENT_ENCODED_REGEX, string):
+    for match in PERCENT_ENCODED_REGEX.finditer(string):
         start_position, end_position = match.start(), match.end()
         matched_text = match.group(0)
         # Add any text up to the '%xx' escape sequence.

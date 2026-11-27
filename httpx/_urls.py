@@ -117,7 +117,11 @@ class URL:
         if isinstance(url, str):
             self._uri_reference = urlparse(url, **kwargs)
         elif isinstance(url, URL):
-            self._uri_reference = url._uri_reference.copy_with(**kwargs)
+            self._uri_reference = (
+                url._uri_reference
+                if not kwargs
+                else url._uri_reference.copy_with(**kwargs)
+            )
         else:
             raise TypeError(
                 "Invalid type for url.  Expected str or httpx.URL,"

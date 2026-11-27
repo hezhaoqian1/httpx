@@ -250,6 +250,8 @@ class MultipartStream(SyncByteStream, AsyncByteStream):
     Request content as streaming multipart encoded form data.
     """
 
+    CHUNK_SIZE = 64 * 1024
+
     def __init__(
         self,
         data: RequestData,
@@ -284,11 +286,35 @@ class MultipartStream(SyncByteStream, AsyncByteStream):
             yield FileField(name=name, value=value)
 
     def iter_chunks(self) -> typing.Iterator[bytes]:
+        boundary_prefix = b"--%s\r\n" % self.boundary
+        buf: list[bytes] = []
+        buf_len = 0
+        chunk_size = self.CHUNK_SIZE
+
         for field in self.fields:
-            yield b"--%s\r\n" % self.boundary
-            yield from field.render()
-            yield b"\r\n"
-        yield b"--%s--\r\n" % self.boundary
+            buf.append(boundary_prefix)
+            buf_len += len(boundary_prefix)
+            for chunk in field.render():
+                if not chunk:
+                    continue
+                if len(chunk) >= chunk_size:
+                    if buf:
+                        yield b"".join(buf)
+                        buf.clear()
+                        buf_len = 0
+                    yield chunk
+                else:
+                    buf.append(chunk)
+                    buf_len += len(chunk)
+                    if buf_len >= chunk_size:
+                        yield b"".join(buf)
+                        buf.clear()
+                        buf_len = 0
+            buf.append(b"\r\n")
+            buf_len += 2
+
+        buf.append(b"--%s--\r\n" % self.boundary)
+        yield b"".join(buf)
 
     def get_content_length(self) -> int | None:
         """
@@ -320,8 +346,7 @@ class MultipartStream(SyncByteStream, AsyncByteStream):
         return {"Content-Length": str(content_length), "Content-Type": content_type}
 
     def __iter__(self) -> typing.Iterator[bytes]:
-        for chunk in self.iter_chunks():
-            yield chunk
+        return self.iter_chunks()
 
     async def __aiter__(self) -> typing.AsyncIterator[bytes]:
         for chunk in self.iter_chunks():

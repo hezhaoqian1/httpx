@@ -26,7 +26,7 @@ from ._exceptions import (
     TooManyRedirects,
     request_context,
 )
-from ._models import Cookies, Headers, Request, Response
+from ._models import Cookies, Headers, Request, Response, _shield_cancellation
 from ._status_codes import codes
 from ._transports.base import AsyncBaseTransport, BaseTransport
 from ._transports.default import AsyncHTTPTransport, HTTPTransport
@@ -941,6 +941,7 @@ class Client(BaseClient):
         history: list[Response],
     ) -> Response:
         auth_flow = auth.sync_auth_flow(request)
+        response: Response | None = None
         try:
             request = next(auth_flow)
 
@@ -956,7 +957,6 @@ class Client(BaseClient):
                     except StopIteration:
                         return response
 
-                    response.history = list(history)
                     response.read()
                     request = next_request
                     history.append(response)
@@ -964,8 +964,15 @@ class Client(BaseClient):
                 except BaseException as exc:
                     response.close()
                     raise exc
+
+                response = None
         finally:
-            auth_flow.close()
+            try:
+                auth_flow.close()
+            except BaseException:
+                if response is not None:
+                    response.close()
+                raise
 
     def _send_handling_redirects(
         self,
@@ -974,7 +981,8 @@ class Client(BaseClient):
         history: list[Response],
     ) -> Response:
         while True:
-            if len(history) > self.max_redirects:
+            redirect_count = sum(1 for r in history if r.has_redirect_location)
+            if redirect_count > self.max_redirects:
                 raise TooManyRedirects(
                     "Exceeded maximum allowed redirects.", request=request
                 )
@@ -992,10 +1000,10 @@ class Client(BaseClient):
                     return response
 
                 request = self._build_redirect_request(request, response)
-                history = history + [response]
 
                 if follow_redirects:
                     response.read()
+                    history.append(response)
                 else:
                     response.next_request = request
                     return response
@@ -1025,17 +1033,21 @@ class Client(BaseClient):
         response.stream = BoundSyncStream(
             response.stream, response=response, start=start
         )
-        self.cookies.extract_cookies(response)
-        response.default_encoding = self._default_encoding
+        try:
+            self.cookies.extract_cookies(response)
+            response.default_encoding = self._default_encoding
 
-        logger.info(
-            'HTTP Request: %s %s "%s %d %s"',
-            request.method,
-            request.url,
-            response.http_version,
-            response.status_code,
-            response.reason_phrase,
-        )
+            logger.info(
+                'HTTP Request: %s %s "%s %d %s"',
+                request.method,
+                request.url,
+                response.http_version,
+                response.status_code,
+                response.reason_phrase,
+            )
+        except BaseException:
+            response.close()
+            raise
 
         return response
 
@@ -1273,10 +1285,16 @@ class Client(BaseClient):
         if self._state != ClientState.CLOSED:
             self._state = ClientState.CLOSED
 
-            self._transport.close()
-            for transport in self._mounts.values():
+            first_exc: BaseException | None = None
+            for transport in (self._transport, *self._mounts.values()):
                 if transport is not None:
-                    transport.close()
+                    try:
+                        transport.close()
+                    except BaseException as exc:
+                        if first_exc is None:
+                            first_exc = exc
+            if first_exc is not None:
+                raise first_exc
 
     def __enter__(self: T) -> T:
         if self._state != ClientState.UNOPENED:
@@ -1290,10 +1308,20 @@ class Client(BaseClient):
 
         self._state = ClientState.OPENED
 
-        self._transport.__enter__()
-        for transport in self._mounts.values():
-            if transport is not None:
-                transport.__enter__()
+        entered: list[BaseTransport] = []
+        try:
+            for transport in (self._transport, *self._mounts.values()):
+                if transport is not None:
+                    transport.__enter__()
+                    entered.append(transport)
+        except BaseException as exc:
+            self._state = ClientState.CLOSED
+            for transport in reversed(entered):
+                try:
+                    transport.__exit__(type(exc), exc, exc.__traceback__)
+                except BaseException:
+                    pass
+            raise
         return self
 
     def __exit__(
@@ -1304,10 +1332,16 @@ class Client(BaseClient):
     ) -> None:
         self._state = ClientState.CLOSED
 
-        self._transport.__exit__(exc_type, exc_value, traceback)
-        for transport in self._mounts.values():
+        first_exc: BaseException | None = None
+        for transport in (self._transport, *self._mounts.values()):
             if transport is not None:
-                transport.__exit__(exc_type, exc_value, traceback)
+                try:
+                    transport.__exit__(exc_type, exc_value, traceback)
+                except BaseException as exc:
+                    if first_exc is None:
+                        first_exc = exc
+        if first_exc is not None:
+            raise first_exc
 
 
 class AsyncClient(BaseClient):
@@ -1656,6 +1690,7 @@ class AsyncClient(BaseClient):
         history: list[Response],
     ) -> Response:
         auth_flow = auth.async_auth_flow(request)
+        response: Response | None = None
         try:
             request = await auth_flow.__anext__()
 
@@ -1671,7 +1706,6 @@ class AsyncClient(BaseClient):
                     except StopAsyncIteration:
                         return response
 
-                    response.history = list(history)
                     await response.aread()
                     request = next_request
                     history.append(response)
@@ -1679,8 +1713,15 @@ class AsyncClient(BaseClient):
                 except BaseException as exc:
                     await response.aclose()
                     raise exc
+
+                response = None
         finally:
-            await auth_flow.aclose()
+            try:
+                await auth_flow.aclose()
+            except BaseException:
+                if response is not None:
+                    await response.aclose()
+                raise
 
     async def _send_handling_redirects(
         self,
@@ -1689,7 +1730,8 @@ class AsyncClient(BaseClient):
         history: list[Response],
     ) -> Response:
         while True:
-            if len(history) > self.max_redirects:
+            redirect_count = sum(1 for r in history if r.has_redirect_location)
+            if redirect_count > self.max_redirects:
                 raise TooManyRedirects(
                     "Exceeded maximum allowed redirects.", request=request
                 )
@@ -1708,10 +1750,10 @@ class AsyncClient(BaseClient):
                     return response
 
                 request = self._build_redirect_request(request, response)
-                history = history + [response]
 
                 if follow_redirects:
                     await response.aread()
+                    history.append(response)
                 else:
                     response.next_request = request
                     return response
@@ -1740,17 +1782,21 @@ class AsyncClient(BaseClient):
         response.stream = BoundAsyncStream(
             response.stream, response=response, start=start
         )
-        self.cookies.extract_cookies(response)
-        response.default_encoding = self._default_encoding
+        try:
+            self.cookies.extract_cookies(response)
+            response.default_encoding = self._default_encoding
 
-        logger.info(
-            'HTTP Request: %s %s "%s %d %s"',
-            request.method,
-            request.url,
-            response.http_version,
-            response.status_code,
-            response.reason_phrase,
-        )
+            logger.info(
+                'HTTP Request: %s %s "%s %d %s"',
+                request.method,
+                request.url,
+                response.http_version,
+                response.status_code,
+                response.reason_phrase,
+            )
+        except BaseException:
+            await response.aclose()
+            raise
 
         return response
 
@@ -1988,10 +2034,17 @@ class AsyncClient(BaseClient):
         if self._state != ClientState.CLOSED:
             self._state = ClientState.CLOSED
 
-            await self._transport.aclose()
-            for proxy in self._mounts.values():
+            first_exc: BaseException | None = None
+            for proxy in (self._transport, *self._mounts.values()):
                 if proxy is not None:
-                    await proxy.aclose()
+                    try:
+                        with _shield_cancellation():
+                            await proxy.aclose()
+                    except BaseException as exc:
+                        if first_exc is None:
+                            first_exc = exc
+            if first_exc is not None:
+                raise first_exc
 
     async def __aenter__(self: U) -> U:
         if self._state != ClientState.UNOPENED:
@@ -2005,10 +2058,21 @@ class AsyncClient(BaseClient):
 
         self._state = ClientState.OPENED
 
-        await self._transport.__aenter__()
-        for proxy in self._mounts.values():
-            if proxy is not None:
-                await proxy.__aenter__()
+        entered: list[AsyncBaseTransport] = []
+        try:
+            for proxy in (self._transport, *self._mounts.values()):
+                if proxy is not None:
+                    await proxy.__aenter__()
+                    entered.append(proxy)
+        except BaseException as exc:
+            self._state = ClientState.CLOSED
+            for proxy in reversed(entered):
+                try:
+                    with _shield_cancellation():
+                        await proxy.__aexit__(type(exc), exc, exc.__traceback__)
+                except BaseException:
+                    pass
+            raise
         return self
 
     async def __aexit__(
@@ -2019,7 +2083,14 @@ class AsyncClient(BaseClient):
     ) -> None:
         self._state = ClientState.CLOSED
 
-        await self._transport.__aexit__(exc_type, exc_value, traceback)
-        for proxy in self._mounts.values():
+        first_exc: BaseException | None = None
+        for proxy in (self._transport, *self._mounts.values()):
             if proxy is not None:
-                await proxy.__aexit__(exc_type, exc_value, traceback)
+                try:
+                    with _shield_cancellation():
+                        await proxy.__aexit__(exc_type, exc_value, traceback)
+                except BaseException as exc:
+                    if first_exc is None:
+                        first_exc = exc
+        if first_exc is not None:
+            raise first_exc

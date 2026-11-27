@@ -129,7 +129,8 @@ class ResponseStream(SyncByteStream):
 
     def close(self) -> None:
         if hasattr(self._httpcore_stream, "close"):
-            self._httpcore_stream.close()
+            with map_httpcore_exceptions():
+                self._httpcore_stream.close()
 
 
 class HTTPTransport(BaseTransport):
@@ -259,7 +260,8 @@ class HTTPTransport(BaseTransport):
         )
 
     def close(self) -> None:
-        self._pool.close()
+        with map_httpcore_exceptions():
+            self._pool.close()
 
 
 class AsyncResponseStream(AsyncByteStream):
@@ -273,7 +275,8 @@ class AsyncResponseStream(AsyncByteStream):
 
     async def aclose(self) -> None:
         if hasattr(self._httpcore_stream, "aclose"):
-            await self._httpcore_stream.aclose()
+            with map_httpcore_exceptions():
+                await self._httpcore_stream.aclose()
 
 
 class AsyncHTTPTransport(AsyncBaseTransport):
@@ -403,4 +406,5 @@ class AsyncHTTPTransport(AsyncBaseTransport):
         )
 
     async def aclose(self) -> None:
-        await self._pool.aclose()
+        with map_httpcore_exceptions():
+            await self._pool.aclose()

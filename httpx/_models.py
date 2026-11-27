@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import codecs
+import contextlib
 import datetime
 import email.message
 import json as jsonlib
@@ -51,6 +52,44 @@ from ._utils import to_bytes_or_str, to_str
 __all__ = ["Cookies", "Headers", "Request", "Response"]
 
 SENSITIVE_HEADERS = {"authorization", "proxy-authorization"}
+
+_T = typing.TypeVar("_T")
+_SHIELDED_CLOSE_TIMEOUT: float = 1.0
+
+
+@contextlib.contextmanager
+def _shield_cancellation(
+    timeout: float | None = None,
+) -> typing.Iterator[None]:
+    import anyio
+
+    limit = _SHIELDED_CLOSE_TIMEOUT if timeout is None else timeout
+    with anyio.move_on_after(limit, shield=True):
+        yield
+
+
+@contextlib.contextmanager
+def _closing_iter(
+    iterator: typing.Iterator[_T],
+) -> typing.Iterator[typing.Iterator[_T]]:
+    try:
+        yield iterator
+    finally:
+        close = getattr(iterator, "close", None)
+        if close is not None:
+            close()
+
+
+@contextlib.asynccontextmanager
+async def _aclosing_iter(
+    iterator: typing.AsyncIterator[_T],
+) -> typing.AsyncIterator[typing.AsyncIterator[_T]]:
+    try:
+        yield iterator
+    finally:
+        aclose = getattr(iterator, "aclose", None)
+        if aclose is not None:
+            await aclose()
 
 
 def _is_known_encoding(encoding: str) -> bool:
@@ -886,6 +925,8 @@ class Response:
         A byte-iterator over the decoded response content.
         This allows us to handle gzip, deflate, brotli, and zstd encoded responses.
         """
+        if chunk_size is not None and chunk_size <= 0:
+            raise ValueError("chunk_size must be a positive integer.")
         if hasattr(self, "_content"):
             chunk_size = len(self._content) if chunk_size is None else chunk_size
             for i in range(0, len(self._content), max(chunk_size, 1)):
@@ -894,10 +935,11 @@ class Response:
             decoder = self._get_content_decoder()
             chunker = ByteChunker(chunk_size=chunk_size)
             with request_context(request=self._request):
-                for raw_bytes in self.iter_raw():
-                    decoded = decoder.decode(raw_bytes)
-                    for chunk in chunker.decode(decoded):
-                        yield chunk
+                with _closing_iter(self.iter_raw()) as raw_stream:
+                    for raw_bytes in raw_stream:
+                        decoded = decoder.decode(raw_bytes)
+                        for chunk in chunker.decode(decoded):
+                            yield chunk
                 decoded = decoder.flush()
                 for chunk in chunker.decode(decoded):
                     yield chunk  # pragma: no cover
@@ -913,10 +955,11 @@ class Response:
         decoder = TextDecoder(encoding=self.encoding or "utf-8")
         chunker = TextChunker(chunk_size=chunk_size)
         with request_context(request=self._request):
-            for byte_content in self.iter_bytes():
-                text_content = decoder.decode(byte_content)
-                for chunk in chunker.decode(text_content):
-                    yield chunk
+            with _closing_iter(self.iter_bytes()) as byte_stream:
+                for byte_content in byte_stream:
+                    text_content = decoder.decode(byte_content)
+                    for chunk in chunker.decode(text_content):
+                        yield chunk
             text_content = decoder.flush()
             for chunk in chunker.decode(text_content):
                 yield chunk  # pragma: no cover
@@ -926,9 +969,10 @@ class Response:
     def iter_lines(self) -> typing.Iterator[str]:
         decoder = LineDecoder()
         with request_context(request=self._request):
-            for text in self.iter_text():
-                for line in decoder.decode(text):
-                    yield line
+            with _closing_iter(self.iter_text()) as text_stream:
+                for text in text_stream:
+                    for line in decoder.decode(text):
+                        yield line
             for line in decoder.flush():
                 yield line
 
@@ -943,20 +987,21 @@ class Response:
         if not isinstance(self.stream, SyncByteStream):
             raise RuntimeError("Attempted to call a sync iterator on an async stream.")
 
+        chunker = ByteChunker(chunk_size=chunk_size)
         self.is_stream_consumed = True
         self._num_bytes_downloaded = 0
-        chunker = ByteChunker(chunk_size=chunk_size)
 
-        with request_context(request=self._request):
-            for raw_stream_bytes in self.stream:
-                self._num_bytes_downloaded += len(raw_stream_bytes)
-                for chunk in chunker.decode(raw_stream_bytes):
-                    yield chunk
+        try:
+            with request_context(request=self._request):
+                for raw_stream_bytes in self.stream:
+                    self._num_bytes_downloaded += len(raw_stream_bytes)
+                    for chunk in chunker.decode(raw_stream_bytes):
+                        yield chunk
 
-        for chunk in chunker.flush():
-            yield chunk
-
-        self.close()
+            for chunk in chunker.flush():
+                yield chunk
+        finally:
+            self.close()
 
     def close(self) -> None:
         """
@@ -986,6 +1031,8 @@ class Response:
         A byte-iterator over the decoded response content.
         This allows us to handle gzip, deflate, brotli, and zstd encoded responses.
         """
+        if chunk_size is not None and chunk_size <= 0:
+            raise ValueError("chunk_size must be a positive integer.")
         if hasattr(self, "_content"):
             chunk_size = len(self._content) if chunk_size is None else chunk_size
             for i in range(0, len(self._content), max(chunk_size, 1)):
@@ -994,10 +1041,11 @@ class Response:
             decoder = self._get_content_decoder()
             chunker = ByteChunker(chunk_size=chunk_size)
             with request_context(request=self._request):
-                async for raw_bytes in self.aiter_raw():
-                    decoded = decoder.decode(raw_bytes)
-                    for chunk in chunker.decode(decoded):
-                        yield chunk
+                async with _aclosing_iter(self.aiter_raw()) as raw_stream:
+                    async for raw_bytes in raw_stream:
+                        decoded = decoder.decode(raw_bytes)
+                        for chunk in chunker.decode(decoded):
+                            yield chunk
                 decoded = decoder.flush()
                 for chunk in chunker.decode(decoded):
                     yield chunk  # pragma: no cover
@@ -1015,10 +1063,11 @@ class Response:
         decoder = TextDecoder(encoding=self.encoding or "utf-8")
         chunker = TextChunker(chunk_size=chunk_size)
         with request_context(request=self._request):
-            async for byte_content in self.aiter_bytes():
-                text_content = decoder.decode(byte_content)
-                for chunk in chunker.decode(text_content):
-                    yield chunk
+            async with _aclosing_iter(self.aiter_bytes()) as byte_stream:
+                async for byte_content in byte_stream:
+                    text_content = decoder.decode(byte_content)
+                    for chunk in chunker.decode(text_content):
+                        yield chunk
             text_content = decoder.flush()
             for chunk in chunker.decode(text_content):
                 yield chunk  # pragma: no cover
@@ -1028,9 +1077,10 @@ class Response:
     async def aiter_lines(self) -> typing.AsyncIterator[str]:
         decoder = LineDecoder()
         with request_context(request=self._request):
-            async for text in self.aiter_text():
-                for line in decoder.decode(text):
-                    yield line
+            async with _aclosing_iter(self.aiter_text()) as text_stream:
+                async for text in text_stream:
+                    for line in decoder.decode(text):
+                        yield line
             for line in decoder.flush():
                 yield line
 
@@ -1047,20 +1097,21 @@ class Response:
         if not isinstance(self.stream, AsyncByteStream):
             raise RuntimeError("Attempted to call an async iterator on a sync stream.")
 
+        chunker = ByteChunker(chunk_size=chunk_size)
         self.is_stream_consumed = True
         self._num_bytes_downloaded = 0
-        chunker = ByteChunker(chunk_size=chunk_size)
 
-        with request_context(request=self._request):
-            async for raw_stream_bytes in self.stream:
-                self._num_bytes_downloaded += len(raw_stream_bytes)
-                for chunk in chunker.decode(raw_stream_bytes):
-                    yield chunk
+        try:
+            with request_context(request=self._request):
+                async for raw_stream_bytes in self.stream:
+                    self._num_bytes_downloaded += len(raw_stream_bytes)
+                    for chunk in chunker.decode(raw_stream_bytes):
+                        yield chunk
 
-        for chunk in chunker.flush():
-            yield chunk
-
-        await self.aclose()
+            for chunk in chunker.flush():
+                yield chunk
+        finally:
+            await self.aclose()
 
     async def aclose(self) -> None:
         """
@@ -1073,7 +1124,8 @@ class Response:
         if not self.is_closed:
             self.is_closed = True
             with request_context(request=self._request):
-                await self.stream.aclose()
+                with _shield_cancellation():
+                    await self.stream.aclose()
 
 
 class Cookies(typing.MutableMapping[str, str]):

@@ -63,8 +63,19 @@ class DeflateDecoder(ContentDecoder):
     def __init__(self) -> None:
         self.first_attempt = True
         self.decompressor = zlib.decompressobj()
+        self._buffer = b""
 
     def decode(self, data: bytes) -> bytes:
+        if not data:
+            return b""
+
+        if self.first_attempt:
+            data = self._buffer + data
+            if len(data) < 2:
+                self._buffer = data
+                return b""
+            self._buffer = b""
+
         was_first_attempt = self.first_attempt
         self.first_attempt = False
         try:
@@ -77,7 +88,9 @@ class DeflateDecoder(ContentDecoder):
 
     def flush(self) -> bytes:
         try:
-            return self.decompressor.flush()
+            data = self._buffer
+            self._buffer = b""
+            return self.decompressor.decompress(data) + self.decompressor.flush()
         except zlib.error as exc:  # pragma: no cover
             raise DecodingError(str(exc)) from exc
 
@@ -231,6 +244,8 @@ class ByteChunker:
     """
 
     def __init__(self, chunk_size: int | None = None) -> None:
+        if chunk_size is not None and chunk_size <= 0:
+            raise ValueError("chunk_size must be a positive integer.")
         self._buffer = io.BytesIO()
         self._chunk_size = chunk_size
 
@@ -270,6 +285,8 @@ class TextChunker:
     """
 
     def __init__(self, chunk_size: int | None = None) -> None:
+        if chunk_size is not None and chunk_size <= 0:
+            raise ValueError("chunk_size must be a positive integer.")
         self._buffer = io.StringIO()
         self._chunk_size = chunk_size
 

@@ -1,0 +1,646 @@
+--- a/httpcore/_async/connection_pool.py
++++ b/httpcore/_async/connection_pool.py
+@@ -2,6 +2,7 @@
+ 
+ import ssl
+ import sys
++import time
+ import types
+ import typing
+ 
+@@ -13,26 +14,43 @@
+ from .connection import AsyncHTTPConnection
+ from .interfaces import AsyncConnectionInterface, AsyncRequestInterface
+ 
++OriginKey = tuple[bytes, bytes, int]
++
++
++def _origin_key(origin: Origin) -> OriginKey:
++    return (origin.scheme, origin.host, origin.port)
++
+ 
+ class AsyncPoolRequest:
+     def __init__(self, request: Request) -> None:
+         self.request = request
++        self.origin = request.url.origin
++        self.origin_key: OriginKey = _origin_key(self.origin)
+         self.connection: AsyncConnectionInterface | None = None
+-        self._connection_acquired = AsyncEvent()
++        self._connection_acquired: AsyncEvent | None = None
++        self.cancelled = False
++
++    def prepare_to_wait(self) -> None:
++        """Allocate the wakeup event under the pool lock before queueing."""
++        if self._connection_acquired is None:
++            self._connection_acquired = AsyncEvent()
+ 
+     def assign_to_connection(self, connection: AsyncConnectionInterface | None) -> None:
+         self.connection = connection
+-        self._connection_acquired.set()
++        if self._connection_acquired is not None:
++            self._connection_acquired.set()
+ 
+     def clear_connection(self) -> None:
+         self.connection = None
+-        self._connection_acquired = AsyncEvent()
++        self._connection_acquired = None
+ 
+     async def wait_for_connection(
+         self, timeout: float | None = None
+     ) -> AsyncConnectionInterface:
++        event = self._connection_acquired
+         if self.connection is None:
+-            await self._connection_acquired.wait(timeout=timeout)
++            assert event is not None
++            await event.wait(timeout=timeout)
+         assert self.connection is not None
+         return self.connection
+ 
+@@ -115,10 +133,22 @@
+         )
+         self._socket_options = socket_options
+ 
+-        # The mutable state on a connection pool is the queue of incoming requests,
+-        # and the set of connections that are servicing those requests.
++        # Publicly observable connection list (kept synced on create/close only)
++        # plus O(1) indexed scheduling structures for the request hot path.
+         self._connections: list[AsyncConnectionInterface] = []
+-        self._requests: list[AsyncPoolRequest] = []
++        self._conn_origins: dict[AsyncConnectionInterface, OriginKey] = {}
++        self._idle_by_origin: dict[
++            OriginKey, dict[AsyncConnectionInterface, None]
++        ] = {}
++        # Oldest-idle-first insertion-ordered dict: conn -> (origin_key, idle_since)
++        self._idle_order: dict[AsyncConnectionInterface, tuple[OriginKey, float]] = {}
++        # Active/connecting HTTP/2-capable connections indexed by origin key
++        self._reusable_by_origin: dict[
++            OriginKey, dict[AsyncConnectionInterface, None]
++        ] = {}
++        # Strict global FIFO queue of unassigned waiting requests (O(1) head/delete)
++        self._queued_requests: dict[AsyncPoolRequest, None] = {}
++        self._active_requests: int = 0
+ 
+         # We only mutate the state of the connection pool within an 'optional_thread_lock'
+         # context. This holds a threading lock unless we're running in async mode,
+@@ -196,6 +226,254 @@
+         """
+         return list(self._connections)
+ 
++    def _register_connection(
++        self,
++        connection: AsyncConnectionInterface,
++        origin: Origin,
++        origin_key: OriginKey,
++    ) -> None:
++        self._connections.append(connection)
++        self._conn_origins[connection] = origin_key
++        if self._http2 and (origin.scheme == b"https" or not self._http1):
++            bucket = self._reusable_by_origin.get(origin_key)
++            if bucket is None:
++                bucket = {}
++                self._reusable_by_origin[origin_key] = bucket
++            bucket[connection] = None
++
++    def _remove_from_idle(
++        self, connection: AsyncConnectionInterface, origin_key: OriginKey
++    ) -> None:
++        self._idle_order.pop(connection, None)
++        bucket = self._idle_by_origin.get(origin_key)
++        if bucket is not None:
++            bucket.pop(connection, None)
++            if not bucket:
++                self._idle_by_origin.pop(origin_key, None)
++
++    def _add_to_idle(
++        self, connection: AsyncConnectionInterface, origin_key: OriginKey
++    ) -> None:
++        if connection in self._idle_order:
++            return
++        self._idle_order[connection] = (origin_key, time.monotonic())
++        bucket = self._idle_by_origin.get(origin_key)
++        if bucket is None:
++            bucket = {}
++            self._idle_by_origin[origin_key] = bucket
++        bucket[connection] = None
++
++    def _remove_connection(self, connection: AsyncConnectionInterface) -> None:
++        origin_key = self._conn_origins.pop(connection, None)
++        if origin_key is not None:
++            self._remove_from_idle(connection, origin_key)
++            h2_bucket = self._reusable_by_origin.get(origin_key)
++            if h2_bucket is not None:
++                h2_bucket.pop(connection, None)
++                if not h2_bucket:
++                    self._reusable_by_origin.pop(origin_key, None)
++        try:
++            self._connections.remove(connection)
++        except ValueError:
++            pass
++
++    def _sweep_expired_idle_head(
++        self, closing: list[AsyncConnectionInterface]
++    ) -> None:
++        """Amortized O(1) FIFO-head expiry sweep without O(N) select() syscalls."""
++        if self._keepalive_expiry is None or not self._idle_order:
++            return
++        now = time.monotonic()
++        expiry = self._keepalive_expiry
++        while self._idle_order:
++            conn, (_origin_key, idle_since) = next(iter(self._idle_order.items()))
++            if now - idle_since < expiry:
++                break
++            self._remove_connection(conn)
++            if not conn.is_closed():
++                closing.append(conn)
++
++    def _pop_oldest_idle(
++        self, closing: list[AsyncConnectionInterface]
++    ) -> bool:
++        """Evict the oldest idle connection in O(1)."""
++        while self._idle_order:
++            conn, _meta = next(iter(self._idle_order.items()))
++            self._remove_connection(conn)
++            if not conn.is_closed():
++                closing.append(conn)
++            return True
++        return False
++
++    def _enforce_keepalive_limit(
++        self, closing: list[AsyncConnectionInterface]
++    ) -> None:
++        while len(self._idle_order) > self._max_keepalive_connections:
++            self._pop_oldest_idle(closing)
++
++    def _acquire_for_request(
++        self,
++        pool_request: AsyncPoolRequest,
++        closing: list[AsyncConnectionInterface],
++        *,
++        allow_queue: bool = True,
++    ) -> bool:
++        origin = pool_request.origin
++        origin_key = pool_request.origin_key
++        self._sweep_expired_idle_head(closing)
++
++        # 1. If HTTP/2 is enabled, prefer an already-open reusable H2 connection
++        #    for this origin so concurrent requests multiplex on 1 connection.
++        #    Guard against barging ahead of earlier queued cross-origin waiters.
++        if self._http2 and not (allow_queue and self._queued_requests):
++            h2_bucket = self._reusable_by_origin.get(origin_key)
++            if h2_bucket:
++                for conn in list(h2_bucket):
++                    if conn.is_closed():
++                        self._remove_connection(conn)
++                        continue
++                    if conn in self._idle_order and conn.has_expired():
++                        self._remove_connection(conn)
++                        closing.append(conn)
++                        continue
++                    if conn.can_handle_request(origin) and conn.is_available():
++                        if conn in self._idle_order:
++                            self._remove_from_idle(conn, origin_key)
++                        pool_request.assign_to_connection(conn)
++                        self._active_requests += 1
++                        return True
++                    # Prune established connections that are no longer reusable
++                    # (e.g., ALPN http/1.1 fallback or GOAWAY draining) while
++                    # keeping them in _conn_origins/_connections until closed.
++                    if getattr(conn, "_connection", None) is not None and (
++                        getattr(conn, "_connected", True)
++                    ):
++                        h2_bucket.pop(conn, None)
++                        if not h2_bucket:
++                            self._reusable_by_origin.pop(origin_key, None)
++
++        # 2. Try an O(1) idle connection for this origin (lazy expiry check on
++        #    ONLY the popped candidate, avoiding O(N) select() storms).
++        idle_bucket = self._idle_by_origin.get(origin_key)
++        while idle_bucket:
++            conn = next(iter(idle_bucket))
++            idle_bucket.pop(conn, None)
++            self._idle_order.pop(conn, None)
++            if not idle_bucket:
++                self._idle_by_origin.pop(origin_key, None)
++            if conn.is_closed():
++                self._remove_connection(conn)
++                continue
++            if conn.has_expired():
++                self._remove_connection(conn)
++                closing.append(conn)
++                continue
++            if conn.can_handle_request(origin) and conn.is_available():
++                pool_request.assign_to_connection(conn)
++                self._active_requests += 1
++                return True
++            # An idle connection that cannot take requests (e.g. errored H2
++            # after ReadTimeout) must be closed rather than left as a zombie.
++            self._remove_connection(conn)
++            closing.append(conn)
++
++        # 3. Create a new connection if under max_connections.
++        if len(self._conn_origins) < self._max_connections:
++            conn = self.create_connection(origin)
++            self._register_connection(conn, origin, origin_key)
++            pool_request.assign_to_connection(conn)
++            self._active_requests += 1
++            return True
++
++        # 4. Evict oldest idle connection (any origin) in O(1) and open a new one.
++        if self._pop_oldest_idle(closing):
++            conn = self.create_connection(origin)
++            self._register_connection(conn, origin, origin_key)
++            pool_request.assign_to_connection(conn)
++            self._active_requests += 1
++            return True
++
++        # 5. Pool saturated: allocate wakeup event under the pool lock and
++        #    enqueue in strict global FIFO order.
++        if allow_queue:
++            pool_request.prepare_to_wait()
++            self._queued_requests[pool_request] = None
++        return False
++
++    def _drain_waiters(self, closing: list[AsyncConnectionInterface]) -> None:
++        """Assign available capacity to waiting requests in strict global FIFO order."""
++        while self._queued_requests:
++            head = next(iter(self._queued_requests))
++            if head.cancelled:
++                self._queued_requests.pop(head, None)
++                continue
++            if self._acquire_for_request(head, closing, allow_queue=False):
++                self._queued_requests.pop(head, None)
++            else:
++                break
++
++    def _release_connection(
++        self,
++        connection: AsyncConnectionInterface,
++        origin_key: OriginKey,
++        closing: list[AsyncConnectionInterface],
++    ) -> None:
++        self._sweep_expired_idle_head(closing)
++
++        if connection not in self._conn_origins:
++            self._drain_waiters(closing)
++            return
++
++        # Always check is_closed() BEFORE is_idle() (failed connects report both).
++        if connection.is_closed():
++            self._remove_connection(connection)
++            self._drain_waiters(closing)
++            return
++
++        if connection.is_idle():
++            if (
++                self._max_keepalive_connections == 0
++                or connection.has_expired()
++                or not connection.is_available()
++            ):
++                self._remove_connection(connection)
++                closing.append(connection)
++                self._drain_waiters(closing)
++                return
++
++            # Strict global FIFO fairness: inspect the OLDEST waiter across all
++            # origins. Only hand off directly if the head waiter matches origin;
++            # otherwise evict so an earlier cross-origin waiter is never starved.
++            while self._queued_requests:
++                head = next(iter(self._queued_requests))
++                if head.cancelled:
++                    self._queued_requests.pop(head, None)
++                    continue
++                if (
++                    head.origin_key == origin_key
++                    and connection.can_handle_request(head.origin)
++                    and connection.is_available()
++                ):
++                    self._queued_requests.pop(head, None)
++                    head.assign_to_connection(connection)
++                    self._active_requests += 1
++                    return
++                # Head waiter wants a different origin -> evict and serve head!
++                self._remove_connection(connection)
++                closing.append(connection)
++                self._drain_waiters(closing)
++                return
++
++            self._add_to_idle(connection, origin_key)
++            self._enforce_keepalive_limit(closing)
++            return
++
++        # Connection is active and non-idle (e.g. multiplexed HTTP/2 with sibling
++        # streams still open, or GOAWAY draining). Never evict it while open;
++        # wake any waiting FIFO head if it can share this connection.
++        if self._queued_requests and connection.is_available():
++            self._drain_waiters(closing)
++
+     async def handle_async_request(self, request: Request) -> Response:
+         """
+         Send an HTTP request, and return an HTTP response.
+@@ -215,18 +493,15 @@
+         timeouts = request.extensions.get("timeout", {})
+         timeout = timeouts.get("pool", None)
+ 
+-        with self._optional_thread_lock:
+-            # Add the incoming request to our request queue.
+-            pool_request = AsyncPoolRequest(request)
+-            self._requests.append(pool_request)
++        pool_request = AsyncPoolRequest(request)
+ 
+         try:
+             while True:
++                closing: list[AsyncConnectionInterface] = []
+                 with self._optional_thread_lock:
+-                    # Assign incoming requests to available connections,
+-                    # closing or creating new connections as required.
+-                    closing = self._assign_requests_to_connections()
+-                await self._close_connections(closing)
++                    self._acquire_for_request(pool_request, closing)
++                if closing:
++                    await self._close_connections(closing)
+ 
+                 # Wait until this request has an assigned connection.
+                 connection = await pool_request.wait_for_connection(timeout=timeout)
+@@ -238,21 +513,37 @@
+                     )
+                 except ConnectionNotAvailable:
+                     # In some cases a connection may initially be available to
+-                    # handle a request, but then become unavailable.
+-                    #
+-                    # In this case we clear the connection and try again.
+-                    pool_request.clear_connection()
++                    # handle a request, but then become unavailable (e.g. HTTP/1.1
++                    # after ALPN fallback or HTTP/2 GOAWAY). Clear and retry.
++                    closing = []
++                    with self._optional_thread_lock:
++                        self._active_requests -= 1
++                        pool_request.clear_connection()
++                        self._release_connection(
++                            connection, pool_request.origin_key, closing
++                        )
++                    if closing:
++                        await self._close_connections(closing)
+                 else:
+                     break  # pragma: nocover
+ 
+         except BaseException as exc:
++            closing = []
+             with self._optional_thread_lock:
+-                # For any exception or cancellation we remove the request from
+-                # the queue, and then re-assign requests to connections.
+-                self._requests.remove(pool_request)
+-                closing = self._assign_requests_to_connections()
+-
+-            await self._close_connections(closing)
++                pool_request.cancelled = True
++                self._queued_requests.pop(pool_request, None)
++                assigned = pool_request.connection
++                if assigned is not None:
++                    self._active_requests -= 1
++                    pool_request.connection = None
++                    self._release_connection(
++                        assigned, pool_request.origin_key, closing
++                    )
++                else:
++                    self._drain_waiters(closing)
++
++            if closing:
++                await self._close_connections(closing)
+             raise exc from None
+ 
+         # Return the response. Note that in this case we still have to manage
+@@ -267,78 +558,9 @@
+             extensions=response.extensions,
+         )
+ 
+-    def _assign_requests_to_connections(self) -> list[AsyncConnectionInterface]:
+-        """
+-        Manage the state of the connection pool, assigning incoming
+-        requests to connections as available.
+-
+-        Called whenever a new request is added or removed from the pool.
+-
+-        Any closing connections are returned, allowing the I/O for closing
+-        those connections to be handled seperately.
+-        """
+-        closing_connections = []
+-
+-        # First we handle cleaning up any connections that are closed,
+-        # have expired their keep-alive, or surplus idle connections.
+-        for connection in list(self._connections):
+-            if connection.is_closed():
+-                # log: "removing closed connection"
+-                self._connections.remove(connection)
+-            elif connection.has_expired():
+-                # log: "closing expired connection"
+-                self._connections.remove(connection)
+-                closing_connections.append(connection)
+-            elif (
+-                connection.is_idle()
+-                and len([connection.is_idle() for connection in self._connections])
+-                > self._max_keepalive_connections
+-            ):
+-                # log: "closing idle connection"
+-                self._connections.remove(connection)
+-                closing_connections.append(connection)
+-
+-        # Assign queued requests to connections.
+-        queued_requests = [request for request in self._requests if request.is_queued()]
+-        for pool_request in queued_requests:
+-            origin = pool_request.request.url.origin
+-            available_connections = [
+-                connection
+-                for connection in self._connections
+-                if connection.can_handle_request(origin) and connection.is_available()
+-            ]
+-            idle_connections = [
+-                connection for connection in self._connections if connection.is_idle()
+-            ]
+-
+-            # There are three cases for how we may be able to handle the request:
+-            #
+-            # 1. There is an existing connection that can handle the request.
+-            # 2. We can create a new connection to handle the request.
+-            # 3. We can close an idle connection and then create a new connection
+-            #    to handle the request.
+-            if available_connections:
+-                # log: "reusing existing connection"
+-                connection = available_connections[0]
+-                pool_request.assign_to_connection(connection)
+-            elif len(self._connections) < self._max_connections:
+-                # log: "creating new connection"
+-                connection = self.create_connection(origin)
+-                self._connections.append(connection)
+-                pool_request.assign_to_connection(connection)
+-            elif idle_connections:
+-                # log: "closing idle connection"
+-                connection = idle_connections[0]
+-                self._connections.remove(connection)
+-                closing_connections.append(connection)
+-                # log: "creating new connection"
+-                connection = self.create_connection(origin)
+-                self._connections.append(connection)
+-                pool_request.assign_to_connection(connection)
+-
+-        return closing_connections
+-
+     async def _close_connections(self, closing: list[AsyncConnectionInterface]) -> None:
++        if not closing:
++            return
+         # Close connections which have been removed from the pool.
+         with AsyncShieldCancellation():
+             for connection in closing:
+@@ -350,7 +572,13 @@
+         with self._optional_thread_lock:
+             closing_connections = list(self._connections)
+             self._connections = []
+-        await self._close_connections(closing_connections)
++            self._conn_origins.clear()
++            self._idle_by_origin.clear()
++            self._idle_order.clear()
++            self._reusable_by_origin.clear()
++            self._queued_requests.clear()
++        if closing_connections:
++            await self._close_connections(closing_connections)
+ 
+     async def __aenter__(self) -> AsyncConnectionPool:
+         return self
+@@ -366,15 +594,10 @@
+     def __repr__(self) -> str:
+         class_name = self.__class__.__name__
+         with self._optional_thread_lock:
+-            request_is_queued = [request.is_queued() for request in self._requests]
+-            connection_is_idle = [
+-                connection.is_idle() for connection in self._connections
+-            ]
+-
+-            num_active_requests = request_is_queued.count(False)
+-            num_queued_requests = request_is_queued.count(True)
+-            num_active_connections = connection_is_idle.count(False)
+-            num_idle_connections = connection_is_idle.count(True)
++            num_active_requests = self._active_requests
++            num_queued_requests = len(self._queued_requests)
++            num_idle_connections = len(self._idle_order)
++            num_active_connections = len(self._conn_origins) - num_idle_connections
+ 
+         requests_info = (
+             f"Requests: {num_active_requests} active, {num_queued_requests} queued"
+@@ -409,12 +632,22 @@
+     async def aclose(self) -> None:
+         if not self._closed:
+             self._closed = True
+-            with AsyncShieldCancellation():
+-                if hasattr(self._stream, "aclose"):
+-                    await self._stream.aclose()
+-
+-            with self._pool._optional_thread_lock:
+-                self._pool._requests.remove(self._pool_request)
+-                closing = self._pool._assign_requests_to_connections()
+-
+-            await self._pool._close_connections(closing)
++            closing: list[AsyncConnectionInterface] = []
++            try:
++                with AsyncShieldCancellation():
++                    if hasattr(self._stream, "aclose"):
++                        await self._stream.aclose()
++            finally:
++                with self._pool._optional_thread_lock:
++                    self._pool._active_requests -= 1
++                    connection = self._pool_request.connection
++                    self._pool_request.connection = None
++                    if connection is not None:
++                        self._pool._release_connection(
++                            connection, self._pool_request.origin_key, closing
++                        )
++                    else:
++                        self._pool._drain_waiters(closing)
++
++                if closing:
++                    await self._pool._close_connections(closing)
+--- a/httpcore/_synchronization.py
++++ b/httpcore/_synchronization.py
+@@ -1,5 +1,7 @@
+ from __future__ import annotations
+ 
++import asyncio
++import math
+ import threading
+ import types
+ 
+@@ -110,29 +112,42 @@
+         pass
+ 
+ 
++def _expire_waiter(fut: asyncio.Future[bool]) -> None:
++    if not fut.done():
++        fut.set_result(False)
++
++
+ class AsyncEvent:
+     def __init__(self) -> None:
+         self._backend = ""
++        self._is_set = False
++        self._asyncio_waiters: set[asyncio.Future[bool]] = set()
+ 
+     def setup(self) -> None:
+         """
+         Detect if we're running under 'asyncio' or 'trio' and create
+-        a lock with the correct implementation.
++        an event with the correct implementation.
+         """
+         self._backend = current_async_library()
+         if self._backend == "trio":
+             self._trio_event = trio.Event()
+-        elif self._backend == "asyncio":
+-            self._anyio_event = anyio.Event()
++            if self._is_set:
++                self._trio_event.set()
+ 
+     def set(self) -> None:
++        self._is_set = True
+         if not self._backend:
+-            self.setup()
++            return
+ 
+         if self._backend == "trio":
+             self._trio_event.set()
+         elif self._backend == "asyncio":
+-            self._anyio_event.set()
++            waiters = self._asyncio_waiters
++            if waiters:
++                self._asyncio_waiters = set()
++                for waiter in waiters:
++                    if not waiter.done():
++                        waiter.set_result(True)
+ 
+     async def wait(self, timeout: float | None = None) -> None:
+         if not self._backend:
+@@ -145,10 +160,24 @@
+                 with trio.fail_after(timeout_or_inf):
+                     await self._trio_event.wait()
+         elif self._backend == "asyncio":
+-            anyio_exc_map: ExceptionMapping = {TimeoutError: PoolTimeout}
+-            with map_exceptions(anyio_exc_map):
+-                with anyio.fail_after(timeout):
+-                    await self._anyio_event.wait()
++            if self._is_set:
++                return
++            if timeout is not None and not (timeout > 0):
++                raise PoolTimeout()
++            loop = asyncio.get_running_loop()
++            waiter: asyncio.Future[bool] = loop.create_future()
++            self._asyncio_waiters.add(waiter)
++            timer: asyncio.TimerHandle | None = None
++            if timeout is not None and math.isfinite(timeout):
++                timer = loop.call_later(timeout, _expire_waiter, waiter)
++            try:
++                signaled = await waiter
++            finally:
++                if timer is not None:
++                    timer.cancel()
++                self._asyncio_waiters.discard(waiter)
++            if not signaled:
++                raise PoolTimeout()
+ 
+ 
+ class AsyncSemaphore:

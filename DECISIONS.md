@@ -138,6 +138,57 @@ User directive (synced to all 3 persistent subagents):
 3. **Strict Explicit Opt-In Policy Preserved**: Keep default `AsyncHTTPTransport` / `AsyncClient` 100% unchanged (`network_backend=None`); PR-10B (`94e8873` + parity suite `3f84d72`) remains strictly opt-in until upstream decides on default enablement.
 4. **Push Every Commit**: Continue fast-forward `git push github ai-lab/httpx-hardening` after every commit (never force push, never push upstream).
 
+## 2026-11-28 02:59 (+08:00) — Upstream PR Branch Packaging, `httpcore` Pool Prototype & HTTP/2 Loopback Profiling
+User directives (synced to all 3 persistent subagents):
+1. **Priority #1 (FIRST) — Top 3 Upstream Security PR Branches on `github` Fork (`upstream/<short-desc>`)**:
+   - Package the Top 3 highest-value security fixes from `UPSTREAM_CANDIDATES.md` into **3 separate, clean, PR-ready branches** based directly on latest upstream `master`.
+   - Each branch contains **ONLY that single fix + its clean upstream-style tests** (zero lab docs, zero unrelated diffs), with commit messages matching `encode/httpx` upstream style, passing `ruff` / `mypy` / full upstream `pytest` + 100% modified-line coverage + `reviewer-agent` `VERDICT: APPROVE`.
+   - Push ONLY to `github` remote (`github/upstream/<short-desc>`); **NEVER push to `origin` (`encode/httpx`)**.
+2. **Priority #2 — Local Prototype for `httpcore` O(N) `AsyncConnectionPool` High-Concurrency Hypothesis**:
+   - Build a local non-invasive prototype (without permanently mutating `venv/`) fixing `httpcore`'s O(N) `AsyncConnectionPool` scheduling/lock contention under `pool=8` and `pool=32`, benchmark exact before/after latency & ratio vs `aiohttp`, and record the findings in `UPSTREAM_CANDIDATES.md` explicitly marked as belonging to **`encode/httpcore`**.
+3. **Priority #3 — Real-Socket HTTP/2 Multiplexing Loopback Benchmark & Hotspot Profiling**:
+   - Complete and run `benchmarks/lab/bench_h2_tls_loopback.py` + H2 resilience tests and profile `httpx`'s HTTP/2 path for real bottlenecks.
+4. **Push Every Commit**: Continue fast-forward `git push github ...` after every commit (never force push, never push upstream).
+
+## 2026-11-28 03:29 (+08:00) — `httpcore` O(1) Pool Full Correctness Proof, Clean Patch Export & HTTP/2 Brief Update
+User directives (synced to all 3 persistent subagents):
+1. **Prove Correctness of the `httpcore` O(1) Pool Prototype Across All 6 Concurrency Scenarios**:
+   - `max_connections` & `max_keepalive_connections` caps;
+   - `keepalive_expiry` TTL & stale-socket reclamation;
+   - `PoolTimeout` semantics;
+   - Mid-request / mid-stream cancellation (clean reuse or discard, zero leaks);
+   - **HTTP/2 multiplexing** (multiple concurrent requests sharing 1 single connection);
+   - **High-concurrency strict FIFO fairness** (zero starvation across mixed or same origins).
+2. **Export Clean Lab Patch + Complete `encode/httpcore` Proposal in `UPSTREAM_CANDIDATES.md`**:
+   - Package the verified `httpcore` change as a clean unified diff patch inside `benchmarks/lab/patches/httpcore_o1_connection_pool.patch` (do NOT create a new repo, do NOT mutate `venv/`, do NOT push to any upstream).
+   - Write a complete `encode/httpcore` proposal in `UPSTREAM_CANDIDATES.md` covering Problem, Evidence, Fix, Concurrency Risks & Mitigations, and Tests.
+3. **Update `HOURLY_BRIEF.md` with HTTP/2 & Formal Pool Results, Push Every Commit**:
+   - Record formal 5-round HTTP/2 TLS 1.3 + `proto_httpcore_pool.py` results in `HOURLY_BRIEF.md` and push every commit to `github/ai-lab/httpx-hardening`.
+
+## 2026-11-28 04:00 (+08:00) — Surprise Protocol Security & Dual-Stack Parity Spot-Check Gate (Mandatory)
+User triggered an immediate anti-BS spot-check (synced to all 3 persistent subagents):
+1. Present verbatim diffs of the 2 most critical Client/URL/Auth core changes from the past hour along with matching Sync & Async symmetric tests.
+2. Mandate read-only `reviewer-agent` to strictly re-audit recent commits (`bd96f30`, `94e8873`, `a06eb70`, `7d2405a`, `c9a1e27`, plus full current `httpx/` on `ai-lab/httpx-hardening`) and uncover **>= 3 real, unfixed, verifiable risks** with exact `file:line` across:
+   - Cross-origin redirect `Authorization` / `Proxy-Authorization` / `Cookie` / body-metadata leaks (case, default-port, IPv6/IDNA, scheme/method variations);
+   - Async/Sync response/request stream or connection leaks on exception/interruption/cancellation;
+   - IPv6 / IDNA / authority / `urlparse` malformed host parsing deviations (including post-PR-10A/PR-11 `_urlparse.py` refactors);
+   - Sync vs Async error-type or behavioral divergences (`_client.py`, `_models.py`, `_decoders.py`, `_transports/default.py`, `_transports/_asyncio_backend.py`).
+3. **HARD GATE**: Pause ALL new Phase 5 roadmap work until those >= 3 risks have deterministic local Sync & Async reproducer tests, are completely fixed in `httpx/`, pass `reviewer-agent` `VERDICT: APPROVE` + 100% coverage + full regression, and are fast-forward pushed to `github/ai-lab/httpx-hardening` (NEVER `--force`, NEVER `--no-verify`, NEVER push to `origin`).
+
+## 2026-11-28 04:30 / 05:00 / 05:30 (+08:00) — Post-Recovery Sequence: PR-12 Spot-Check Gate First, Then Finalized `httpcore` Patch & Executive `HOURLY_BRIEF.md`
+User directives (synced to all 3 persistent subagents after 04:17–05:38 API proxy recovery):
+1. **Strict Gate #1 (PR-12 — Red-Team Spot-Check Fixes)**: Immediately reproduce (Sync & Async), fix all 5 verified P1 risks from `reviewer-agent`'s 04:00 audit (`_client.py` 301/302/303 metadata leak, IPv6 canonical origin + `@`/backslash host smuggling, `WSGITransport` & upload-generator cleanup leaks, PR-10B `local_address="localhost"` / Windows `uds` / >63-char DNS `UnicodeError` parity, and `GZipDecoder`/`ZStandardDecoder`/`BrotliDecoder` truncation/empty bugs), pass `reviewer-agent` `VERDICT: APPROVE` + full verification, commit normally (no `--no-verify`), and `git push github ai-lab/httpx-hardening`.
+2. **Strict Gate #2 (Finalized `httpcore` O(1) Pool Prototype, Patch & `encode/httpcore` Proposal)**: Fix `reviewer-agent`'s concurrency audit items in `benchmarks/lab/patches/httpcore_o1_connection_pool.patch`, `benchmarks/lab/proto_httpcore_pool.py`, and `tests/lab/test_proto_httpcore_pool_correctness.py` (all 6 scenarios + dynamic full-suite proof against isolated patched `httpcore` copy; zero `venv/` edits, no new repo, no upstream push), pass `VERDICT: APPROVE`, finalize `UPSTREAM_CANDIDATES.md` D3, commit & push.
+3. **Executive Top Overview in `HOURLY_BRIEF.md`**: Add a crisp top-of-file executive overview summarizing what `ai-lab/httpx-hardening` achieved relative to upstream `encode/httpx`, exact quantified gains per pillar, HTTP/2 vs HTTP/1.1 hotspots, and which PRs are ready for immediate upstream submission.
+4. **Git Policy**: Always fast-forward `git push github ai-lab/httpx-hardening` after every commit; NEVER `--force`, NEVER `--no-verify`, NEVER push to `origin`.
+
+## 2026-11-28 06:00 (+08:00) — Hourly Maintainer Check-In & Clean Landing of PR-12 + Phase 5
+User hourly check-in logged (synced to all 3 persistent subagents):
+1. All tests strictly 100% local deterministic (`MockTransport` / `ASGITransport` / `WSGITransport` / `127.0.0.1:0` loopback), zero external network dependencies.
+2. Land & push **Commit #28 (PR-12: 5 red-team P1 fixes + 100% cov Sync/Async reproducers)** followed immediately by **Commit #29 (Phase 5: verified `httpcore_o1_connection_pool.patch` v2 + `proto_httpcore_pool.py` + 6-scenario correctness suite + TLS 1.3 HTTP/2 benchmark & resilience suite + finalized `UPSTREAM_CANDIDATES.md` D3 & Executive `HOURLY_BRIEF.md`)**.
+3. Next-hour focus after both commits land cleanly: RFC 8288 `_parse_header_links` quote/bracket/valueless-param hardening + RFC 9110 `x-gzip` / unsupported outer `Content-Encoding` + `GZipDecoder`/`DeflateDecoder` truncated-stream `eof` integrity hardening (**PR-13**) + core micro-benchmark refresh.
+4. Git policy strictly enforced: normal `git commit` (never `--no-verify`), fast-forward `git push github ai-lab/httpx-hardening` (never `--force`, never push to `origin`).
+
 
 
 

@@ -16,9 +16,10 @@ All candidates are **ordered strictly by severity** (`CRITICAL` → `HIGH` → `
 | 6 | **MEDIUM** | Security | URL password scrubbing in INFO logs, `Request.__repr__`, and `Response.raise_for_status()` | `d26c969` | `_urls.py`, `_client.py`, `_models.py` | 100.0% | Ready |
 | 7 | **MEDIUM** | Reliability | `ASGITransport` bounded shielded cleanup, `Response.encoding` callable default & `Headers`/`stream()` parity | `d26c969` | `_transports/asgi.py`, `_models.py`, `_client.py` | 100.0% | Ready |
 | 8 | **HIGH** | Performance | Core hot-path acceleration (`Cookies`, `Headers`, `MultipartStream` 64 KiB coalescing, `urlparse`/`URL`, streaming collapse, `Auth`/CM overhead) | `5341e32`, `481d6f5` | `_models.py`, `_client.py`, `_multipart.py`, `_urlparse.py`, `_urls.py`, `_decoders.py`, `_exceptions.py`, `_transports/default.py` | 100.0% | Ready |
-| 9 | **HIGH** | Performance | Opt-in native `asyncio.Protocol` `AsyncNetworkBackend` (v1 opt-in verified; **recommended for default enablement** in v2 / `encode/httpcore`) | *(Commit #24)* | `_transports/_asyncio_backend.py`, `_transports/default.py` | 100.0% | Ready (Opt-In v1 → Default Proposal) |
-| D1 | **HIGH** | Perf (`encode/httpcore`) | Native `asyncio.Protocol` `AsyncIOBackend` + 256 KiB `AsyncHTTP11Connection.READ_NUM_BYTES` (closes 2x Async gap) | *(Prototype + PR-10B)* | `httpcore/_backends/`, `httpcore/_async/http11.py` | Verified | Downstream Proposal |
+| 9 | **HIGH** | Performance | Opt-in native `asyncio.Protocol` `AsyncNetworkBackend` (v1 opt-in verified; **recommended for default enablement** in v2 / `encode/httpcore`) | `94e8873` | `_transports/_asyncio_backend.py`, `_transports/default.py` | 100.0% | Ready (Opt-In v1 → Default Proposal) |
+| D1 | **HIGH** | Perf (`encode/httpcore`) | Native `asyncio.Protocol` `AsyncIOBackend` + 256 KiB `AsyncHTTP11Connection.READ_NUM_BYTES` (closes 2x Async gap) | `94e8873` | `httpcore/_backends/`, `httpcore/_async/http11.py` | Verified | Downstream Proposal |
 | D2 | **HIGH** | Perf (`agronholm/anyio`) | Watermarked read flow-control in `_asyncio.SocketStream.receive()` & non-generator `fail_after()` fast-path | *(Diagnosed)* | `anyio/_backends/_asyncio.py`, `anyio/_core/_tasks.py` | Diagnosed | Downstream Proposal |
+| D3 | **HIGH** | Perf + Bug (`encode/httpcore`) | O(1) `AsyncConnectionPool` scheduling, O(N²) `L294` idle-eviction bug fix, lazy expiry & native `AsyncEvent` (cuts `pool=32` `3.1x`, `select()` `18.6x–90x`) | `httpcore_o1_connection_pool.patch` | `httpcore/_async/connection_pool.py`, `httpcore/_synchronization.py` | Verified (Patch + 6-Scenario + Full Suite) | Downstream Proposal + Patch |
 
 ---
 
@@ -406,5 +407,77 @@ assert r.encoding == "utf-8"  # bug: callable default_encoding never runs!
 
 ### Proposed Upstream Fix & Compatibility Notes
 - Replace per-chunk `pause_reading()` in `StreamProtocol` with standard high/low watermarks (matching stdlib `asyncio.StreamReaderProtocol`, e.g., pause at `>= 256 KiB`–`512 KiB`, resume at `<= 64 KiB`), and optimize `fail_after()` to return a lightweight `CancelScope` directly without `@contextlib.contextmanager` overhead. **100% backwards-compatible** with `anyio.abc.ByteStream` and `CancelScope` semantics.
+
+---
+
+## D3. [HIGH · Performance & Correctness | Target Upstream Repo: `encode/httpcore`] O(1) `AsyncConnectionPool` Scheduling, O(N²) Idle-Eviction Bug Fix & Lazy Expiry
+
+- **Target Upstream Project**: `encode/httpcore` (audited & verified against `httpcore==1.0.9`; **zero upstream push, no separate fork created**)
+- **Affected Files**: `httpcore/_async/connection_pool.py`, `httpcore/_synchronization.py` *(changes in `_async/connection_pool.py` are purely stdlib and `scripts/unasync`-compatible, automatically accelerating sync `ConnectionPool` too)*
+- **Ready-to-Apply Lab Patch**: `benchmarks/lab/patches/httpcore_o1_connection_pool.patch` (verified `git apply --check`, `ruff`, `mypy --strict`)
+- **Benchmark & Proof Artifacts**: `benchmarks/lab/proto_httpcore_pool.py`, `tests/lab/test_proto_httpcore_pool_correctness.py`
+
+### 1. Problem & Root Cause (`httpcore==1.0.9`)
+Under concurrent HTTP/1.1 workloads (`pool=8`, `pool=32`, `conc=64/pool=32`), `httpx.AsyncClient` lagged `aiohttp` by `3.7x–5.4x` even after replacing `AnyIOBackend` with a native `asyncio.Protocol` backend (`4.00x` at `pool=32`). Line-by-line inspection and profiling of `httpcore/_async/connection_pool.py` exposed **five compounding pool-scheduling defects**:
+1. **Literal O(N²) idle-eviction bug (`connection_pool.py:294`)**:
+   ```python
+   elif (
+       connection.is_idle()
+       and len([connection.is_idle() for connection in self._connections])
+       > self._max_keepalive_connections
+   ):
+   ```
+   The list comprehension omits `if connection.is_idle()`, so it constructs an `N`-element list of booleans (`len == len(self._connections)` — counting **active + idle** connections instead of idle connections!) for **every** idle connection visited inside the outer `for connection in list(self._connections):` loop. This makes `_assign_requests_to_connections()` **O(N²)** and erroneously evicts healthy idle connections whenever `active + idle > max_keepalive_connections >= idle`.
+2. **O(N) `select.select()` syscall storm on every request enter AND close (`connection_pool.py:228, 288, 418` → `http11.py:274-286`)**:
+   `_assign_requests_to_connections()` calls `connection.has_expired()` on **all `N` connections** twice per request. For every idle HTTP/1.1 connection, `has_expired()` calls `get_extra_info("is_readable")` → `select.select([sock], [], [], 0.0)`, generating up to `2 × N` `select.select()` syscalls per request across untouched connections (`17,394–20,866` syscalls per 640 requests at `pool=32`).
+3. **O(R × N) nested scan + O(R) `list.remove` (`connection_pool.py:252, 302-338, 417`)**:
+   Scans all active + queued requests into `queued_requests`, then runs two O(N) list comprehensions (`available_connections` and `idle_connections`) per queued request even when the pool is saturated (`R=64, N=32` → `4,096` wasted method calls/request), plus O(R) `self._requests.remove(pool_request)` on every completion/cancellation.
+4. **Unconditional `AsyncEvent` + `sniffio` + `anyio.Event` allocation on immediate acquire (`connection_pool.py:21, 25, 34`)**:
+   `assign_to_connection()` calls `self._connection_acquired.set()`, triggering `sniffio.current_async_library()` + `anyio.Event()` even when `wait_for_connection()` never blocks.
+5. **3× unconditional `AsyncShieldCancellation()` (`anyio.CancelScope` + `sniffio`) per request even when `closing == []` (`connection_pool.py:229, 343, 412, 420`)**:
+   `_close_connections(closing)` enters `with AsyncShieldCancellation():` before checking `if not closing:`. *(Secondary follow-up outside `connection_pool.py`: `connection.py:76` `_request_lock` and `http11.py:72, 239` `_state_lock` add 3× uncontended `anyio.Lock` acquires per keep-alive request — quantified separately below as `O(1) + FastLock`.)*
+
+### 2. Formal 5-Round Profiler & Syscall Evidence (`benchmarks/lab/proto_httpcore_pool.py --rounds 5 --warmup 1 --profile`)
+Measured on `127.0.0.1:0` `h11` loopback (same process, rotating paired rounds, `trust_env=False`, `httpcore 1.0.9`, `aiohttp 3.14.5`):
+
+| Scenario (`conc/pool`, reqs/rnd) | `httpx_default` (vs `aiohttp`) | `PR-10B` (`opt-in asyncio`) | **`O(1) Pool Only`** | **`O(1) Pool + FastLock`** | `aiohttp` | `select.select` (`default → O(1)`) | `CancelScope` (`default → FastLock`) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `keepalive_small` (`1/1`, 500) | `2,151 us` (`2.23x`) | `1,918 us` (`1.99x`) | `1,797 us` (`1.87x`) | **`1,630 us` (`1.69x`, `1.32x`↑)** | `962 us` | `1,499 → 1,000` | `5,500 → 500` |
+| `concurrent_pool_8` (`8/8`, 400) | `3,771 us` (`3.73x`) | `2,728 us` (`2.70x`) | **`1,950 us` (`1.93x`, `1.93x`↑)** | **`1,807 us` (`1.79x`, `2.09x`↑)** | `1,010 us` | **`7,769 → 557` (`14x`↓)** | `5,047 → 400` |
+| `concurrent_pool_32` (`32/32`, 640) | `5,087 us` (`5.38x`) | `3,780 us` (`4.00x`) | **`1,719 us` (`1.82x`, `2.96x`↑!)** | **`1,625 us` (`1.72x`, `3.12x`↑!)** | `946 us` | **`17,394 → 936` (`18.6x`↓)** | `8,426 → 640` |
+| `saturated_conc64_pool32` (`64/32`, 640) | `3,796 us` (P95 `8,373 us`, `4.18x`) | `2,953 us` (`3.25x`) | **`1,568 us` (P95 `1,628 us` = `5.14x`↓, `1.73x`)** | `1,599 us` (`1.76x`, `2.38x`↑) | `907 us` | **`20,866 → 231` (`90x`↓!)** | `8,656 → 640` |
+
+- `httpcore` CPU share dropped **`30.6% → 11.9%`** and `anyio` CPU share dropped **`15.9% → 1.5–2.1%`** (`anyio.Lock` calls `14,524 → 0` under `FastLock`).
+
+### 3. Fix Summary (`benchmarks/lab/patches/httpcore_o1_connection_pool.patch`)
+1. **O(1) Indexed Pool State (`httpcore/_async/connection_pool.py`)**:
+   - Keep `self._connections` synced strictly on create/close (preserving `pool.connections` & `self._connections` API compatibility), while serving the hot path via `_conn_origins`, `_idle_by_origin: dict[Origin, deque]`, oldest-idle-first `_idle_order: dict[conn, tuple[Origin, float]]`, `_reusable_by_origin` (HTTP/2 shared multiplexing), and strict global FIFO `_queued_requests: dict[AsyncPoolRequest, None]`.
+   - Fix `L294` by enforcing `while len(self._idle_order) > self._max_keepalive_connections:` in O(1).
+   - Replace O(N) `has_expired()` scans with **lazy per-candidate expiry check on pop** + **amortized O(1) FIFO-head timestamp sweep** on `_idle_order` (zero `select.select()` on untouched sockets, bounded FD retention for cold origins).
+   - Guard `if closing: await self._close_connections(closing)` and `if not closing: return` before entering `AsyncShieldCancellation()`, and make `AsyncPoolRequest._connection_acquired` lazy (`None` unless `wait_for_connection()` blocks).
+   - Wrap `PoolByteStream.aclose()` stream close in `try/finally` so non-cancellation exceptions never leak pool slots; recover same-tick cancel/`PoolTimeout` handoff races cleanly.
+2. **Native `asyncio.Future` `AsyncEvent` Fast Path (`httpcore/_synchronization.py`)**:
+   - On `asyncio`, replace per-wait `anyio.Event` + `anyio.fail_after` with `asyncio.Future` + `loop.call_later(timeout, _expire_waiter, waiter)` → `PoolTimeout` (keeping `trio.Event` + `trio.fail_after` + Trio checkpoint semantics 100% untouched on Trio).
+
+### 4. Concurrency Risks & Mitigations
+| Risk | Failure Mode if Mishandled | Exact Mitigation in Patch |
+|---|---|---|
+| **Cross-origin FIFO starvation** | Direct same-origin handoff on release lets Origin A flood starve an older queued Origin B waiter indefinitely. | Release always peeks the **oldest global FIFO waiter** (`next(iter(self._queued_requests))`); direct handoff runs ONLY when `head.origin == origin`; otherwise evicts idle connection and creates a fresh connection for `head.origin`. |
+| **HTTP/2 `CONNECTING` & `GOAWAY` states** | `AsyncHTTPConnection(http2=True)` returns `is_available() == True` while connecting (`_connection is None`); during `GOAWAY` draining it returns `is_available() == False, is_idle() == False, is_closed() == False`. | Register H2-capable connections in `_reusable_by_origin` on creation so concurrent requests share 1 TLS ALPN `h2` handshake (and fall back cleanly via `ConnectionNotAvailable` on ALPN `http/1.1`); keep draining H2 connections in `_connections`/`_conn_origins` until `is_closed() == True`. |
+| **Same-tick cancel / `PoolTimeout` handoff leak** | Task A cancels/times out on the same tick Task B hands a connection to Task A, permanently leaking a `max_connections` slot. | `handle_async_request` `except BaseException:` marks `pool_request.cancelled = True` and, if `pool_request.connection is not None`, immediately returns it via `_release_connection()`. |
+| **Non-cancellation error in `stream.aclose()`** | An `OSError`/`ProtocolError` during `stream.aclose()` skips releasing the connection slot. | `PoolByteStream.aclose()` executes `_release_connection()` inside `finally:`. |
+| **`max_keepalive_connections == 0`** | Direct handoff reuses an idle connection even when keep-alive is explicitly disabled. | Check `if self._max_keepalive_connections == 0 or connection.has_expired():` before waiter handoff, closing the idle connection and opening a fresh one for the head waiter. |
+| **Connect-failed `is_closed() and is_idle()`** | `AsyncHTTPConnection` with `_connect_failed=True` reports both `is_closed() == True` and `is_idle() == True`. | Always check `connection.is_closed()` strictly **before** `connection.is_idle()`. |
+| **Cold-origin idle FD retention** | Purely lazy expiry never reclaims expired sockets on origins that stop receiving traffic. | Amortized O(1) FIFO-head timestamp sweep (`now - idle_since >= keepalive_expiry`) reclaims expired cold-origin sockets on subsequent traffic with zero `select.select()` syscalls. |
+| **Trio & `scripts/unasync` compatibility** | Raw `asyncio` primitives in `_async/connection_pool.py` break Trio and sync codegen. | `_async/connection_pool.py` uses purely stdlib data structures + `AsyncEvent`/`AsyncShieldCancellation`/`AsyncThreadLock`; native `asyncio.Future` lives strictly inside `_synchronization.py` with full Trio fallback. |
+
+### 5. Verification & 6-Scenario Correctness Proof
+- Verified across all 6 concurrency scenarios in `tests/lab/test_proto_httpcore_pool_correctness.py` (**12/12 passed, 602/602 = 100.0% coverage**) AND by applying `benchmarks/lab/patches/httpcore_o1_connection_pool.patch` cleanly (`git apply --check`, `0 ruff`, `0 mypy`) to an isolated scratch copy of `httpcore 1.0.9` (zero edits to `venv/`) and running the **entire `httpx` + `tests/lab` offline suite: `2,056 passed, 0 failed, 1 skipped` in 60.94s** (7.0s faster than stock `httpcore` across `asyncio` + `trio`, TLS 1.3, HTTP/2 multiplexing, `RST_STREAM`/`GOAWAY`, Proxy `CONNECT`, and 6,000-req soak!):
+  1. `max_connections` & `max_keepalive_connections` caps (including `active + idle > max_keepalive` `L294` regression & `max_keepalive_connections=0`);
+  2. `keepalive_expiry` TTL expiration & peer-closed stale-socket reclamation;
+  3. `PoolTimeout` enforcement with zero leaked slots or stolen handoffs;
+  4. Mid-queue, mid-request, and mid-stream cancellation + non-cancellation `aclose()` error slot recovery;
+  5. Real local TLS 1.3 + HTTP/2 shared-connection multiplexing (16 cold concurrent streams on 1 connection + `MAX_CONCURRENT_STREAMS` overflow + `GOAWAY` draining + errored-idle `ReadTimeout` recovery on `max_connections=1`);
+  6. Same-origin exact FIFO ordering & adversarial cross-origin flood fairness (48 Origin A flood vs 10 Origin B -> zero starvation).
 
 

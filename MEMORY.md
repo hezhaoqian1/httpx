@@ -43,7 +43,10 @@
 24. `94e8873` `perf(transport): add explicit opt-in native asyncio AsyncNetworkBackend with full TLS/H2/proxy parity` (PR-10B v2; `VERDICT: APPROVE`; `337/337 = 100%` cov; 1,979 full-suite tests 0 backend failures; pushed)
 25. `f86ff88` `bench(lab): add opt-in --backend {default,asyncio} CLI option across loopback, competitor, and layer benchmarks` (pushed)
 26. `3f84d72` `test(lab): add 100%-coverage native asyncio backend edge and parity test suite` (`519/519 = 100%` cov; `VERDICT: APPROVE`; pushed)
-27. *(Committing)* `refactor(typing,urlparse): eliminate bare type-ignores, fix CLI cookies deprecation, and reduce urlparse complexity` (PR-11; `VERDICT: APPROVE`; 0 bare `# type: ignore`; 100% cov; dual-backend full-suite green)
+27. `bd96f30` `refactor(typing,urlparse): eliminate bare type-ignores, fix CLI cookies deprecation, and reduce urlparse complexity` (PR-11; `VERDICT: APPROVE`; 0 bare `# type: ignore`; 100% cov; pushed)
+28. *(Committing)* `fix(security,parity): strip redirect metadata, canonicalize IPv6 origins, close WSGI/upload streams, align backend errors, and harden decoders` (PR-12; `VERDICT: APPROVE`; `434/434 = 100%` cov; 2,056 passed)
+29. *(Committing)* `perf(lab): add verified httpcore O(1) pool patch, 6-scenario correctness suite, TLS 1.3 HTTP/2 benchmark, and D3 upstream proposal` (Phase 5; `VERDICT: APPROVE`; `602/602` + `274/274 = 100%`; `2,056 passed, 0 failed` on isolated patched `httpcore` copy!)
+- **Upstream PR branches pushed to `github` fork (`origin/master` `e347fb5`)**: `upstream/harden-digest-auth` (`7d2405a`), `upstream/harden-multipart-headers` (`c9a1e27`), `upstream/harden-redirect-and-url-parsing` (`a06eb70`).
 
 ## Environment Notes
 - Windows PowerShell 5.1: do NOT use `&&` separator; use `; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }`.

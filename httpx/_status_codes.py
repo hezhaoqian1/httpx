@@ -25,11 +25,13 @@ class codes(IntEnum):
         * RFC 8470: Using Early Data in HTTP
     """
 
+    phrase: str
+
     def __new__(cls, value: int, phrase: str = "") -> codes:
         obj = int.__new__(cls, value)
         obj._value_ = value
 
-        obj.phrase = phrase  # type: ignore[attr-defined]
+        obj.phrase = phrase
         return obj
 
     def __str__(self) -> str:
@@ -38,7 +40,7 @@ class codes(IntEnum):
     @classmethod
     def get_reason_phrase(cls, value: int) -> str:
         try:
-            return codes(value).phrase  # type: ignore
+            return codes(value).phrase
         except ValueError:
             return ""
 

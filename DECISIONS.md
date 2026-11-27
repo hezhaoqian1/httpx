@@ -131,6 +131,13 @@ User engineering directives (synced to all 3 persistent subagents):
    - Expose the native `asyncio` backend strictly via explicit opt-in in v1 (preserving 100% backwards-compatible default behavior and `httpx.__all__` / `AsyncClient` signature contracts). Once proven stable across all tests & benchmarks, document a "Recommended for default enablement" proposal in `UPSTREAM_CANDIDATES.md`.
 5. **Push Every Commit**: Continue `git push github ai-lab/httpx-hardening` after every commit (never force push, never push upstream).
 
+## 2026-11-28 02:29 (+08:00) — Quantified PR-10A vs PR-10B Opt-In Decision Gate & Transparent A/B Reporting
+User directive (synced to all 3 persistent subagents):
+1. **Report PR-10A Alone First**: Explicitly quantify how much PR-10A alone shrank the `1.83x` Async-vs-Sync gap and update the comparison table in `HOURLY_BRIEF.md` cleanly (without conflating host CPU variance across separate hours).
+2. **Quantify Incremental PR-10B Gain on Top of PR-10A Across All 5 Scenarios**: Measure `2 MiB download`, `keep-alive`, `pool=8`, `pool=32`, and `256 KiB upload` back-to-back (`--backend default` vs `--backend asyncio`) in the same clean window to evaluate the native `asyncio` backend honestly.
+3. **Strict Explicit Opt-In Policy Preserved**: Keep default `AsyncHTTPTransport` / `AsyncClient` 100% unchanged (`network_backend=None`); PR-10B (`94e8873` + parity suite `3f84d72`) remains strictly opt-in until upstream decides on default enablement.
+4. **Push Every Commit**: Continue fast-forward `git push github ai-lab/httpx-hardening` after every commit (never force push, never push upstream).
+
 
 
 

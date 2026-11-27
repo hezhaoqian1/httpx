@@ -1,11 +1,18 @@
 from __future__ import annotations
 
+import io
+import pathlib
+import re
+import tokenize
 import typing
+import warnings
 
+import click.testing
 import pytest
 
 import httpx
 import httpx._decoders
+import httpx._main
 from httpx._content import (
     AsyncIteratorByteStream,
     IteratorByteStream,
@@ -14,16 +21,15 @@ from httpx._content import (
 
 
 def test_pr11_codes_phrase_and_get_reason_phrase_contracts() -> None:
-    phrase_attr = "phrase"
     ok_int: int = httpx.codes.OK
     not_found_int: int = httpx.codes.NOT_FOUND
     assert ok_int == 200
-    assert getattr(httpx.codes.OK, phrase_attr) == "OK"
+    assert httpx.codes.OK.phrase == "OK"
     assert httpx.codes.get_reason_phrase(200) == "OK"
     assert httpx.codes.get_reason_phrase(999) == ""
     assert isinstance(httpx.codes.NOT_FOUND, int)
     assert not_found_int == 404
-    assert getattr(httpx.codes.NOT_FOUND, phrase_attr) == "Not Found"
+    assert httpx.codes.NOT_FOUND.phrase == "Not Found"
 
 
 @pytest.mark.anyio
@@ -72,3 +78,121 @@ def test_pr11_top_level_main_export_and_module_contract() -> None:
     assert httpx.Client.__module__ == "httpx"
     assert httpx.AsyncClient.__module__ == "httpx"
     assert httpx.Response.__module__ == "httpx"
+
+
+def test_pr11_cli_main_cookies_and_zero_deprecation_warnings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured_requests: list[httpx.Request] = []
+    client_init_cookies: list[typing.Any] = []
+    stream_call_kwargs: list[dict[str, typing.Any]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        captured_requests.append(request)
+        return httpx.Response(200, text="ok")
+
+    class _RecordingClientWrapper:
+        def __init__(self, *args: typing.Any, **kwargs: typing.Any) -> None:
+            client_init_cookies.append(kwargs.get("cookies"))
+            kwargs["transport"] = httpx.MockTransport(_handler)
+            kwargs["trust_env"] = False
+            self._inner = httpx.Client(*args, **kwargs)
+
+        def __enter__(self) -> _RecordingClientWrapper:
+            self._inner.__enter__()
+            return self
+
+        def __exit__(
+            self,
+            exc_type: type[BaseException] | None = None,
+            exc_value: BaseException | None = None,
+            traceback: typing.Any = None,
+        ) -> None:
+            self._inner.__exit__(exc_type, exc_value, traceback)
+
+        def stream(
+            self,
+            method: str,
+            url: httpx.URL | str,
+            **kwargs: typing.Any,
+        ) -> typing.ContextManager[httpx.Response]:
+            stream_call_kwargs.append(dict(kwargs))
+            return self._inner.stream(method, url, **kwargs)
+
+    monkeypatch.setattr(httpx._main, "Client", _RecordingClientWrapper)
+    runner = click.testing.CliRunner()
+
+    # 1. Without --cookies: exits 0, zero DeprecationWarning, no per-request cookies
+    with warnings.catch_warnings(record=True) as caught_no_cookies:
+        warnings.simplefilter("always", DeprecationWarning)
+        res_plain = runner.invoke(httpx.main, ["https://example.com/"])
+
+    assert res_plain.exit_code == 0, res_plain.output
+    deprecations_plain = [
+        w for w in caught_no_cookies if issubclass(w.category, DeprecationWarning)
+    ]
+    assert deprecations_plain == []
+    assert "cookies" not in stream_call_kwargs[-1]
+    assert "cookie" not in captured_requests[-1].headers
+
+    # 2. With --cookies a b: passed to Client(...), not stream(...), zero warnings
+    with warnings.catch_warnings(record=True) as caught_with_cookies:
+        warnings.simplefilter("always", DeprecationWarning)
+        res_cookies = runner.invoke(
+            httpx.main, ["https://example.com/", "--cookies", "a", "b"]
+        )
+
+    assert res_cookies.exit_code == 0, res_cookies.output
+    deprecations_cookies = [
+        w for w in caught_with_cookies if issubclass(w.category, DeprecationWarning)
+    ]
+    assert deprecations_cookies == []
+    assert client_init_cookies[-1] == {"a": "b"}
+    assert "cookies" not in stream_call_kwargs[-1]
+    assert captured_requests[-1].headers.get("cookie") == "a=b"
+
+
+def test_pr11_no_bare_type_ignore_and_budget_in_httpx_package() -> None:
+    pkg_dir = pathlib.Path(httpx.__file__).resolve().parent
+    py_files = sorted(pkg_dir.rglob("*.py"))
+    assert py_files
+
+    ignore_comments: list[tuple[str, int, str]] = [
+        (py_file.relative_to(pkg_dir).as_posix(), tok.start[0], match.group(1))
+        for py_file in py_files
+        for tok in tokenize.generate_tokens(
+            io.StringIO(py_file.read_text(encoding="utf-8")).readline
+        )
+        if tok.type == tokenize.COMMENT
+        and (match := re.search(r"#\s*type:\s*ignore\b(.*)$", tok.string)) is not None
+    ]
+    bare_ignores = [
+        f"{rel}:{line}"
+        for rel, line, suffix in ignore_comments
+        if not re.match(r"^\s*\[[^\]]+\]", suffix)
+    ]
+    assert bare_ignores == [], f"Bare # type: ignore found: {bare_ignores}"
+    assert len(ignore_comments) <= 5, (
+        f"Expected <= 5 # type: ignore in httpx/, found {len(ignore_comments)}: "
+        f"{ignore_comments}"
+    )
+
+
+def test_pr11_url_raw_path_kwargs_and_relative_copy_with() -> None:
+    u_query = httpx.URL(scheme="https", host="example.com", raw_path=b"/a?b=1")
+    assert u_query.path == "/a"
+    assert u_query.query == b"b=1"
+    assert u_query.raw_path == b"/a?b=1"
+    assert str(u_query) == "https://example.com/a?b=1"
+
+    u_plain = httpx.URL(scheme="https", host="example.com", raw_path=b"/plain")
+    assert u_plain.path == "/plain"
+    assert u_plain.query == b""
+    assert u_plain.raw_path == b"/plain"
+    assert str(u_plain) == "https://example.com/plain"
+
+    u_rel = httpx.URL("/rel").copy_with(raw_path=b"/x?y=2")
+    assert u_rel.path == "/x"
+    assert u_rel.query == b"y=2"
+    assert u_rel.raw_path == b"/x?y=2"
+    assert str(u_rel) == "/x?y=2"

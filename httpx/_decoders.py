@@ -27,10 +27,13 @@ except ImportError:  # pragma: no cover
 
 
 # Zstandard support is optional
+zstandard: typing.Any
 try:
-    import zstandard
+    import zstandard as _zstandard
+
+    zstandard = _zstandard
 except ImportError:  # pragma: no cover
-    zstandard = None  # type: ignore
+    zstandard = None
 
 
 class ContentDecoder:

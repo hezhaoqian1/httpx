@@ -202,16 +202,11 @@ class ParseResult(typing.NamedTuple):
             return self._replace(query=query, fragment=fragment)
 
         if kwargs.keys() == {"raw_path"} and self.scheme and self.host:
-            raw_path = kwargs["raw_path"] or ""
-            raw_p, sep, raw_q = raw_path.partition("?")
+            raw_p, raw_q = _split_raw_path(kwargs["raw_path"])
             _validate_component("path", raw_p)
             validate_path(raw_p, has_scheme=True, has_authority=True)
             parsed_path = quote(normalize_path(raw_p), safe=PATH_SAFE)
-            if sep:
-                _validate_component("query", raw_q)
-                parsed_query: str | None = quote(raw_q, safe=QUERY_SAFE)
-            else:
-                parsed_query = None
+            parsed_query = _validate_and_quote(raw_q, "query", QUERY_SAFE)
             return self._replace(path=parsed_path, query=parsed_query)
 
         defaults = {
@@ -265,6 +260,59 @@ def _validate_and_quote(value: str | None, key: str, safe: str) -> str | None:
     return quote(value, safe=safe)
 
 
+def _split_raw_path(raw_path: str | None) -> tuple[str, str | None]:
+    raw_p, sep, raw_q = (raw_path or "").partition("?")
+    return raw_p, raw_q if sep else None
+
+
+def _split_netloc(netloc: str) -> tuple[str, str | None]:
+    if netloc.startswith("["):
+        host, sep, rest = netloc.partition("]")
+        if not sep or (rest and not rest.startswith(":")):
+            raise InvalidURL("Invalid URL component 'netloc'")
+        return host + sep, rest[1:] if rest else None
+    host, _, port = netloc.partition(":")
+    return host, port
+
+
+def _normalize_and_validate_kwargs(kwargs: dict[str, str | None]) -> None:
+    # Some keyword arguments require special handling.
+    # ------------------------------------------------
+
+    # Coerce "port" to a string, if it is provided as an integer.
+    if "port" in kwargs:
+        port = kwargs["port"]
+        kwargs["port"] = str(port) if isinstance(port, int) else port
+
+    # Replace "netloc" with "host" and "port".
+    if "netloc" in kwargs:
+        netloc = kwargs.pop("netloc") or ""
+        kwargs["host"], kwargs["port"] = _split_netloc(netloc)
+
+    # Replace "username" and/or "password" with "userinfo".
+    if "username" in kwargs or "password" in kwargs:
+        username = quote(kwargs.pop("username", "") or "", safe=USERNAME_SAFE)
+        password = quote(kwargs.pop("password", "") or "", safe=PASSWORD_SAFE)
+        kwargs["userinfo"] = f"{username}:{password}" if password else username
+
+    # Replace "raw_path" with "path" and "query".
+    if "raw_path" in kwargs:
+        kwargs["path"], kwargs["query"] = _split_raw_path(kwargs.pop("raw_path"))
+
+    # Ensure that IPv6 "host" addresses are always escaped with "[...]".
+    if "host" in kwargs:
+        host = kwargs.get("host") or ""
+        if ":" in host and "[" not in host and "]" not in host:
+            kwargs["host"] = f"[{host}]"
+
+    # If any keyword arguments are provided, ensure they are valid.
+    # -------------------------------------------------------------
+
+    for key, value in kwargs.items():
+        if value is not None:
+            _validate_component(key, value)
+
+
 def urlparse(url: str = "", **kwargs: str | None) -> ParseResult:
     # Initial basic checks on allowable URLs.
     # ---------------------------------------
@@ -284,51 +332,8 @@ def urlparse(url: str = "", **kwargs: str | None) -> ParseResult:
         )
         raise InvalidURL(error)
 
-    # Some keyword arguments require special handling.
-    # ------------------------------------------------
-
-    # Coerce "port" to a string, if it is provided as an integer.
-    if "port" in kwargs:
-        port = kwargs["port"]
-        kwargs["port"] = str(port) if isinstance(port, int) else port
-
-    # Replace "netloc" with "host" and "port".
-    if "netloc" in kwargs:
-        netloc = kwargs.pop("netloc") or ""
-        if netloc.startswith("["):
-            host, sep, rest = netloc.partition("]")
-            if not sep or (rest and not rest.startswith(":")):
-                raise InvalidURL("Invalid URL component 'netloc'")
-            kwargs["host"] = host + sep
-            kwargs["port"] = rest[1:] if rest else None
-        else:
-            kwargs["host"], _, kwargs["port"] = netloc.partition(":")
-
-    # Replace "username" and/or "password" with "userinfo".
-    if "username" in kwargs or "password" in kwargs:
-        username = quote(kwargs.pop("username", "") or "", safe=USERNAME_SAFE)
-        password = quote(kwargs.pop("password", "") or "", safe=PASSWORD_SAFE)
-        kwargs["userinfo"] = f"{username}:{password}" if password else username
-
-    # Replace "raw_path" with "path" and "query".
-    if "raw_path" in kwargs:
-        raw_path = kwargs.pop("raw_path") or ""
-        kwargs["path"], seperator, kwargs["query"] = raw_path.partition("?")
-        if not seperator:
-            kwargs["query"] = None
-
-    # Ensure that IPv6 "host" addresses are always escaped with "[...]".
-    if "host" in kwargs:
-        host = kwargs.get("host") or ""
-        if ":" in host and "[" not in host and "]" not in host:
-            kwargs["host"] = f"[{host}]"
-
-    # If any keyword arguments are provided, ensure they are valid.
-    # -------------------------------------------------------------
-
-    for key, value in kwargs.items():
-        if value is not None:
-            _validate_component(key, value)
+    if kwargs:
+        _normalize_and_validate_kwargs(kwargs)
 
     # The URL_REGEX will always match, but may have empty components.
     url_match = URL_REGEX.match(url)
@@ -390,6 +395,25 @@ def urlparse(url: str = "", **kwargs: str | None) -> ParseResult:
     )
 
 
+def _encode_punycode_host(host: str, lower_host: str) -> str:
+    try:
+        return idna.encode(lower_host).decode("ascii")
+    except idna.InvalidCodepoint:
+        # Preserve WHATWG/IDNA-2003 compatibility for valid punycode
+        # hostnames disallowed by strict IDNA-2008 (e.g. "xn--n3h").
+        stripped = lower_host[:-1] if lower_host.endswith(".") else lower_host
+        labels = stripped.split(".")
+        if len(stripped) > 253 or any(not label or len(label) > 63 for label in labels):
+            raise InvalidURL(f"Invalid IDNA hostname: {host!r}")
+        try:
+            lower_host.encode("ascii").decode("idna")
+        except UnicodeError:
+            raise InvalidURL(f"Invalid IDNA hostname: {host!r}")
+        return quote(lower_host, safe=HOST_SAFE)
+    except idna.IDNAError:
+        raise InvalidURL(f"Invalid IDNA hostname: {host!r}")
+
+
 def encode_host(host: str) -> str:
     if not host:
         return ""
@@ -432,23 +456,7 @@ def encode_host(host: str) -> str:
         # reg-name    = *( unreserved / pct-encoded / sub-delims )
         lower_host = host.lower()
         if lower_host.startswith("xn--") or ".xn--" in lower_host:
-            try:
-                return idna.encode(lower_host).decode("ascii")
-            except idna.InvalidCodepoint:
-                # Preserve WHATWG/IDNA-2003 compatibility for valid punycode
-                # hostnames disallowed by strict IDNA-2008 (e.g. "xn--n3h").
-                stripped = lower_host[:-1] if lower_host.endswith(".") else lower_host
-                labels = stripped.split(".")
-                if len(stripped) > 253 or any(
-                    not label or len(label) > 63 for label in labels
-                ):
-                    raise InvalidURL(f"Invalid IDNA hostname: {host!r}")
-                try:
-                    lower_host.encode("ascii").decode("idna")
-                except UnicodeError:
-                    raise InvalidURL(f"Invalid IDNA hostname: {host!r}")
-            except idna.IDNAError:
-                raise InvalidURL(f"Invalid IDNA hostname: {host!r}")
+            return _encode_punycode_host(host, lower_host)
         return quote(lower_host, safe=HOST_SAFE)
 
     # IDNA hostnames

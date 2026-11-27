@@ -9,9 +9,9 @@
 
 | Slot | Type | Role | `conversationId` | Ownership | Current Status |
 |---|---|---|---|---|---|
-| **Slot 1** | `httpx-core-agent` | Core Security & URL Engineer | `1c5d10f0-c863-42ec-94dc-570392384e5d` | `httpx/` ONLY | PR-9 v3, PR-10A, PR-10B v2 APPROVED; starting Phase 4 **PR-11** (`# type: ignore` cleanup, `_main.py` CLI fix, `urlparse`/`encode_host` refactor) |
-| **Slot 2** | `httpx-fuzz-bench-agent` | Parity, Fuzz & Bench Engineer | `223f71bb-d4d8-423a-b211-46b5ea1388b2` | `tests/lab/`, `benchmarks/lab/` ONLY | Completed `test_pr10b_asyncio_backend_parity.py` (`519/519 = 100%`, driving `_asyncio_backend.py` `337/337 = 100%`) + `--backend` flags across all 3 bench scripts |
-| **Slot 3** | `reviewer-agent` | Security & Parity Auditor (Read-Only) | `afa73618-9f58-41e9-9440-67db628c608d` | Read-only (ZERO writes) | Approved PR-1..PR-10B v2 (caught CVE-2011-0411 pre-TLS injection + 4 state-machine bugs in PR-10B v1); finalizing review of `test_pr10b_asyncio_backend_parity.py` & bench flags |
+| **Slot 1** | `httpx-core-agent` | Core Security & URL Engineer | `1c5d10f0-c863-42ec-94dc-570392384e5d` | `httpx/` ONLY | Completed all 4 Phases (PR-1..PR-11, all APPROVED, 0 bare `# type: ignore`, `urlparse` cc 50→16) |
+| **Slot 2** | `httpx-fuzz-bench-agent` | Parity, Fuzz & Bench Engineer | `223f71bb-d4d8-423a-b211-46b5ea1388b2` | `tests/lab/`, `benchmarks/lab/` ONLY | Completed all lab parity, fuzz, soak, TLS/H2/proxy, PR-10B (`519/519`), and PR-11 (`100%`) suites + bench harness |
+| **Slot 3** | `reviewer-agent` | Security & Parity Auditor (Read-Only) | `afa73618-9f58-41e9-9440-67db628c608d` | Read-only (ZERO writes) | Issued strict red-team `VERDICT: APPROVE` across all 27 commits (PR-1..PR-11) |
 
 ## Key Audit Findings Index (From `reviewer-agent` Round 1 Audit)
 
@@ -40,7 +40,10 @@
 11. `1f7b662` / `f4f206b` / `c6d0879` / `fb191cf` / `e23187a` / `0cf957b` / `0448b1a`: Phase 3 real-socket E2E/subclass/multipart/transport/TLS suites + `bench_vs_competitors.py` + `--full-stack` profiler (all 100% cov, pushed)
 18. `5341e32` `perf(core): accelerate Cookies, Headers, Request, Response.read/aread, and URL.__eq__ hot paths` (PR-9 v3; `VERDICT: APPROVE`; 100% cov; pushed)
 19. `997cf08` / `102f143` / `481d6f5` / `b7d9aba` / `82b156b`: 6-layer async diagnosis + downstream proposals + **PR-10A** (`481d6f5`, 8 core modules, 1st-try `APPROVE`, 100% cov) + Phase 4 & H2/CONNECT tests (pushed)
-24. *(Committing)* `perf(transport): add explicit opt-in native asyncio AsyncNetworkBackend` (PR-10B v2; `VERDICT: APPROVE`; `337/337 = 100%` cov; 1,979 full-suite tests 0 backend failures; pushed)
+24. `94e8873` `perf(transport): add explicit opt-in native asyncio AsyncNetworkBackend with full TLS/H2/proxy parity` (PR-10B v2; `VERDICT: APPROVE`; `337/337 = 100%` cov; 1,979 full-suite tests 0 backend failures; pushed)
+25. `f86ff88` `bench(lab): add opt-in --backend {default,asyncio} CLI option across loopback, competitor, and layer benchmarks` (pushed)
+26. `3f84d72` `test(lab): add 100%-coverage native asyncio backend edge and parity test suite` (`519/519 = 100%` cov; `VERDICT: APPROVE`; pushed)
+27. *(Committing)* `refactor(typing,urlparse): eliminate bare type-ignores, fix CLI cookies deprecation, and reduce urlparse complexity` (PR-11; `VERDICT: APPROVE`; 0 bare `# type: ignore`; 100% cov; dual-backend full-suite green)
 
 ## Environment Notes
 - Windows PowerShell 5.1: do NOT use `&&` separator; use `; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }`.

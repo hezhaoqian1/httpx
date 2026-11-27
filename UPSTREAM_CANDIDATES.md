@@ -245,7 +245,7 @@ assert URLPattern("all://*.very-long-domain.test").priority < URLPattern("all://
 
 ## 6. [MEDIUM · Security] Scrub Embedded URL Passwords from INFO Logs, `Request.__repr__`, and `Response.raise_for_status()`
 
-- **Lab Commit**: *(PR-5, Commit #10)*
+- **Lab Commit**: `d26c969` (PR-5, Commit #10)
 - **Files**: `httpx/_urls.py`, `httpx/_client.py`, `httpx/_models.py`
 - **Verification**: 100.0% coverage on all modified lines + `tests/lab/test_pr4_proxy_and_scrubbing.py` (161/161 = 100.0%)
 
@@ -280,7 +280,7 @@ except httpx.HTTPStatusError as exc:
 
 ## 7. [MEDIUM · Reliability] `ASGITransport` Bounded Shielded Stream Cleanup, `Response.encoding` Callable Default & `Headers`/`stream()` Parity
 
-- **Lab Commit**: *(PR-8 + ASGI v2, Commit #10)*
+- **Lab Commit**: `d26c969` (PR-8 + ASGI v2, Commit #10)
 - **Files**: `httpx/_transports/asgi.py`, `httpx/_models.py`, `httpx/_client.py`
 - **Verification**: 100.0% coverage on `httpx/_transports/asgi.py` (99/99) and all modified lines in `_models.py` / `_client.py` + `tests/lab/test_pr8_streaming_and_headers_edge.py` + `tests/test_asgi.py` (24/24)
 
@@ -337,16 +337,19 @@ assert r.encoding == "utf-8"  # bug: callable default_encoding never runs!
 
 ## 9. [HIGH · Performance | Proposal: Recommend Default Enablement After Opt-In Rollout] Native `asyncio.Protocol` `AsyncNetworkBackend` (`httpx/_transports/_asyncio_backend.py`)
 
-- **Lab Commit**: *(PR-10B v2, Commit #24)*
+- **Lab Commit**: `94e8873` (PR-10B v2) + `f86ff88` (`--backend` CLI) + `3f84d72` (`tests/lab/test_pr10b_asyncio_backend_parity.py`)
 - **Files**: `httpx/_transports/_asyncio_backend.py` (337/337 = **100.0%** cov), `httpx/_transports/default.py` (explicit opt-in `network_backend: httpcore.AsyncNetworkBackend | None = None`, **default strictly `None`**)
 - **Verification**:
   - **1,979 tests passed with ZERO backend failures** when running the entire `httpx` + `tests/lab` suite under `_AutoAsyncNetworkBackend()`.
   - Dedicated real-socket suites (all **100.0% coverage** across `asyncio` & `trio`): TLS 1.3 + ALPN `http/1.1` & `h2`, HTTP/2 8-way multiplexing + 128 KiB flow-controlled streaming, HTTP Proxy `CONNECT + start_tls` + `CONNECT -> HTTP/2` + `407 ProxyError`, deterministic stalled-peer `WriteTimeout`, `ReadTimeout`, `ConnectTimeout`/`ConnectError`, `PoolTimeout`, `anyio.CancelScope` mid-stream cancellation, HTTP/1.0 close-delimited EOF, stale keep-alive `is_readable`, TCP RST, 512 KiB slow-reader watermarked backpressure, 6,000-request real loopback pool soak, AND 5 red-team security/state-machine regressions (CVE-2011-0411 pre-TLS buffered plaintext rejection, `WriteError` during `pause_writing` + single monotonic deadline, external cancel vs timeout race, local `aclose()` vs peer EOF tick race, out-of-range port / Windows 16-bit wraparound guard).
 
-### Verified Real-Socket Performance (`Pre-Phase-3` → `Post-PR-10B Opt-In asyncio`, `--rounds 5`)
-- **Async vs Sync gap closed**: 2 MiB plain `2,558 us` Sync vs `2,806 us` Async (**`1.10x`**, down from `1.83x–2.02x`!); 2 MiB gzip **`0.97x`** (Async faster than Sync & `aiohttp`!); 256 KiB upload **`0.86x`** (Async 14% faster than Sync!); keep-alive small **`1.21x`** of Sync!
-- **6-layer 2 MiB overhead slashed (`--backend default` → `--backend asyncio`)**: `anyio (+sniffio)` **`34.61 → 4.56 ms` (`-86.8%`)**, `anyio SocketStream.receive` **`2.06 → 0.00/chunk`**, `CancelScope.__enter__` **`1.31 → 0.22/chunk`**, `TimerHandle` **`1.09 → 0.56/chunk`**, `_run_once` **`1.68 → 1.18/chunk`**, unprofiled Async 2 MiB throughput **`225.3 → 374.7 MB/s` (`+66.3%`)**!
-- **Head-to-head vs `aiohttp 3.14.5`**: `async_multipart_upload_256k` **`7.89x → 1.17x`** (`-91.8%` / `12.17x` faster!), `async_stream_2mb_plain` **`2.65x → 1.44x`** (`-66.0%`), `async_stream_2mb_gzip` **`1.26x → 0.97x`** (beats `aiohttp`!), `async_concurrent_pool_8` **`3.12x → 2.01x`** (`-51.2%`), `async_keepalive_small` **`2.23x → 1.56x`** (`-39.9%`)!
+### Verified Real-Socket Performance (Gold-Standard Paired Alternating A/B on Top of PR-10A, Same Process & Server)
+- **Paired Alternating 5-Scenario A/B (`PR-10A default` → `PR-10A + PR-10B opt-in asyncio`, `trust_env=False`)**:
+  - **Concurrent `pool=32`**: `3,005.5 → 2,191.2 us` (**`0.66x` / `-34.4%` latency, `1.52x` faster!** Same-minute vs `aiohttp`: **`4.64x → 2.61x`**)
+  - **Concurrent `pool=8`**: `1,500.3 → 1,125.8 us` (**`0.75x` / `-25.0%` latency, `1.33x` faster!** Same-minute vs `aiohttp`: **`3.43x → 1.99x`**)
+  - **Keep-alive small**: `1,140.6 → 967.4 us` (**`0.86x` / `-13.6%` latency**; Async/Sync **`1.47x → 1.30x`**; vs `aiohttp`: **`2.86x → 1.48x`**)
+  - **256 KiB multipart upload**: `2,269.3 → 2,022.7 us` (**`0.93x` / `-6.9%` to `-15.3%`**; Async/Sync **`1.49x → 1.32x`**; vs `aiohttp`: **`1.35x → 1.04x`**, virtually tied!)
+  - **2 MiB plain stream**: Async/Sync **`2.00x → 1.59x`** (**`-9.0%` median / `-9%` to `-31%` across 25-req paired rounds**; `anyio (+sniffio)` self-time **`34.61 → 4.56 ms` (`-86.8%`)**, `anyio SocketStream.receive` **`2.06 → 0.00/chunk`**). The remaining `~1.59x` gap vs Sync is caused by `httpcore`'s hardcoded `AsyncHTTP11Connection.READ_NUM_BYTES = 65536` (addressed by downstream proposal `D1` below).
 
 ### Rollout Proposal ("Recommended for Default Enablement")
 - **v1 (Landed on Lab Branch)**: Strict explicit opt-in via `AsyncHTTPTransport(network_backend=_AutoAsyncNetworkBackend())` — default `AsyncHTTPTransport()` remains on `httpcore`'s original `AutoBackend` (`network_backend=None`) with 0% regression risk.

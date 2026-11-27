@@ -15,7 +15,7 @@ try:
     from ._main import main
 except ImportError:  # pragma: no cover
 
-    def main() -> None:  # type: ignore
+    def main() -> None:  # type: ignore[misc]
         import sys
 
         print(

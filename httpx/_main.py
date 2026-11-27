@@ -455,7 +455,7 @@ def main(
     params: list[tuple[str, str]],
     content: str,
     data: list[tuple[str, str]],
-    files: list[tuple[str, click.File]],
+    files: list[tuple[str, typing.IO[bytes]]],
     json: str,
     headers: list[tuple[str, str]],
     cookies: list[tuple[str, str]],
@@ -476,17 +476,22 @@ def main(
         method = "POST" if content or data or files or json else "GET"
 
     try:
-        with Client(proxy=proxy, timeout=timeout, http2=http2, verify=verify) as client:
+        with Client(
+            cookies=dict(cookies) or None,
+            proxy=proxy,
+            timeout=timeout,
+            http2=http2,
+            verify=verify,
+        ) as client:
             with client.stream(
                 method,
                 url,
                 params=list(params),
                 content=content,
                 data=dict(data),
-                files=files,  # type: ignore
+                files=files,
                 json=json,
                 headers=headers,
-                cookies=dict(cookies),
                 auth=auth,
                 follow_redirects=follow_redirects,
                 extensions={"trace": functools.partial(trace, verbose=verbose)},

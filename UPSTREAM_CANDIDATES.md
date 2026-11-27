@@ -13,8 +13,8 @@ All candidates are **ordered strictly by severity** (`CRITICAL` → `HIGH` → `
 | 3 | **HIGH** | Security | Cross-origin & HTTP→HTTPS `Proxy-Authorization` leak, IPv6/IDNA/authority parsing bypasses & redirect crashes | `17ee981` | `_client.py`, `_urlparse.py`, `_urls.py`, `_multipart.py` | 100.0% | Ready |
 | 4 | **HIGH** | Reliability | Sync/Async stream, mount & auth-generator leaks with bounded cancellation shielding + protocol parity | `4e506ad` | `_client.py`, `_models.py`, `_auth.py`, `_transports/default.py`, `_decoders.py` | 100.0% | Ready |
 | 5 | **MEDIUM** | Security | `URLPattern` & `NO_PROXY` wildcard subdomain spoofing, explicit default port & CIDR/IPv6 matching | `76da83c` | `_utils.py` | 100.0% | Ready |
-| 6 | **MEDIUM** | Security | URL password scrubbing in INFO logs, `Request.__repr__`, and `Response.raise_for_status()` | *(PR-5)* | `_urls.py`, `_client.py`, `_models.py` | TBD | In Progress |
-| 7 | **MEDIUM** | Reliability | `ASGITransport` bounded shielded cleanup, `Response.encoding` callable default & `Headers`/`stream()` parity | *(PR-8)* | `_transports/asgi.py`, `_models.py`, `_client.py` | ASGI 100% | In Progress |
+| 6 | **MEDIUM** | Security | URL password scrubbing in INFO logs, `Request.__repr__`, and `Response.raise_for_status()` | *(Commit #10)* | `_urls.py`, `_client.py`, `_models.py` | 100.0% | Ready |
+| 7 | **MEDIUM** | Reliability | `ASGITransport` bounded shielded cleanup, `Response.encoding` callable default & `Headers`/`stream()` parity | *(Commit #10)* | `_transports/asgi.py`, `_models.py`, `_client.py` | 100.0% | Ready |
 
 ---
 
@@ -239,7 +239,74 @@ assert URLPattern("all://*.very-long-domain.test").priority < URLPattern("all://
 
 ---
 
-## In-Progress Queue (Pending Final Red-Team `APPROVE` & Commit)
+## 6. [MEDIUM · Security] Scrub Embedded URL Passwords from INFO Logs, `Request.__repr__`, and `Response.raise_for_status()`
 
-- **6. [MEDIUM · Security] URL Password Scrubbing (PR-5)**: Redact embedded URL passwords (`https://user:[secure]@host/...`) in INFO request logs, `Request.__repr__`, and `Response.raise_for_status()` error messages.
-- **7. [MEDIUM · Reliability] `ASGITransport` Shielded Cleanup + `Response.encoding` / `Headers` / `stream()` Parity (PR-8)**: Bounded shielded request-stream cleanup in `ASGITransport` (zero double-`aclose()`, already `APPROVE`d by red-team), `Response.encoding` callable `default_encoding` handling, `Client.stream()`/`AsyncClient.stream()` `cookies` deprecation parity, `Headers` encoding/type safety, and `Cookies.set` `# type: ignore` elimination.
+- **Lab Commit**: *(PR-5, Commit #10)*
+- **Files**: `httpx/_urls.py`, `httpx/_client.py`, `httpx/_models.py`
+- **Verification**: 100.0% coverage on all modified lines + `tests/lab/test_pr4_proxy_and_scrubbing.py` (161/161 = 100.0%)
+
+### Problem & Impact
+1. **Plaintext URL credential leaks (`httpx/_client.py:1051, 1808`, `httpx/_models.py:561, 874-907`)**: While `URL.__repr__()` already masked passwords as `user:[secure]@`, `Client`/`AsyncClient` INFO logs (`HTTP Request: GET https://user:secret@...`), `Request.__repr__`, and `Response.raise_for_status()` (both request URL and 3xx redirect `Location` URLs) emitted passwords in plaintext into application logs and tracebacks.
+
+### Minimal Reproducer
+```python
+import httpx
+
+req = httpx.Request("GET", "https://alice:topsecret@api.example.com/v1")
+assert "topsecret" in repr(req)  # bug: leaks password in Request.__repr__
+resp = httpx.Response(
+    302,
+    headers={"Location": "https://bob:redirectsecret@other.example.com/"},
+    request=req,
+)
+try:
+    resp.raise_for_status()
+except httpx.HTTPStatusError as exc:
+    assert "topsecret" in str(exc) and "redirectsecret" in str(exc)  # bug
+```
+
+### Fix Summary
+- Added private `URL._masked_str()` reusing the existing `user:[secure]@` masking logic (with fast-path when `":" not in userinfo`, handling passwords containing `:`, `@`, `%`, empty passwords, empty usernames, IPv6 hosts, and scheme-relative `//user:pass@host` URLs) while leaving `URL.__str__()` 100% untouched.
+- Switched `URL.__repr__()`, `Request.__repr__()`, Sync/Async `_send_single_request()` INFO logs, and `Response.raise_for_status()` (both request URL and parsed redirect `Location` when containing a password) to `._masked_str()`.
+
+### Backwards Compatibility
+**100% backwards compatible** (`URL.__str__()` and wire request targets unchanged; relative/invalid `Location` headers preserved verbatim; all upstream `tests/models/test_url.py`, `test_requests.py`, `test_responses.py`, and `test_client.py` pass).
+
+---
+
+## 7. [MEDIUM · Reliability] `ASGITransport` Bounded Shielded Stream Cleanup, `Response.encoding` Callable Default & `Headers`/`stream()` Parity
+
+- **Lab Commit**: *(PR-8 + ASGI v2, Commit #10)*
+- **Files**: `httpx/_transports/asgi.py`, `httpx/_models.py`, `httpx/_client.py`
+- **Verification**: 100.0% coverage on `httpx/_transports/asgi.py` (99/99) and all modified lines in `_models.py` / `_client.py` + `tests/lab/test_pr8_streaming_and_headers_edge.py` + `tests/test_asgi.py` (24/24)
+
+### Problem & Impact
+1. **`ASGITransport` request stream leak & unshielded cancellation (`httpx/_transports/asgi.py:124-205`)**: When an ASGI app returned early (e.g., `413 Payload Too Large`), raised an exception, or was cancelled under `trio`/`anyio` before draining `request.stream`, the async generator/stream was never deterministically `aclose()`d.
+2. **Premature `Response.encoding` caching before body read (`httpx/_models.py:728-738`)**: Accessing `response.encoding` (e.g., inside a response hook or before `.read()`) on a streaming response with a callable `default_encoding` permanently cached `"utf-8"` and prevented `default_encoding(self._content)` from ever running after `read()`/`aread()`.
+3. **`Headers` mutation/encoding & type-safety bugs (`httpx/_models.py:204-431, 1212-1231`)**: Mutating an auto-detected ASCII `Headers` with UTF-8 values failed to upgrade encoding; `Headers.__contains__(123)` crashed with `AttributeError` and `Headers() == None` / `Headers() == ""` wrongly returned `True` while `Headers() == 123` raised `TypeError`; `Client.stream()`/`AsyncClient.stream()` lacked the per-request `cookies` `DeprecationWarning` emitted by `request()`.
+
+### Minimal Reproducer
+```python
+import httpx
+
+# 1. Headers equality / membership bugs
+assert (httpx.Headers() == None) is True   # bug: None constructs empty Headers()
+assert (httpx.Headers() == "") is True     # bug: "" constructs empty Headers()
+# httpx.Headers() == 123                   # bug: raises TypeError
+# 123 in httpx.Headers()                   # bug: raises AttributeError
+
+# 2. Callable default_encoding permanently skipped when .encoding read before .read()
+r = httpx.Response(200, stream=httpx.ByteStream("café".encode("iso-8859-1")), default_encoding=lambda b: "iso-8859-1")
+_ = r.encoding  # caches "utf-8" prematurely!
+r.read()
+assert r.encoding == "utf-8"  # bug: callable default_encoding never runs!
+```
+
+### Fix Summary
+- Closed both `chunks` iterator and `request.stream` in `ASGITransport.handle_async_request` `finally:` under bounded `_shield_cancellation()` (zero unbounded `CancelScope(shield=True)` hangs, zero double-`aclose()` on self-iterable or wrapper streams).
+- Avoided caching `self._encoding` when `callable(self.default_encoding)` and `not hasattr(self, "_content")`.
+- Tracked `Headers._explicit_encoding` across `__init__`/`encoding.setter`/`__setitem__`/`update`/`__delitem__`/`copy()`, hardened `Headers.__contains__` and `Headers.__eq__`, aligned `stream()` per-request `cookies` deprecation warnings (`stacklevel=2`), and eliminated `# type: ignore` in `Cookies.set()`.
+
+### Backwards Compatibility
+**100% backwards compatible** across all 355 targeted upstream & lab tests (`asyncio` + `trio`, `tests/test_asgi.py`, `tests/models/*`, `tests/client/*`, `tests/test_exported_members.py`).
+

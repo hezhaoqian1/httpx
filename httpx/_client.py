@@ -858,6 +858,14 @@ class Client(BaseClient):
 
         [0]: /quickstart#streaming-responses
         """
+        if cookies is not None:
+            message = (
+                "Setting per-request cookies=<...> is being deprecated, because "
+                "the expected behaviour on cookie persistence is ambiguous. Set "
+                "cookies directly on the client instance instead."
+            )
+            warnings.warn(message, DeprecationWarning, stacklevel=2)
+
         request = self.build_request(
             method=method,
             url=url,
@@ -1040,7 +1048,7 @@ class Client(BaseClient):
             logger.info(
                 'HTTP Request: %s %s "%s %d %s"',
                 request.method,
-                request.url,
+                request.url._masked_str(),
                 response.http_version,
                 response.status_code,
                 response.reason_phrase,
@@ -1556,7 +1564,7 @@ class AsyncClient(BaseClient):
         [0]: /advanced/clients/#merging-of-configuration
         """
 
-        if cookies is not None:  # pragma: no cover
+        if cookies is not None:
             message = (
                 "Setting per-request cookies=<...> is being deprecated, because "
                 "the expected behaviour on cookie persistence is ambiguous. Set "
@@ -1607,6 +1615,14 @@ class AsyncClient(BaseClient):
 
         [0]: /quickstart#streaming-responses
         """
+        if cookies is not None:
+            message = (
+                "Setting per-request cookies=<...> is being deprecated, because "
+                "the expected behaviour on cookie persistence is ambiguous. Set "
+                "cookies directly on the client instance instead."
+            )
+            warnings.warn(message, DeprecationWarning, stacklevel=2)
+
         request = self.build_request(
             method=method,
             url=url,
@@ -1789,7 +1805,7 @@ class AsyncClient(BaseClient):
             logger.info(
                 'HTTP Request: %s %s "%s %d %s"',
                 request.method,
-                request.url,
+                request.url._masked_str(),
                 response.http_version,
                 response.status_code,
                 response.reason_phrase,

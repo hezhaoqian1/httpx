@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import typing
 
-from .._models import Request, Response
+from .._content import AsyncIteratorByteStream
+from .._models import Request, Response, _shield_cancellation
 from .._types import AsyncByteStream
 from .base import AsyncBaseTransport
 
@@ -168,7 +169,7 @@ class ASGITransport(AsyncBaseTransport):
 
         try:
             await self.app(scope, receive, send)
-        except Exception:  # noqa: PIE-786
+        except Exception:
             if self.raise_app_exceptions:
                 raise
 
@@ -177,6 +178,29 @@ class ASGITransport(AsyncBaseTransport):
                 status_code = 500
             if response_headers is None:
                 response_headers = {}
+        finally:
+            close_calls: list[typing.Callable[[], typing.Awaitable[typing.Any]]] = []
+            chunks: object = request_body_chunks
+            if chunks is not request.stream:
+                chunks_aclose = getattr(request_body_chunks, "aclose", None)
+                if chunks_aclose is not None:
+                    close_calls.append(chunks_aclose)
+            close_calls.append(request.stream.aclose)
+            if isinstance(request.stream, AsyncIteratorByteStream):
+                inner_aclose = getattr(request.stream._stream, "aclose", None)
+                if inner_aclose is not None:
+                    close_calls.append(inner_aclose)
+
+            first_exc: BaseException | None = None
+            for close_call in close_calls:
+                try:
+                    with _shield_cancellation():
+                        await close_call()
+                except BaseException as exc:  # pragma: no cover
+                    if first_exc is None:
+                        first_exc = exc
+            if first_exc is not None:  # pragma: no cover
+                raise first_exc
 
         assert response_complete.is_set()
         assert status_code is not None

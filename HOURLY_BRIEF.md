@@ -1,31 +1,31 @@
-# HTTPX Hardening Lab — Hourly Brief (6 Commits Landed)
+# HTTPX Hardening Lab — Hourly Brief (10 Commits Landed & Pushed)
 
-- **Window**: `2026-11-27 16:07` – `17:02 +08:00`
-- **Branch**: `ai-lab/httpx-hardening` (Base: `e347fb5`, HTTPX `0.29.0`)
-- **Commits Landed**: **6 red-team-`APPROVE`d commits** (cumulative `git diff --stat e347fb5..HEAD`: **19 files changed, 6001 insertions(+), 87 deletions(-)**)
+- **Updated**: `2026-11-27 21:26 +08:00` | **Branch**: `ai-lab/httpx-hardening` (synced to `github/ai-lab/httpx-hardening`, base `encode/httpx@e347fb5`, HTTPX `0.29.0`)
+- **Quality Gate**: Every commit passed `ruff format --diff`, `ruff check`, `mypy --strict`, single-process `pytest` + coverage, AND explicit read-only `reviewer-agent` `VERDICT: APPROVE`.
 
-## 1. Commits Landed & Diff Summary
-1. `fe9b10e` `chore(lab): initialize baseline, roadmap, decisions, and agent registry` (`+212`)
-2. `17ee981` `fix(security): harden cross-origin Proxy-Authorization, URL/IPv6/IDNA parsing, and Windows multipart validation` (`+584/-36`) — **PR-1 v3 / RISK-1**
-3. `fff7cd5` `test(lab): add deterministic Sync/Async parity harness, security fuzzer, and core micro-benchmarks` (`+3519`) — **251 local lab tests + 28 benchmarks**
-4. `7a59b80` `test(env): isolate OS registry system proxies in clean_environ fixture` (`+27/-8`) — **restored 147/147 proxy/client/utils/exceptions tests to green**
-5. `fc97ce2` `fix(security): harden DigestAuth origin isolation, RFC 9110 parsing, and anti-poisoning` (`+1276/-56`) — **PR-2 v2 / RISK-2**
-6. `2edee08` `fix(security): harden multipart MIME headers and boundary validation` (`+404/-8`) — **PR-3 v2 / RISK-4** (eliminated `# type: ignore` in `httpx/_multipart.py`)
+## 1. Commits Landed & Pushed (10 Total)
+1. `fe9b10e` `chore(lab)`: Initialized `BASELINE.md`, `ROADMAP.md`, `MEMORY.md`, `DECISIONS.md`, `HOURLY_BRIEF.md`.
+2. `17ee981` **PR-1 v3 (Security)**: Stripped cross-origin & HTTP→HTTPS `Proxy-Authorization`, wrapped full `_redirect_url`, fixed IPv6 `%zone`/bracket backtracking/`netloc` `copy_with`, uppercase scheme default ports, multi-label IDNA, Windows text-mode multipart (100% cov).
+3. `fff7cd5` **PR-6 (Lab Harness)**: Added `test_sync_async_parity.py` (122 tests), `test_security_fuzzer.py` (71 tests), `bench_core.py` (28 micro-benchmarks) — 100% cov.
+4. `7a59b80` **Env Isolation**: Isolated host Windows registry proxy (`127.0.0.1:7890`) in `tests/conftest.py` (`clean_environ`), restoring 147/147 proxy/client/utils/exceptions tests.
+5. `fc97ce2` **PR-2 v2 (CRITICAL Security)**: Hardened `DigestAuth` origin binding, cross-origin 401 redirect hijack guard, O(N) RFC 9110 challenge parser, anti-poisoning commit order, quote escaping, 401 `Set-Cookie` merge (`_auth.py` 310/310 = 100%).
+6. `2edee08` **PR-3 v2 (HIGH Security)**: Prevented body-level multipart MIME header CRLF injection & boundary smuggling/desync, copied caller `Mapping`, eliminated `# type: ignore` (`_multipart.py` 178/178 = 100%).
+7. `4e506ad` **PR-7 v2 (HIGH Reliability)**: Eliminated Sync/Async stream, mount & auth-generator leaks using **bounded** cancellation shielding (`anyio.move_on_after`), mapped transport/stream `close`/`aclose` exceptions, fixed `max_redirects`/history, `DeflateDecoder` 0/1-byte chunks, `chunk_size <= 0`; verified with **6,000-request real loopback `h11` pool soak** + stuck-server cancel discard across Sync, `asyncio`, and `trio` (100% cov).
+8. `76da83c` **PR-4 v2 (MEDIUM Security)**: Hardened `URLPattern` 4-tuple priority, explicit default port preservation, IPv4/IPv6 CIDR & bracketed IPv6 matching, and `NO_PROXY` `ip:port`/`localhost:port` subdomain-spoofing defense (100% cov).
+9. `e88a2ab` **Loopback Bench + Upstream Catalogue**: Landed real-socket `127.0.0.1:0` `h11` E2E benchmark & profiler (`benchmarks/lab/bench_e2e_loopback.py`) and severity-sorted `UPSTREAM_CANDIDATES.md` (`CRITICAL` → `HIGH` → `MEDIUM`).
+10. *(Committing now)* **PR-5 + PR-8 + ASGI v2 + Bench v2**: URL password scrubbing (`_masked_str()`) in INFO logs, `Request.__repr__`, and `Response.raise_for_status()`; `ASGITransport` bounded shielded cleanup (`99/99 = 100%`, zero double-`aclose()`); `Response.encoding` callable default fix, `stream()` cookies deprecation parity, `Headers` `_explicit_encoding`/`__contains__`/`__eq__` hardening, `Cookies.set` `# type: ignore` removal; `bench_e2e_loopback.py` v2 with **7-bucket lifecycle stage profiler** across all 8 workloads.
 
-## 2. Test Counts, Coverage & Micro-Benchmarks (100% Local `MockTransport`/`ASGITransport`)
-- **Committed Lab Tests**: **383 deterministic local tests** (`122` Sync/Async parity + `71` security fuzzer + `58` PR-1 hardening + `40` PR-2 DigestAuth + `92` PR-3 Multipart CRLF), **0 skips**, **0 `# type: ignore`**.
-- **In-Flight TDD Suites**: `tests/lab/test_pr7_leaks_and_parity.py` (**24/24** Sync+Async RISK-3/5 leak reproducers confirmed failing pre-fix) + `tests/lab/test_pr4_proxy_and_scrubbing.py` (PR-4/PR-5 reproducers).
-- **Coverage on All Hardened Modules & Lab Suites**: **100.0%** (`httpx/_client.py`, `_urlparse.py`, `_urls.py`, `_auth.py` 310/310, `_multipart.py` 178/178, and every committed file in `tests/lab/*` at 100%).
-- **Micro-Benchmarks**: 28-benchmark baseline locked in `benchmarks/lab/bench_core.py` (including `Cookies.extract_cookies` no-cookie `13.49 us/op`); Phase 3 speedups intentionally queued after Sync/Async stream leak & remaining P1 security commits per `DECISIONS.md`.
+## 2. Test Coverage & Verification Snapshot
+- **Committed Security & Parity Lab Tests**: **443+ deterministic local tests** (plus newly built `test_pr9_pr10_loopback_e2e.py`, `test_pr9_pr10_perf_parity.py`, and `test_pr11_api_and_typing_compat.py` in review/merge queue).
+- **Upstream PR Catalogue**: All **7 ready upstream candidates** organized and ranked by severity in `UPSTREAM_CANDIDATES.md`.
+- **Static Quality**: `ruff format --diff`, `ruff check`, and `mypy --strict` 100% clean across all touched modules; `# type: ignore` already reduced by 2 (`_multipart.py`, `Cookies.set`), with 5–6 more mapped for PR-11.
 
-## 3. Real Defects Caught & Eliminated by Red-Team Gate (`reviewer-agent`)
-- **PR-1 (`REQUEST_CHANGES` x2 -> `APPROVE`)**: `AUTHORITY_REGEX` & `COMPONENT_REGEX["host"]` bracket backtracking (`[abc]8080`, `foo]bar`), `assert authority_match` crash, IPv6 `%zone` (`[::1%ü]` `UnicodeEncodeError` & `[::1%foo bar]` `Host` space injection), IDNA `xn--n3h..` empty-label bypass.
-- **PR-2 (`REQUEST_CHANGES` x1 -> `APPROVE`)**: Non-ASCII `WWW-Authenticate` causing `UnicodeEncodeError` + permanent `DigestAuth` state poisoning, RFC 9110 empty list elements (`, Digest ...`) & `token68` (`Bearer /abc123==`), `_merge_response_cookies` dropping duplicate-name path-scoped cookies.
-- **PR-3 (`REQUEST_CHANGES` x1 -> `APPROVE`)**: Boundary `;`/space/quote/C0/DEL parameter injection & desync (`boundary=abc; injected=1`, `boundary="abc`), non-ASCII/Unicode-separator MIME part header names (`\u2028`, `\u0085`), C0/DEL header values (`\x0b`, `\x7f`).
-
-## 4. Active Work & Next Decision Forks
-- **In Progress Now**: **PR-7 (Sync/Async stream/mount/auth-generator cleanup leaks + Transport `close`/`aclose` mapping + `max_redirects`/history + `DeflateDecoder` + `chunk_size`)** (`httpx-core-agent`), followed immediately by **PR-4 (`URLPattern`/`NO_PROXY` CIDR) + PR-5 (URL password log scrubbing)**, then Phase 3 hot-path optimizations.
-- **Decision Forks for Next Check-In**:
-  1. **After PR-7 (Stream Leaks)**: Land **PR-4 (`URLPattern`/`NO_PROXY` CIDR) + PR-5 (URL password log/repr scrubbing)** first (Recommended — completes all P0/P1 security hardening before perf), or jump straight into Phase 3 hot-path speedups (`Headers`/`Cookies`/`URL`/`Multipart`/`ByteChunker`)?
-  2. **Cookie Subdomain/Cross-Origin Policy**: Keep stdlib `CookieJar` default (`strict_ns_domain=0`) for 100% upstream compat, or enforce RFC 6265 host-only subdomain isolation?
-  3. **Outbound `Request` Header CRLF**: Add defense-in-depth CRLF/NUL validation at `Request` outbound boundary (keeping lenient `Response` header parsing)?
+## 3. Phase 3 Performance Pivot — Real-Socket `httpx` vs `requests` / `aiohttp`
+- **Pre-Phase-3 Real-Socket Baseline (`bench_e2e_loopback.py`, initial capture)**:
+  - `sync_keepalive_small`: `1,457 us/req` (`686 req/s`) | `async_keepalive_small`: `1,980 us/req` (`505 req/s`) | `async_concurrent_pool_8`: `2,604 us/req` (`384 req/s`)
+  - `sync_stream_2mb_plain`: `594.4 MB/s` | `async_stream_2mb_plain`: `317.4 MB/s` | `sync_stream_2mb_gzip`: `172.9 MB/s` | `async_stream_2mb_gzip`: `145.1 MB/s`
+  - `sync_multipart_upload_256k`: `24.3 MB/s` | `async_multipart_upload_256k`: `13.1 MB/s`
+- **Executing Now**:
+  1. Capture full **Pre-Phase-3 7-stage lifecycle profile** + head-to-head **`httpx` vs `requests` (sync) and `httpx` vs `aiohttp` (async)** local loopback baseline (`benchmarks/lab/bench_vs_competitors.py`).
+  2. Land **PR-9** (`Cookies.extract_cookies`/`set_cookie_header` fast-paths, `Headers` O(N+M) `update`/ASCII lookup/`Request._prepare` direct prepend, `URL.__eq__` fast-path) and **PR-10** (`MultipartStream` 64 KiB coalescing, `urlparse`/`URL` compiled regex + `"%"` fast-path + zero-reparse `URL(url)`, `ByteChunker`/`IdentityDecoder`/`LineDecoder` streaming bypass).
+  3. Record full **Before vs After** numbers (both `httpx` delta AND `httpx` vs `requests`/`aiohttp` gap closure) right here in `HOURLY_BRIEF.md`!

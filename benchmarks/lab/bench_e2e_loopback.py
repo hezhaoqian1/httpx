@@ -378,7 +378,10 @@ def _percentile(sorted_values: list[float], pct: float) -> float:
 
 
 def _make_upload_fixtures() -> tuple[dict[str, str], bytes]:
-    fields = {f"field_{i:02d}": f"value-{i:02d}-benchmark-payload" for i in range(20)}
+    fields = {
+        f"field_{i:02d}": f"value-{i:02d}-benchmark-payload"
+        for i in range(UPLOAD_FORM_FIELDS)
+    }
     blob = bytes((i * 31) % 256 for i in range(UPLOAD_FILE_BYTES))
     return fields, blob
 
@@ -760,8 +763,26 @@ def format_benchmark_table(
 
 
 # ---------------------------------------------------------------------------
-# Lightweight cProfile + pstats profiler focused on httpx/ hotspots
+# Lightweight cProfile lifecycle-stage & httpx/ hotspot profiler
 # ---------------------------------------------------------------------------
+
+LIFECYCLE_STAGES: tuple[str, ...] = (
+    "url_parsing",
+    "headers_and_cookies",
+    "pool_lookup",
+    "h11_codec",
+    "response_read_decode",
+    "socket_io_and_loop",
+    "client_and_other",
+)
+
+
+@dataclasses.dataclass(frozen=True)
+class StageBreakdownEntry:
+    stage: str
+    self_ms: float
+    self_pct: float
+    calls: int
 
 
 @dataclasses.dataclass(frozen=True)
@@ -779,8 +800,120 @@ class ProfileReport:
     total_wall_ms: float
     httpx_self_ms: float
     httpx_self_pct: float
+    stage_breakdown: list[StageBreakdownEntry]
     top_cumtime: list[HotspotEntry]
     top_tottime: list[HotspotEntry]
+
+
+def _classify_profile_frame(
+    code: types.CodeType | str,
+    *,
+    httpx_dir_norm: str,
+    httpx_prefix_norm: str,
+) -> tuple[str, str | None]:
+    """Return (lifecycle_stage, httpx_rel_posix_or_none) for a cProfile frame."""
+    if not isinstance(code, types.CodeType):
+        desc = code.lower()
+        if any(
+            tok in desc
+            for tok in (
+                "_socket.",
+                "socket.",
+                "select.",
+                "_overlapped.",
+                "_asyncio.",
+                "wsarecv",
+                "wsasend",
+                "getqueuedcompletionstatus",
+            )
+        ):
+            return ("socket_io_and_loop", None)
+        if any(tok in desc for tok in ("zlib.", "brotli.", "zstandard.", "_codecs.")):
+            return ("response_read_decode", None)
+        return ("client_and_other", None)
+
+    abs_norm = os.path.normcase(os.path.abspath(code.co_filename))
+    posix_path = abs_norm.replace("\\", "/")
+    qualname = code.co_qualname
+
+    if abs_norm.startswith(httpx_prefix_norm):
+        rel_path = os.path.relpath(abs_norm, httpx_dir_norm).replace("\\", "/")
+        if rel_path in ("_urlparse.py", "_urls.py"):
+            return ("url_parsing", rel_path)
+        if rel_path == "_models.py":
+            if qualname.startswith(
+                ("Headers.", "Cookies.", "Request.", "_normalize_header_")
+            ) or qualname in ("Headers", "Cookies", "Request"):
+                return ("headers_and_cookies", rel_path)
+            if (
+                qualname.startswith(
+                    (
+                        "Response.",
+                        "_closing_iter",
+                        "_aclosing_iter",
+                        "_shield_cancellation",
+                        "_is_known_encoding",
+                        "_parse_content_type_charset",
+                    )
+                )
+                or qualname == "Response"
+            ):
+                return ("response_read_decode", rel_path)
+            return ("client_and_other", rel_path)
+        if rel_path == "_client.py":
+            if qualname.startswith(
+                (
+                    "BaseClient._merge_",
+                    "BaseClient.build_request",
+                    "BaseClient._set_timeout",
+                )
+            ):
+                return ("headers_and_cookies", rel_path)
+            if qualname.startswith(("BoundSyncStream.", "BoundAsyncStream.")):
+                return ("response_read_decode", rel_path)
+            return ("client_and_other", rel_path)
+        if rel_path == "_transports/default.py":
+            if qualname.startswith(("ResponseStream.", "AsyncResponseStream.")):
+                return ("response_read_decode", rel_path)
+            return ("pool_lookup", rel_path)
+        if rel_path in ("_decoders.py", "_multipart.py", "_content.py"):
+            return ("response_read_decode", rel_path)
+        return ("client_and_other", rel_path)
+
+    # Non-httpx Python frames (httpcore, h11, asyncio, anyio, stdlib)
+    if posix_path.endswith("/urllib/parse.py") or "/idna/" in posix_path:
+        return ("url_parsing", None)
+    if (
+        posix_path.endswith(("/http/cookiejar.py", "/urllib/request.py"))
+        or "/email/" in posix_path
+    ):
+        return ("headers_and_cookies", None)
+    if "/h11/" in posix_path:
+        return ("h11_codec", None)
+    if "/httpcore/" in posix_path:
+        if "/_backends/" in posix_path:
+            return ("socket_io_and_loop", None)
+        if "http11" in posix_path or posix_path.endswith("/connection.py"):
+            return ("h11_codec", None)
+        if any(
+            tok in posix_path
+            for tok in ("connection_pool", "_synchronization", "interfaces", "_trace")
+        ):
+            return ("pool_lookup", None)
+        return ("client_and_other", None)
+    if any(
+        tok in posix_path for tok in ("/asyncio/", "/anyio/", "/sniffio/")
+    ) or posix_path.endswith(("/socket.py", "/selectors.py", "/ssl.py")):
+        return ("socket_io_and_loop", None)
+    if (
+        posix_path.endswith(("/gzip.py", "/codecs.py"))
+        or "/encodings/" in posix_path
+        or "/brotli/" in posix_path
+        or "/zstandard/" in posix_path
+    ):
+        return ("response_read_decode", None)
+
+    return ("client_and_other", None)
 
 
 def _extract_httpx_hotspots(
@@ -791,28 +924,52 @@ def _extract_httpx_hotspots(
     total_wall_ms: float,
     limit: int = 15,
 ) -> ProfileReport:
-    httpx_dir = os.path.dirname(os.path.abspath(httpx.__file__))
-    httpx_prefix = httpx_dir + os.sep
+    httpx_dir_norm = os.path.normcase(os.path.dirname(os.path.abspath(httpx.__file__)))
+    httpx_prefix_norm = httpx_dir_norm + os.sep
 
     entries: list[HotspotEntry] = []
+    stage_time_s: dict[str, float] = {stage: 0.0 for stage in LIFECYCLE_STAGES}
+    stage_calls: dict[str, int] = {stage: 0 for stage in LIFECYCLE_STAGES}
     httpx_self_s = 0.0
+    total_profiled_s = 0.0
+
     for stat in profiler.getstats():
         code = stat.code
-        if not isinstance(code, types.CodeType):
-            continue
-        abs_path = os.path.abspath(code.co_filename)
-        if not abs_path.startswith(httpx_prefix):
-            continue
-        rel_path = os.path.relpath(abs_path, httpx_dir).replace("\\", "/")
-        httpx_self_s += stat.inlinetime
-        entries.append(
-            HotspotEntry(
-                location=f"httpx/{rel_path}:{code.co_firstlineno}({code.co_qualname})",
-                ncalls=stat.callcount,
-                tottime_ms=round(stat.inlinetime * 1_000.0, 3),
-                cumtime_ms=round(stat.totaltime * 1_000.0, 3),
-            )
+        stage, rel_path = _classify_profile_frame(
+            code,
+            httpx_dir_norm=httpx_dir_norm,
+            httpx_prefix_norm=httpx_prefix_norm,
         )
+        stage_time_s[stage] += stat.inlinetime
+        stage_calls[stage] += stat.callcount
+        total_profiled_s += stat.inlinetime
+
+        if rel_path is not None and isinstance(code, types.CodeType):
+            httpx_self_s += stat.inlinetime
+            entries.append(
+                HotspotEntry(
+                    location=(
+                        f"httpx/{rel_path}:{code.co_firstlineno}({code.co_qualname})"
+                    ),
+                    ncalls=stat.callcount,
+                    tottime_ms=round(stat.inlinetime * 1_000.0, 3),
+                    cumtime_ms=round(stat.totaltime * 1_000.0, 3),
+                )
+            )
+
+    stage_breakdown = [
+        StageBreakdownEntry(
+            stage=stage,
+            self_ms=round(stage_time_s[stage] * 1_000.0, 3),
+            self_pct=(
+                round((stage_time_s[stage] / total_profiled_s) * 100.0, 1)
+                if total_profiled_s > 0.0
+                else 0.0
+            ),
+            calls=stage_calls[stage],
+        )
+        for stage in LIFECYCLE_STAGES
+    ]
 
     top_cumtime = sorted(entries, key=lambda e: e.cumtime_ms, reverse=True)[:limit]
     top_tottime = sorted(entries, key=lambda e: e.tottime_ms, reverse=True)[:limit]
@@ -827,6 +984,7 @@ def _extract_httpx_hotspots(
         total_wall_ms=round(total_wall_ms, 2),
         httpx_self_ms=httpx_self_ms,
         httpx_self_pct=httpx_self_pct,
+        stage_breakdown=stage_breakdown,
         top_cumtime=top_cumtime,
         top_tottime=top_tottime,
     )
@@ -834,6 +992,7 @@ def _extract_httpx_hotspots(
 
 def _run_profiles(server: _LoopbackBenchServer, *, scale: float) -> list[ProfileReport]:
     small_n = max(10, int(round(1000 * scale)))
+    pool_n = max(16, int(round(1000 * scale)))
     stream_n = max(2, int(round(20 * scale)))
     reports: list[ProfileReport] = []
 
@@ -894,7 +1053,60 @@ def _run_profiles(server: _LoopbackBenchServer, *, scale: float) -> list[Profile
         )
     )
 
-    # (c) Sync 2MiB streaming reads (plain & gzip)
+    # (c) Async concurrent pool=8 small requests
+    async def _profile_async_pool_8() -> tuple[cProfile.Profile, float]:
+        concurrency = 8
+        limits = httpx.Limits(
+            max_connections=concurrency, max_keepalive_connections=concurrency
+        )
+        params = {"page": "2", "sort": "desc"}
+        async with httpx.AsyncClient(
+            base_url=server.base_url,
+            limits=limits,
+            headers={"Accept": "application/json", "X-Client-Trace": "profile-pool8"},
+            trust_env=False,
+        ) as aclient:
+
+            async def _warm_worker() -> None:
+                r = await aclient.get("/small", params=params)
+                assert r.status_code == 200
+
+            async with anyio.create_task_group() as tg:
+                for _ in range(concurrency):
+                    tg.start_soon(_warm_worker)
+
+            base_quota, rem = divmod(pool_n, concurrency)
+            quotas = [
+                base_quota + (1 if idx < rem else 0) for idx in range(concurrency)
+            ]
+
+            async def _worker(n_reqs: int) -> None:
+                for _ in range(n_reqs):
+                    r = await aclient.get("/small", params=params)
+                    assert r.status_code == 200
+
+            gc.collect()
+            ppr = cProfile.Profile()
+            t0_p = time.perf_counter_ns()
+            ppr.enable()
+            async with anyio.create_task_group() as tg:
+                for quota in quotas:
+                    if quota > 0:
+                        tg.start_soon(_worker, quota)
+            ppr.disable()
+            return ppr, (time.perf_counter_ns() - t0_p) / 1_000_000.0
+
+    ppr_pool8, wall_pool8 = asyncio.run(_profile_async_pool_8())
+    reports.append(
+        _extract_httpx_hotspots(
+            ppr_pool8,
+            workload="async_concurrent_pool_8",
+            requests=pool_n,
+            total_wall_ms=wall_pool8,
+        )
+    )
+
+    # (d) Sync 2MiB streaming reads (plain & gzip)
     for label, path in (
         ("sync_stream_2mb_plain", "/large-plain"),
         ("sync_stream_2mb_gzip", "/large-gzip"),
@@ -927,39 +1139,46 @@ def _run_profiles(server: _LoopbackBenchServer, *, scale: float) -> list[Profile
             )
         )
 
-    # (d) Async 2MiB gzip streaming reads
-    async def _profile_async_stream_gzip() -> tuple[cProfile.Profile, float]:
-        async with httpx.AsyncClient(
-            base_url=server.base_url,
-            limits=httpx.Limits(max_connections=1, max_keepalive_connections=1),
-            trust_env=False,
-        ) as aclient:
-            async with aclient.stream("GET", "/large-gzip") as warm:
-                await warm.aread()
-            gc.collect()
-            gpr = cProfile.Profile()
-            t0_g = time.perf_counter_ns()
-            gpr.enable()
-            for _ in range(stream_n):
-                async with aclient.stream("GET", "/large-gzip") as resp:
-                    total = 0
-                    async for chunk in resp.aiter_bytes():
-                        total += len(chunk)
-                    assert total == LARGE_PAYLOAD_BYTES
-            gpr.disable()
-            return gpr, (time.perf_counter_ns() - t0_g) / 1_000_000.0
+    # (e) Async 2MiB streaming reads (plain & gzip)
+    for label, path in (
+        ("async_stream_2mb_plain", "/large-plain"),
+        ("async_stream_2mb_gzip", "/large-gzip"),
+    ):
 
-    gpr_async, wall_async_gzip = asyncio.run(_profile_async_stream_gzip())
-    reports.append(
-        _extract_httpx_hotspots(
-            gpr_async,
-            workload="async_stream_2mb_gzip",
-            requests=stream_n,
-            total_wall_ms=wall_async_gzip,
+        async def _profile_async_stream(
+            target_path: str = path,
+        ) -> tuple[cProfile.Profile, float]:
+            async with httpx.AsyncClient(
+                base_url=server.base_url,
+                limits=httpx.Limits(max_connections=1, max_keepalive_connections=1),
+                trust_env=False,
+            ) as aclient:
+                async with aclient.stream("GET", target_path) as warm:
+                    await warm.aread()
+                gc.collect()
+                gpr = cProfile.Profile()
+                t0_g = time.perf_counter_ns()
+                gpr.enable()
+                for _ in range(stream_n):
+                    async with aclient.stream("GET", target_path) as resp:
+                        total = 0
+                        async for chunk in resp.aiter_bytes():
+                            total += len(chunk)
+                        assert total == LARGE_PAYLOAD_BYTES
+                gpr.disable()
+                return gpr, (time.perf_counter_ns() - t0_g) / 1_000_000.0
+
+        gpr_async, wall_async_stream = asyncio.run(_profile_async_stream())
+        reports.append(
+            _extract_httpx_hotspots(
+                gpr_async,
+                workload=label,
+                requests=stream_n,
+                total_wall_ms=wall_async_stream,
+            )
         )
-    )
 
-    # (e) Sync 256KiB multipart streaming uploads
+    # (f) Sync 256KiB multipart streaming uploads
     fields, blob = _make_upload_fixtures()
     upload_n = max(2, int(round(20 * scale)))
     with httpx.Client(
@@ -1013,7 +1232,7 @@ def format_profile_reports(
     reports: list[ProfileReport], metadata: dict[str, typing.Any]
 ) -> str:
     lines = [
-        f"HTTPX Real-Socket Loopback cProfile Hotspots (httpx/ only) "
+        f"HTTPX Real-Socket Loopback cProfile Lifecycle & Hotspots "
         f"(Python {metadata['python_version']}, httpx {metadata['httpx_version']})",
     ]
     for rep in reports:
@@ -1024,6 +1243,18 @@ def format_profile_reports(
                 f"wall={rep.total_wall_ms:.2f} ms | "
                 f"httpx self={rep.httpx_self_ms:.2f} ms "
                 f"[{rep.httpx_self_pct:.1f}%]) ===",
+                "-- Lifecycle Stage Breakdown (all cProfile self-time) --",
+                f"{'Stage':<26} {'Self(ms)':>10} {'Share(%)':>10} {'Calls':>12}",
+                "-" * 61,
+            ]
+        )
+        for st in rep.stage_breakdown:
+            lines.append(
+                f"{st.stage:<26} {st.self_ms:>10.3f} "
+                f"{st.self_pct:>9.1f}% {st.calls:>12,}"
+            )
+        lines.extend(
+            [
                 "-- Top 15 Cumulative Time (httpx/) --",
                 f"{'Function':<58} {'Calls':>9} {'Self(ms)':>10} {'Cum(ms)':>10}",
                 "-" * 91,

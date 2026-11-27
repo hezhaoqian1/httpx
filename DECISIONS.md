@@ -85,6 +85,20 @@ User directives (synced to all 3 persistent subagents):
 4. **GitHub Fork Push After Every Commit**:
    - Continue fast-forward `git push github ai-lab/httpx-hardening` after every single commit (never `--force`, never push to `origin`).
 
+## 2026-11-27 21:24 (+08:00) — Clean Working Tree Merge, `HOURLY_BRIEF.md` Refresh & Head-to-Head `httpx` vs `requests` / `aiohttp` Performance Sprint
+User directives (synced to all 3 persistent subagents):
+1. **Clean Working-Tree Merge & `HOURLY_BRIEF.md` Refresh**:
+   - Review, commit, and push pending PR-4/PR-5/PR-8/ASGI/lab test files cleanly, and refresh `HOURLY_BRIEF.md` (was stale since 17:02).
+2. **Fair Local Loopback Head-to-Head Benchmark (`httpx` vs `requests` & `aiohttp`)**:
+   - Against the exact same local `127.0.0.1:0` `h11` loopback server (`bench_e2e_loopback.py`), benchmark:
+     - `httpx.Client` (sync) vs `requests.Session`
+     - `httpx.AsyncClient` (async) vs `aiohttp.ClientSession`
+   - Cover all 4 scenarios: **keep-alive small requests**, **small high-concurrency pool**, **large streaming download (plain & gzip)**, and **multipart upload**.
+   - Pinpoint the 2–3 largest performance gaps vs `requests`/`aiohttp` (headers/cookies, URL parsing, pool scheduling, multipart/streaming), optimize them cleanly, and record full before/after numbers in `HOURLY_BRIEF.md`.
+3. **Zero Regressions & Continuous Push**:
+   - Strict Sync & Async behavioral parity; zero regressions on any prior security/reliability fixes; push every commit immediately to `github/ai-lab/httpx-hardening`.
+
+
 
 
 

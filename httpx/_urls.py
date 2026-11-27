@@ -377,31 +377,33 @@ class URL:
     def __str__(self) -> str:
         return str(self._uri_reference)
 
-    def __repr__(self) -> str:
+    def _masked_str(self) -> str:
         scheme, userinfo, host, port, path, query, fragment = self._uri_reference
 
-        if ":" in userinfo:
-            # Mask any password component.
-            userinfo = f"{userinfo.split(':')[0]}:[secure]"
+        if ":" not in userinfo:
+            return str(self._uri_reference)
 
+        # Mask any password component.
+        userinfo = f"{userinfo.split(':', 1)[0]}:[secure]"
         authority = "".join(
             [
-                f"{userinfo}@" if userinfo else "",
+                f"{userinfo}@",
                 f"[{host}]" if ":" in host else host,
                 f":{port}" if port is not None else "",
             ]
         )
-        url = "".join(
+        return "".join(
             [
                 f"{self.scheme}:" if scheme else "",
-                f"//{authority}" if authority else "",
+                f"//{authority}",
                 path,
                 f"?{query}" if query is not None else "",
                 f"#{fragment}" if fragment is not None else "",
             ]
         )
 
-        return f"{self.__class__.__name__}({url!r})"
+    def __repr__(self) -> str:
+        return f"{self.__class__.__name__}({self._masked_str()!r})"
 
     @property
     def raw(self) -> tuple[bytes, bytes, int, bytes]:  # pragma: nocover

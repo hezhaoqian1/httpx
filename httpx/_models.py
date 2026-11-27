@@ -25,6 +25,7 @@ from ._decoders import (
 from ._exceptions import (
     CookieConflict,
     HTTPStatusError,
+    InvalidURL,
     RequestNotRead,
     ResponseNotRead,
     StreamClosed,
@@ -201,6 +202,7 @@ class Headers(typing.MutableMapping[str, str]):
                 self._list.append((bytes_key, bytes_key.lower(), bytes_value))
 
         self._encoding = encoding
+        self._explicit_encoding = encoding is not None
 
     @property
     def encoding(self) -> str:
@@ -230,6 +232,7 @@ class Headers(typing.MutableMapping[str, str]):
     @encoding.setter
     def encoding(self, value: str) -> None:
         self._encoding = value
+        self._explicit_encoding = True
 
     @property
     def raw(self) -> list[tuple[bytes, bytes]]:
@@ -311,14 +314,22 @@ class Headers(typing.MutableMapping[str, str]):
         return split_values
 
     def update(self, headers: HeaderTypes | None = None) -> None:  # type: ignore
-        headers = Headers(headers)
+        if not isinstance(headers, Headers):
+            encoding = (
+                (self._encoding or "utf-8") if self._explicit_encoding else "utf-8"
+            )
+            headers = Headers(headers, encoding=encoding)
         for key in headers.keys():
             if key in self:
                 self.pop(key)
         self._list.extend(headers._list)
+        if not self._explicit_encoding:
+            self._encoding = None
 
     def copy(self) -> Headers:
-        return Headers(self, encoding=self.encoding)
+        return Headers(
+            self, encoding=self._encoding if self._explicit_encoding else None
+        )
 
     def __getitem__(self, key: str) -> str:
         """
@@ -345,8 +356,9 @@ class Headers(typing.MutableMapping[str, str]):
         Set the header `key` to `value`, removing any duplicate entries.
         Retains insertion order.
         """
-        set_key = key.encode(self._encoding or "utf-8")
-        set_value = value.encode(self._encoding or "utf-8")
+        encoding = (self._encoding or "utf-8") if self._explicit_encoding else "utf-8"
+        set_key = key.encode(encoding)
+        set_value = value.encode(encoding)
         lookup_key = set_key.lower()
 
         found_indexes = [
@@ -363,6 +375,9 @@ class Headers(typing.MutableMapping[str, str]):
             self._list[idx] = (set_key, lookup_key, set_value)
         else:
             self._list.append((set_key, lookup_key, set_value))
+
+        if not self._explicit_encoding:
+            self._encoding = None
 
     def __delitem__(self, key: str) -> None:
         """
@@ -382,8 +397,16 @@ class Headers(typing.MutableMapping[str, str]):
         for idx in reversed(pop_indexes):
             del self._list[idx]
 
+        if not self._explicit_encoding:
+            self._encoding = None
+
     def __contains__(self, key: typing.Any) -> bool:
-        header_key = key.lower().encode(self.encoding)
+        if not isinstance(key, str):
+            return False
+        try:
+            header_key = key.lower().encode(self.encoding)
+        except UnicodeEncodeError:
+            return False
         return header_key in [key for _, key, _ in self._list]
 
     def __iter__(self) -> typing.Iterator[typing.Any]:
@@ -393,9 +416,11 @@ class Headers(typing.MutableMapping[str, str]):
         return len(self._list)
 
     def __eq__(self, other: typing.Any) -> bool:
+        if other is None or isinstance(other, (str, bytes)):
+            return False
         try:
             other_headers = Headers(other)
-        except ValueError:
+        except (ValueError, TypeError):
             return False
 
         self_list = [(key, value) for _, key, value in self._list]
@@ -534,7 +559,7 @@ class Request:
 
     def __repr__(self) -> str:
         class_name = self.__class__.__name__
-        url = str(self.url)
+        url = self.url._masked_str()
         return f"<{class_name}({self.method!r}, {url!r})>"
 
     def __getstate__(self) -> dict[str, typing.Any]:
@@ -707,6 +732,8 @@ class Response:
                     encoding = self.default_encoding
                 elif hasattr(self, "_content"):
                     encoding = self.default_encoding(self._content)
+                else:
+                    return "utf-8"
             self._encoding = encoding or "utf-8"
         return self._encoding
 
@@ -845,14 +872,24 @@ class Response:
             return self
 
         if self.has_redirect_location:
+            raw_location = self.headers["location"]
+            location = raw_location
+            try:
+                parsed_location = URL(raw_location)
+            except InvalidURL:  # pragma: no cover
+                pass
+            else:
+                if ":" in parsed_location._uri_reference.userinfo:
+                    location = parsed_location._masked_str()
             message = (
-                "{error_type} '{0.status_code} {0.reason_phrase}' for url '{0.url}'\n"
-                "Redirect location: '{0.headers[location]}'\n"
+                "{error_type} '{0.status_code} {0.reason_phrase}' for url '{url}'\n"
+                "Redirect location: '{location}'\n"
                 "For more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/{0.status_code}"
             )
         else:
+            location = ""
             message = (
-                "{error_type} '{0.status_code} {0.reason_phrase}' for url '{0.url}'\n"
+                "{error_type} '{0.status_code} {0.reason_phrase}' for url '{url}'\n"
                 "For more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/{0.status_code}"
             )
 
@@ -864,7 +901,9 @@ class Response:
             5: "Server error",
         }
         error_type = error_types.get(status_class, "Invalid status code")
-        message = message.format(self, error_type=error_type)
+        message = message.format(
+            self, error_type=error_type, url=self.url._masked_str(), location=location
+        )
         raise HTTPStatusError(message, request=request, response=self)
 
     def json(self, **kwargs: typing.Any) -> typing.Any:
@@ -1170,26 +1209,25 @@ class Cookies(typing.MutableMapping[str, str]):
         """
         Set a cookie value by name. May optionally include domain and path.
         """
-        kwargs = {
-            "version": 0,
-            "name": name,
-            "value": value,
-            "port": None,
-            "port_specified": False,
-            "domain": domain,
-            "domain_specified": bool(domain),
-            "domain_initial_dot": domain.startswith("."),
-            "path": path,
-            "path_specified": bool(path),
-            "secure": False,
-            "expires": None,
-            "discard": True,
-            "comment": None,
-            "comment_url": None,
-            "rest": {"HttpOnly": None},
-            "rfc2109": False,
-        }
-        cookie = Cookie(**kwargs)  # type: ignore
+        cookie = Cookie(
+            version=0,
+            name=name,
+            value=value,
+            port=None,
+            port_specified=False,
+            domain=domain,
+            domain_specified=bool(domain),
+            domain_initial_dot=domain.startswith("."),
+            path=path,
+            path_specified=bool(path),
+            secure=False,
+            expires=None,
+            discard=True,
+            comment=None,
+            comment_url=None,
+            rest={"HttpOnly": ""},
+            rfc2109=False,
+        )
         self.jar.set_cookie(cookie)
 
     def get(  # type: ignore

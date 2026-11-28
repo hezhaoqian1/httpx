@@ -1,0 +1,938 @@
+diff --git a/httpcore/_async/http2.py b/httpcore/_async/http2.py
+index dbd0bee..2338924 100644
+--- a/httpcore/_async/http2.py
++++ b/httpcore/_async/http2.py
+@@ -16,10 +16,18 @@ from .._backends.base import AsyncNetworkStream
+ from .._exceptions import (
+     ConnectionNotAvailable,
+     LocalProtocolError,
++    PoolTimeout,
++    ReadTimeout,
+     RemoteProtocolError,
+ )
+ from .._models import Origin, Request, Response
+-from .._synchronization import AsyncLock, AsyncSemaphore, AsyncShieldCancellation
++from .._synchronization import (
++    AsyncEvent,
++    AsyncLock,
++    AsyncSemaphore,
++    AsyncShieldCancellation,
++    AsyncThreadLock,
++)
+ from .._trace import Trace
+ from .interfaces import AsyncConnectionInterface
+ 
+@@ -40,7 +48,9 @@ class HTTPConnectionState(enum.IntEnum):
+ 
+ 
+ class AsyncHTTP2Connection(AsyncConnectionInterface):
+-    READ_NUM_BYTES = 64 * 1024
++    READ_NUM_BYTES = 256 * 1024
++    MAX_INBOUND_FRAME_SIZE = 65536
++    INITIAL_STREAM_WINDOW_SIZE = 4 * 1024 * 1024
+     CONFIG = h2.config.H2Configuration(validate_inbound_headers=False)
+ 
+     def __init__(
+@@ -81,6 +91,11 @@ class AsyncHTTP2Connection(AsyncConnectionInterface):
+ 
+         self._read_exception: Exception | None = None
+         self._write_exception: Exception | None = None
++        self._reader_active = False
++        self._flow_epoch = 0
++        self._stream_waiters: dict[int, list[AsyncEvent]] = {}
++        self._flow_waiters: list[AsyncEvent] = []
++        self._read_coord_lock = AsyncThreadLock()
+ 
+     async def handle_async_request(self, request: Request) -> Response:
+         if not self.can_handle_request(request.url.origin):
+@@ -101,38 +116,44 @@ class AsyncHTTP2Connection(AsyncConnectionInterface):
+             else:
+                 raise ConnectionNotAvailable()
+ 
+-        async with self._init_lock:
+-            if not self._sent_connection_init:
+-                try:
+-                    sci_kwargs = {"request": request}
+-                    async with Trace(
+-                        "send_connection_init", logger, request, sci_kwargs
+-                    ):
+-                        await self._send_connection_init(**sci_kwargs)
+-                except BaseException as exc:
+-                    with AsyncShieldCancellation():
+-                        await self.aclose()
+-                    raise exc
+-
+-                self._sent_connection_init = True
+-
+-                # Initially start with just 1 until the remote server provides
+-                # its max_concurrent_streams value
+-                self._max_streams = 1
+-
+-                local_settings_max_streams = (
+-                    self._h2_state.local_settings.max_concurrent_streams
+-                )
+-                self._max_streams_semaphore = AsyncSemaphore(local_settings_max_streams)
+-
+-                for _ in range(local_settings_max_streams - self._max_streams):
+-                    await self._max_streams_semaphore.acquire()
++        if not self._sent_connection_init:
++            async with self._init_lock:
++                if not self._sent_connection_init:
++                    try:
++                        sci_kwargs = {"request": request}
++                        async with Trace(
++                            "send_connection_init", logger, request, sci_kwargs
++                        ):
++                            await self._send_connection_init(**sci_kwargs)
++
++                        # Initially start with just 1 until the remote server provides
++                        # its max_concurrent_streams value
++                        self._max_streams = 1
++
++                        local_settings_max_streams = (
++                            self._h2_state.local_settings.max_concurrent_streams
++                        )
++                        self._max_streams_semaphore = AsyncSemaphore(
++                            local_settings_max_streams
++                        )
++
++                        for _ in range(
++                            local_settings_max_streams - self._max_streams
++                        ):
++                            await self._max_streams_semaphore.acquire()
++
++                        self._sent_connection_init = True
++                    except BaseException as exc:
++                        with AsyncShieldCancellation():
++                            await self.aclose()
++                        raise exc
+ 
+         await self._max_streams_semaphore.acquire()
+ 
+         try:
+             stream_id = self._h2_state.get_next_available_stream_id()
+-            self._events[stream_id] = []
++            with self._read_coord_lock:
++                self._events[stream_id] = []
+         except h2.exceptions.NoAvailableStreamIDError:  # pragma: nocover
+             self._used_all_stream_ids = True
+             self._request_count -= 1
+@@ -203,8 +224,17 @@ class AsyncHTTP2Connection(AsyncConnectionInterface):
+                 # These two are taken from h2 for safe defaults
+                 h2.settings.SettingCodes.MAX_CONCURRENT_STREAMS: 100,
+                 h2.settings.SettingCodes.MAX_HEADER_LIST_SIZE: 65536,
++                h2.settings.SettingCodes.INITIAL_WINDOW_SIZE: (
++                    self.INITIAL_STREAM_WINDOW_SIZE
++                ),
++                h2.settings.SettingCodes.MAX_FRAME_SIZE: self.MAX_INBOUND_FRAME_SIZE,
+             },
+         )
++        # h2.settings.Settings(initial_values=...) does not refresh
++        # H2Connection.max_inbound_frame_size on SETTINGS ACK; set it
++        # explicitly so coalesced SETTINGS ACK + 64 KiB DATA never raises
++        # FrameTooLargeError.
++        self._h2_state.max_inbound_frame_size = self.MAX_INBOUND_FRAME_SIZE
+ 
+         # Some websites (*cough* Yahoo *cough*) balk at this setting being
+         # present in the initial handshake since it's not defined in the original
+@@ -247,7 +277,6 @@ class AsyncHTTP2Connection(AsyncConnectionInterface):
+         ]
+ 
+         self._h2_state.send_headers(stream_id, headers, end_stream=end_stream)
+-        self._h2_state.increment_flow_control_window(2**24, stream_id=stream_id)
+         await self._write_outgoing_data(request)
+ 
+     async def _send_request_body(self, request: Request, stream_id: int) -> None:
+@@ -268,12 +297,28 @@ class AsyncHTTP2Connection(AsyncConnectionInterface):
+         """
+         Send a single chunk of data in one or more data frames.
+         """
+-        while data:
+-            max_flow = await self._wait_for_outgoing_flow(request, stream_id)
+-            chunk_size = min(len(data), max_flow)
+-            chunk, data = data[:chunk_size], data[chunk_size:]
+-            self._h2_state.send_data(stream_id, chunk)
+-            await self._write_outgoing_data(request)
++        with memoryview(data) as view:
++            offset = 0
++            total = len(view)
++            while offset < total:
++                await self._wait_for_outgoing_flow(request, stream_id)
++                local_flow: int = self._h2_state.local_flow_control_window(
++                    stream_id
++                )
++                max_frame_size: int = self._h2_state.max_outbound_frame_size
++                budget = min(total - offset, local_flow, self.READ_NUM_BYTES)
++                if budget <= 0:
++                    continue
++                sent = 0
++                while sent < budget:
++                    frame_size = min(budget - sent, max_frame_size)
++                    self._h2_state.send_data(
++                        stream_id,
++                        view[offset : offset + frame_size].tobytes(),
++                    )
++                    offset += frame_size
++                    sent += frame_size
++                await self._write_outgoing_data(request)
+ 
+     async def _send_end_stream(self, request: Request, stream_id: int) -> None:
+         """
+@@ -332,60 +377,189 @@ class AsyncHTTP2Connection(AsyncConnectionInterface):
+ 
+         Will read more data from the network if required.
+         """
+-        while not self._events.get(stream_id):
++        while True:
++            with self._read_coord_lock:
++                stream_events = self._events.get(stream_id)
++                if stream_events:
++                    event = stream_events.pop(0)
++                    break
+             await self._receive_events(request, stream_id)
+-        event = self._events[stream_id].pop(0)
+         if isinstance(event, h2.events.StreamReset):
+             raise RemoteProtocolError(event)
+         return event
+ 
++    def _check_connection_terminated(self, stream_id: int | None) -> None:
++        if self._connection_terminated is not None:
++            last_stream_id = self._connection_terminated.last_stream_id
++            if stream_id and last_stream_id and stream_id > last_stream_id:
++                self._request_count -= 1
++                raise ConnectionNotAvailable()
++            raise RemoteProtocolError(self._connection_terminated)
++
++    def _remove_waiter(self, stream_id: int | None, waiter: AsyncEvent) -> None:
++        if stream_id is None:
++            if waiter in self._flow_waiters:
++                self._flow_waiters.remove(waiter)
++        else:
++            waiters = self._stream_waiters.get(stream_id)
++            if waiters is not None:
++                if waiter in waiters:
++                    waiters.remove(waiter)
++                if not waiters:
++                    del self._stream_waiters[stream_id]
++
++    def _wake_stream(self, stream_id: int) -> None:
++        for waiter in self._stream_waiters.pop(stream_id, ()):
++            waiter.set()
++
++    def _wake_flow_waiters(self) -> None:
++        waiters = self._flow_waiters
++        self._flow_waiters = []
++        for waiter in waiters:
++            waiter.set()
++
++    def _wake_all_waiters(self) -> None:
++        for sid in list(self._stream_waiters):
++            self._wake_stream(sid)
++        self._wake_flow_waiters()
++
++    def _promote_one_waiter(self) -> None:
++        if self._stream_waiters:
++            sid = next(iter(self._stream_waiters))
++            waiters = self._stream_waiters[sid]
++            waiter = waiters.pop(0)
++            if not waiters:
++                del self._stream_waiters[sid]
++            waiter.set()
++        elif self._flow_waiters:
++            self._flow_waiters.pop(0).set()
++
+     async def _receive_events(
+         self, request: Request, stream_id: int | None = None
+     ) -> None:
+         """
+         Read some data from the network until we see one or more events
+-        for a given stream ID.
++        for a given stream ID (or flow-control update when stream_id is None).
+         """
+-        async with self._read_lock:
+-            if self._connection_terminated is not None:
+-                last_stream_id = self._connection_terminated.last_stream_id
+-                if stream_id and last_stream_id and stream_id > last_stream_id:
+-                    self._request_count -= 1
+-                    raise ConnectionNotAvailable()
+-                raise RemoteProtocolError(self._connection_terminated)
+-
+-            # This conditional is a bit icky. We don't want to block reading if we've
+-            # actually got an event to return for a given stream. We need to do that
+-            # check *within* the atomic read lock. Though it also need to be optional,
+-            # because when we call it from `_wait_for_outgoing_flow` we *do* want to
+-            # block until we've available flow control, event when we have events
+-            # pending for the stream ID we're attempting to send on.
+-            if stream_id is None or not self._events.get(stream_id):
+-                events = await self._read_incoming_data(request)
+-                for event in events:
+-                    if isinstance(event, h2.events.RemoteSettingsChanged):
+-                        async with Trace(
+-                            "receive_remote_settings", logger, request
+-                        ) as trace:
+-                            await self._receive_remote_settings_change(event)
+-                            trace.return_value = event
+-
+-                    elif isinstance(
+-                        event,
+-                        (
+-                            h2.events.ResponseReceived,
+-                            h2.events.DataReceived,
+-                            h2.events.StreamEnded,
+-                            h2.events.StreamReset,
+-                        ),
+-                    ):
+-                        if event.stream_id in self._events:
+-                            self._events[event.stream_id].append(event)
++        timeouts = request.extensions.get("timeout", {})
++        read_timeout = timeouts.get("read", None)
++        with self._read_coord_lock:
++            initial_flow_epoch = self._flow_epoch
+ 
+-                    elif isinstance(event, h2.events.ConnectionTerminated):
+-                        self._connection_terminated = event
++        while True:
++            waiter: AsyncEvent | None = None
++            with self._read_coord_lock:
++                if stream_id is not None and self._events.get(stream_id):
++                    return
++                self._check_connection_terminated(stream_id)
++                if self._read_exception is not None:
++                    raise self._read_exception
++                if stream_id is None and self._flow_epoch != initial_flow_epoch:
++                    return
++                if not self._reader_active:
++                    self._reader_active = True
++                else:
++                    waiter = AsyncEvent()
++                    if stream_id is None:
++                        self._flow_waiters.append(waiter)
++                    else:
++                        self._stream_waiters.setdefault(stream_id, []).append(
++                            waiter
++                        )
++
++            if waiter is not None:
++                try:
++                    await waiter.wait(timeout=read_timeout)
++                except PoolTimeout:
++                    with self._read_coord_lock:
++                        self._remove_waiter(stream_id, waiter)
++                        if not self._reader_active:
++                            self._promote_one_waiter()
++                    raise ReadTimeout("Timed out waiting for HTTP/2 event") from None
++                except BaseException:
++                    with self._read_coord_lock:
++                        self._remove_waiter(stream_id, waiter)
++                        if not self._reader_active:
++                            self._promote_one_waiter()
++                    raise
++                continue
++
++            pending_stream_events: list[
++                tuple[
++                    int,
++                    h2.events.ResponseReceived
++                    | h2.events.DataReceived
++                    | h2.events.StreamEnded
++                    | h2.events.StreamReset,
++                ]
++            ] = []
++            pending_terminated: h2.events.ConnectionTerminated | None = None
++            woke_flow = False
++            read_completed = False
++            try:
++                async with self._read_lock:
++                    with self._read_coord_lock:
++                        already_has_event = stream_id is not None and bool(
++                            self._events.get(stream_id)
++                        )
++                    if not already_has_event:
++                        events = await self._read_incoming_data(request)
++                        for event in events:
++                            if isinstance(event, h2.events.RemoteSettingsChanged):
++                                async with Trace(
++                                    "receive_remote_settings", logger, request
++                                ) as trace:
++                                    await self._receive_remote_settings_change(event)
++                                    trace.return_value = event
++                                woke_flow = True
++
++                            elif isinstance(event, h2.events.WindowUpdated):
++                                woke_flow = True
++
++                            elif isinstance(
++                                event,
++                                (
++                                    h2.events.ResponseReceived,
++                                    h2.events.DataReceived,
++                                    h2.events.StreamEnded,
++                                    h2.events.StreamReset,
++                                ),
++                            ):
++                                pending_stream_events.append(
++                                    (event.stream_id, event)
++                                )
++                                if isinstance(event, h2.events.StreamReset):
++                                    woke_flow = True
++
++                            elif isinstance(event, h2.events.ConnectionTerminated):
++                                pending_terminated = event
++                        read_completed = True
++            finally:
++                with self._read_coord_lock:
++                    woke_streams: set[int] = set()
++                    for sid, ev in pending_stream_events:
++                        stream_queue = self._events.get(sid)
++                        if stream_queue is not None:
++                            stream_queue.append(ev)
++                            woke_streams.add(sid)
++                    if pending_terminated is not None:
++                        self._connection_terminated = pending_terminated
++                    self._reader_active = False
++                    if (
++                        self._connection_terminated is not None
++                        or self._read_exception is not None
++                    ):
++                        self._wake_all_waiters()
++                    else:
++                        for sid in woke_streams:
++                            self._wake_stream(sid)
++                        if read_completed and woke_flow:
++                            self._flow_epoch += 1
++                            self._wake_flow_waiters()
++                        self._promote_one_waiter()
+ 
+-        await self._write_outgoing_data(request)
++            await self._write_outgoing_data(request)
++            return
+ 
+     async def _receive_remote_settings_change(
+         self, event: h2.events.RemoteSettingsChanged
+@@ -408,7 +582,9 @@ class AsyncHTTP2Connection(AsyncConnectionInterface):
+ 
+     async def _response_closed(self, stream_id: int) -> None:
+         await self._max_streams_semaphore.release()
+-        del self._events[stream_id]
++        with self._read_coord_lock:
++            del self._events[stream_id]
++            self._wake_stream(stream_id)
+         async with self._state_lock:
+             if self._connection_terminated and not self._events:
+                 await self.aclose()
+@@ -462,12 +638,17 @@ class AsyncHTTP2Connection(AsyncConnectionInterface):
+         timeouts = request.extensions.get("timeout", {})
+         timeout = timeouts.get("write", None)
+ 
+-        async with self._write_lock:
+-            data_to_send = self._h2_state.data_to_send()
++        if self._write_exception is not None:
++            raise self._write_exception  # pragma: nocover
+ 
++        async with self._write_lock:
+             if self._write_exception is not None:
+                 raise self._write_exception  # pragma: nocover
+ 
++            data_to_send = self._h2_state.data_to_send()
++            if not data_to_send:
++                return
++
+             try:
+                 await self._network_stream.write(data_to_send, timeout)
+             except Exception as exc:  # pragma: nocover
+@@ -485,6 +666,12 @@ class AsyncHTTP2Connection(AsyncConnectionInterface):
+ 
+     # Flow control...
+ 
++    def _check_stream_reset(self, stream_id: int) -> None:
++        with self._read_coord_lock:
++            for event in self._events.get(stream_id, ()):
++                if isinstance(event, h2.events.StreamReset):
++                    raise RemoteProtocolError(event)
++
+     async def _wait_for_outgoing_flow(self, request: Request, stream_id: int) -> int:
+         """
+         Returns the maximum allowable outgoing flow for a given stream.
+@@ -493,11 +680,13 @@ class AsyncHTTP2Connection(AsyncConnectionInterface):
+         WindowUpdated frames have increased the flow rate.
+         https://tools.ietf.org/html/rfc7540#section-6.9
+         """
++        self._check_stream_reset(stream_id)
+         local_flow: int = self._h2_state.local_flow_control_window(stream_id)
+         max_frame_size: int = self._h2_state.max_outbound_frame_size
+         flow = min(local_flow, max_frame_size)
+         while flow == 0:
+             await self._receive_events(request)
++            self._check_stream_reset(stream_id)
+             local_flow = self._h2_state.local_flow_control_window(stream_id)
+             max_frame_size = self._h2_state.max_outbound_frame_size
+             flow = min(local_flow, max_frame_size)
+diff --git a/httpcore/_sync/http2.py b/httpcore/_sync/http2.py
+index ddcc189..366a5ab 100644
+--- a/httpcore/_sync/http2.py
++++ b/httpcore/_sync/http2.py
+@@ -16,10 +16,18 @@ from .._backends.base import NetworkStream
+ from .._exceptions import (
+     ConnectionNotAvailable,
+     LocalProtocolError,
++    PoolTimeout,
++    ReadTimeout,
+     RemoteProtocolError,
+ )
+ from .._models import Origin, Request, Response
+-from .._synchronization import Lock, Semaphore, ShieldCancellation
++from .._synchronization import (
++    Event,
++    Lock,
++    Semaphore,
++    ShieldCancellation,
++    ThreadLock,
++)
+ from .._trace import Trace
+ from .interfaces import ConnectionInterface
+ 
+@@ -40,7 +48,9 @@ class HTTPConnectionState(enum.IntEnum):
+ 
+ 
+ class HTTP2Connection(ConnectionInterface):
+-    READ_NUM_BYTES = 64 * 1024
++    READ_NUM_BYTES = 256 * 1024
++    MAX_INBOUND_FRAME_SIZE = 65536
++    INITIAL_STREAM_WINDOW_SIZE = 4 * 1024 * 1024
+     CONFIG = h2.config.H2Configuration(validate_inbound_headers=False)
+ 
+     def __init__(
+@@ -81,6 +91,11 @@ class HTTP2Connection(ConnectionInterface):
+ 
+         self._read_exception: Exception | None = None
+         self._write_exception: Exception | None = None
++        self._reader_active = False
++        self._flow_epoch = 0
++        self._stream_waiters: dict[int, list[Event]] = {}
++        self._flow_waiters: list[Event] = []
++        self._read_coord_lock = ThreadLock()
+ 
+     def handle_request(self, request: Request) -> Response:
+         if not self.can_handle_request(request.url.origin):
+@@ -101,38 +116,44 @@ class HTTP2Connection(ConnectionInterface):
+             else:
+                 raise ConnectionNotAvailable()
+ 
+-        with self._init_lock:
+-            if not self._sent_connection_init:
+-                try:
+-                    sci_kwargs = {"request": request}
+-                    with Trace(
+-                        "send_connection_init", logger, request, sci_kwargs
+-                    ):
+-                        self._send_connection_init(**sci_kwargs)
+-                except BaseException as exc:
+-                    with ShieldCancellation():
+-                        self.close()
+-                    raise exc
+-
+-                self._sent_connection_init = True
+-
+-                # Initially start with just 1 until the remote server provides
+-                # its max_concurrent_streams value
+-                self._max_streams = 1
+-
+-                local_settings_max_streams = (
+-                    self._h2_state.local_settings.max_concurrent_streams
+-                )
+-                self._max_streams_semaphore = Semaphore(local_settings_max_streams)
+-
+-                for _ in range(local_settings_max_streams - self._max_streams):
+-                    self._max_streams_semaphore.acquire()
++        if not self._sent_connection_init:
++            with self._init_lock:
++                if not self._sent_connection_init:
++                    try:
++                        sci_kwargs = {"request": request}
++                        with Trace(
++                            "send_connection_init", logger, request, sci_kwargs
++                        ):
++                            self._send_connection_init(**sci_kwargs)
++
++                        # Initially start with just 1 until the remote server provides
++                        # its max_concurrent_streams value
++                        self._max_streams = 1
++
++                        local_settings_max_streams = (
++                            self._h2_state.local_settings.max_concurrent_streams
++                        )
++                        self._max_streams_semaphore = Semaphore(
++                            local_settings_max_streams
++                        )
++
++                        for _ in range(
++                            local_settings_max_streams - self._max_streams
++                        ):
++                            self._max_streams_semaphore.acquire()
++
++                        self._sent_connection_init = True
++                    except BaseException as exc:
++                        with ShieldCancellation():
++                            self.close()
++                        raise exc
+ 
+         self._max_streams_semaphore.acquire()
+ 
+         try:
+             stream_id = self._h2_state.get_next_available_stream_id()
+-            self._events[stream_id] = []
++            with self._read_coord_lock:
++                self._events[stream_id] = []
+         except h2.exceptions.NoAvailableStreamIDError:  # pragma: nocover
+             self._used_all_stream_ids = True
+             self._request_count -= 1
+@@ -203,8 +224,17 @@ class HTTP2Connection(ConnectionInterface):
+                 # These two are taken from h2 for safe defaults
+                 h2.settings.SettingCodes.MAX_CONCURRENT_STREAMS: 100,
+                 h2.settings.SettingCodes.MAX_HEADER_LIST_SIZE: 65536,
++                h2.settings.SettingCodes.INITIAL_WINDOW_SIZE: (
++                    self.INITIAL_STREAM_WINDOW_SIZE
++                ),
++                h2.settings.SettingCodes.MAX_FRAME_SIZE: self.MAX_INBOUND_FRAME_SIZE,
+             },
+         )
++        # h2.settings.Settings(initial_values=...) does not refresh
++        # H2Connection.max_inbound_frame_size on SETTINGS ACK; set it
++        # explicitly so coalesced SETTINGS ACK + 64 KiB DATA never raises
++        # FrameTooLargeError.
++        self._h2_state.max_inbound_frame_size = self.MAX_INBOUND_FRAME_SIZE
+ 
+         # Some websites (*cough* Yahoo *cough*) balk at this setting being
+         # present in the initial handshake since it's not defined in the original
+@@ -247,7 +277,6 @@ class HTTP2Connection(ConnectionInterface):
+         ]
+ 
+         self._h2_state.send_headers(stream_id, headers, end_stream=end_stream)
+-        self._h2_state.increment_flow_control_window(2**24, stream_id=stream_id)
+         self._write_outgoing_data(request)
+ 
+     def _send_request_body(self, request: Request, stream_id: int) -> None:
+@@ -268,12 +297,28 @@ class HTTP2Connection(ConnectionInterface):
+         """
+         Send a single chunk of data in one or more data frames.
+         """
+-        while data:
+-            max_flow = self._wait_for_outgoing_flow(request, stream_id)
+-            chunk_size = min(len(data), max_flow)
+-            chunk, data = data[:chunk_size], data[chunk_size:]
+-            self._h2_state.send_data(stream_id, chunk)
+-            self._write_outgoing_data(request)
++        with memoryview(data) as view:
++            offset = 0
++            total = len(view)
++            while offset < total:
++                self._wait_for_outgoing_flow(request, stream_id)
++                local_flow: int = self._h2_state.local_flow_control_window(
++                    stream_id
++                )
++                max_frame_size: int = self._h2_state.max_outbound_frame_size
++                budget = min(total - offset, local_flow, self.READ_NUM_BYTES)
++                if budget <= 0:
++                    continue
++                sent = 0
++                while sent < budget:
++                    frame_size = min(budget - sent, max_frame_size)
++                    self._h2_state.send_data(
++                        stream_id,
++                        view[offset : offset + frame_size].tobytes(),
++                    )
++                    offset += frame_size
++                    sent += frame_size
++                self._write_outgoing_data(request)
+ 
+     def _send_end_stream(self, request: Request, stream_id: int) -> None:
+         """
+@@ -332,60 +377,189 @@ class HTTP2Connection(ConnectionInterface):
+ 
+         Will read more data from the network if required.
+         """
+-        while not self._events.get(stream_id):
++        while True:
++            with self._read_coord_lock:
++                stream_events = self._events.get(stream_id)
++                if stream_events:
++                    event = stream_events.pop(0)
++                    break
+             self._receive_events(request, stream_id)
+-        event = self._events[stream_id].pop(0)
+         if isinstance(event, h2.events.StreamReset):
+             raise RemoteProtocolError(event)
+         return event
+ 
++    def _check_connection_terminated(self, stream_id: int | None) -> None:
++        if self._connection_terminated is not None:
++            last_stream_id = self._connection_terminated.last_stream_id
++            if stream_id and last_stream_id and stream_id > last_stream_id:
++                self._request_count -= 1
++                raise ConnectionNotAvailable()
++            raise RemoteProtocolError(self._connection_terminated)
++
++    def _remove_waiter(self, stream_id: int | None, waiter: Event) -> None:
++        if stream_id is None:
++            if waiter in self._flow_waiters:
++                self._flow_waiters.remove(waiter)
++        else:
++            waiters = self._stream_waiters.get(stream_id)
++            if waiters is not None:
++                if waiter in waiters:
++                    waiters.remove(waiter)
++                if not waiters:
++                    del self._stream_waiters[stream_id]
++
++    def _wake_stream(self, stream_id: int) -> None:
++        for waiter in self._stream_waiters.pop(stream_id, ()):
++            waiter.set()
++
++    def _wake_flow_waiters(self) -> None:
++        waiters = self._flow_waiters
++        self._flow_waiters = []
++        for waiter in waiters:
++            waiter.set()
++
++    def _wake_all_waiters(self) -> None:
++        for sid in list(self._stream_waiters):
++            self._wake_stream(sid)
++        self._wake_flow_waiters()
++
++    def _promote_one_waiter(self) -> None:
++        if self._stream_waiters:
++            sid = next(iter(self._stream_waiters))
++            waiters = self._stream_waiters[sid]
++            waiter = waiters.pop(0)
++            if not waiters:
++                del self._stream_waiters[sid]
++            waiter.set()
++        elif self._flow_waiters:
++            self._flow_waiters.pop(0).set()
++
+     def _receive_events(
+         self, request: Request, stream_id: int | None = None
+     ) -> None:
+         """
+         Read some data from the network until we see one or more events
+-        for a given stream ID.
++        for a given stream ID (or flow-control update when stream_id is None).
+         """
+-        with self._read_lock:
+-            if self._connection_terminated is not None:
+-                last_stream_id = self._connection_terminated.last_stream_id
+-                if stream_id and last_stream_id and stream_id > last_stream_id:
+-                    self._request_count -= 1
+-                    raise ConnectionNotAvailable()
+-                raise RemoteProtocolError(self._connection_terminated)
+-
+-            # This conditional is a bit icky. We don't want to block reading if we've
+-            # actually got an event to return for a given stream. We need to do that
+-            # check *within* the atomic read lock. Though it also need to be optional,
+-            # because when we call it from `_wait_for_outgoing_flow` we *do* want to
+-            # block until we've available flow control, event when we have events
+-            # pending for the stream ID we're attempting to send on.
+-            if stream_id is None or not self._events.get(stream_id):
+-                events = self._read_incoming_data(request)
+-                for event in events:
+-                    if isinstance(event, h2.events.RemoteSettingsChanged):
+-                        with Trace(
+-                            "receive_remote_settings", logger, request
+-                        ) as trace:
+-                            self._receive_remote_settings_change(event)
+-                            trace.return_value = event
+-
+-                    elif isinstance(
+-                        event,
+-                        (
+-                            h2.events.ResponseReceived,
+-                            h2.events.DataReceived,
+-                            h2.events.StreamEnded,
+-                            h2.events.StreamReset,
+-                        ),
+-                    ):
+-                        if event.stream_id in self._events:
+-                            self._events[event.stream_id].append(event)
++        timeouts = request.extensions.get("timeout", {})
++        read_timeout = timeouts.get("read", None)
++        with self._read_coord_lock:
++            initial_flow_epoch = self._flow_epoch
+ 
+-                    elif isinstance(event, h2.events.ConnectionTerminated):
+-                        self._connection_terminated = event
++        while True:
++            waiter: Event | None = None
++            with self._read_coord_lock:
++                if stream_id is not None and self._events.get(stream_id):
++                    return
++                self._check_connection_terminated(stream_id)
++                if self._read_exception is not None:
++                    raise self._read_exception
++                if stream_id is None and self._flow_epoch != initial_flow_epoch:
++                    return
++                if not self._reader_active:
++                    self._reader_active = True
++                else:
++                    waiter = Event()
++                    if stream_id is None:
++                        self._flow_waiters.append(waiter)
++                    else:
++                        self._stream_waiters.setdefault(stream_id, []).append(
++                            waiter
++                        )
++
++            if waiter is not None:
++                try:
++                    waiter.wait(timeout=read_timeout)
++                except PoolTimeout:
++                    with self._read_coord_lock:
++                        self._remove_waiter(stream_id, waiter)
++                        if not self._reader_active:
++                            self._promote_one_waiter()
++                    raise ReadTimeout("Timed out waiting for HTTP/2 event") from None
++                except BaseException:
++                    with self._read_coord_lock:
++                        self._remove_waiter(stream_id, waiter)
++                        if not self._reader_active:
++                            self._promote_one_waiter()
++                    raise
++                continue
++
++            pending_stream_events: list[
++                tuple[
++                    int,
++                    h2.events.ResponseReceived
++                    | h2.events.DataReceived
++                    | h2.events.StreamEnded
++                    | h2.events.StreamReset,
++                ]
++            ] = []
++            pending_terminated: h2.events.ConnectionTerminated | None = None
++            woke_flow = False
++            read_completed = False
++            try:
++                with self._read_lock:
++                    with self._read_coord_lock:
++                        already_has_event = stream_id is not None and bool(
++                            self._events.get(stream_id)
++                        )
++                    if not already_has_event:
++                        events = self._read_incoming_data(request)
++                        for event in events:
++                            if isinstance(event, h2.events.RemoteSettingsChanged):
++                                with Trace(
++                                    "receive_remote_settings", logger, request
++                                ) as trace:
++                                    self._receive_remote_settings_change(event)
++                                    trace.return_value = event
++                                woke_flow = True
++
++                            elif isinstance(event, h2.events.WindowUpdated):
++                                woke_flow = True
++
++                            elif isinstance(
++                                event,
++                                (
++                                    h2.events.ResponseReceived,
++                                    h2.events.DataReceived,
++                                    h2.events.StreamEnded,
++                                    h2.events.StreamReset,
++                                ),
++                            ):
++                                pending_stream_events.append(
++                                    (event.stream_id, event)
++                                )
++                                if isinstance(event, h2.events.StreamReset):
++                                    woke_flow = True
++
++                            elif isinstance(event, h2.events.ConnectionTerminated):
++                                pending_terminated = event
++                        read_completed = True
++            finally:
++                with self._read_coord_lock:
++                    woke_streams: set[int] = set()
++                    for sid, ev in pending_stream_events:
++                        stream_queue = self._events.get(sid)
++                        if stream_queue is not None:
++                            stream_queue.append(ev)
++                            woke_streams.add(sid)
++                    if pending_terminated is not None:
++                        self._connection_terminated = pending_terminated
++                    self._reader_active = False
++                    if (
++                        self._connection_terminated is not None
++                        or self._read_exception is not None
++                    ):
++                        self._wake_all_waiters()
++                    else:
++                        for sid in woke_streams:
++                            self._wake_stream(sid)
++                        if read_completed and woke_flow:
++                            self._flow_epoch += 1
++                            self._wake_flow_waiters()
++                        self._promote_one_waiter()
+ 
+-        self._write_outgoing_data(request)
++            self._write_outgoing_data(request)
++            return
+ 
+     def _receive_remote_settings_change(
+         self, event: h2.events.RemoteSettingsChanged
+@@ -408,7 +582,9 @@ class HTTP2Connection(ConnectionInterface):
+ 
+     def _response_closed(self, stream_id: int) -> None:
+         self._max_streams_semaphore.release()
+-        del self._events[stream_id]
++        with self._read_coord_lock:
++            del self._events[stream_id]
++            self._wake_stream(stream_id)
+         with self._state_lock:
+             if self._connection_terminated and not self._events:
+                 self.close()
+@@ -462,12 +638,17 @@ class HTTP2Connection(ConnectionInterface):
+         timeouts = request.extensions.get("timeout", {})
+         timeout = timeouts.get("write", None)
+ 
+-        with self._write_lock:
+-            data_to_send = self._h2_state.data_to_send()
++        if self._write_exception is not None:
++            raise self._write_exception  # pragma: nocover
+ 
++        with self._write_lock:
+             if self._write_exception is not None:
+                 raise self._write_exception  # pragma: nocover
+ 
++            data_to_send = self._h2_state.data_to_send()
++            if not data_to_send:
++                return
++
+             try:
+                 self._network_stream.write(data_to_send, timeout)
+             except Exception as exc:  # pragma: nocover
+@@ -485,6 +666,12 @@ class HTTP2Connection(ConnectionInterface):
+ 
+     # Flow control...
+ 
++    def _check_stream_reset(self, stream_id: int) -> None:
++        with self._read_coord_lock:
++            for event in self._events.get(stream_id, ()):
++                if isinstance(event, h2.events.StreamReset):
++                    raise RemoteProtocolError(event)
++
+     def _wait_for_outgoing_flow(self, request: Request, stream_id: int) -> int:
+         """
+         Returns the maximum allowable outgoing flow for a given stream.
+@@ -493,11 +680,13 @@ class HTTP2Connection(ConnectionInterface):
+         WindowUpdated frames have increased the flow rate.
+         https://tools.ietf.org/html/rfc7540#section-6.9
+         """
++        self._check_stream_reset(stream_id)
+         local_flow: int = self._h2_state.local_flow_control_window(stream_id)
+         max_frame_size: int = self._h2_state.max_outbound_frame_size
+         flow = min(local_flow, max_frame_size)
+         while flow == 0:
+             self._receive_events(request)
++            self._check_stream_reset(stream_id)
+             local_flow = self._h2_state.local_flow_control_window(stream_id)
+             max_frame_size = self._h2_state.max_outbound_frame_size
+             flow = min(local_flow, max_frame_size)

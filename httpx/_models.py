@@ -4,11 +4,13 @@ import codecs
 import contextlib
 import datetime
 import email.message
+import ipaddress
 import json as jsonlib
 import typing
+import urllib.parse
 import urllib.request
 from collections.abc import Mapping
-from http.cookiejar import Cookie, CookieJar
+from http.cookiejar import Cookie, CookieJar, DefaultCookiePolicy
 
 from ._content import ByteStream, UnattachedStream, encode_request, encode_response
 from ._decoders import (
@@ -47,7 +49,7 @@ from ._types import (
     SyncByteStream,
 )
 from ._urls import URL
-from ._utils import to_bytes_or_str, to_str
+from ._utils import canonical_host, to_bytes_or_str, to_str
 
 if typing.TYPE_CHECKING:
     import anyio  # pragma: no cover
@@ -99,7 +101,8 @@ async def _aclosing_iter(
     finally:
         aclose = getattr(iterator, "aclose", None)
         if aclose is not None:
-            await aclose()
+            with _shield_cancellation():
+                await aclose()
 
 
 def _is_known_encoding(encoding: str) -> bool:
@@ -712,8 +715,13 @@ class Request:
         """
         if not hasattr(self, "_content"):
             assert isinstance(self.stream, typing.Iterable)
-            self._content = b"".join(self.stream)
-            if not isinstance(self.stream, ByteStream):
+            stream = self.stream
+            try:
+                self._content = b"".join(stream)
+            finally:
+                if isinstance(stream, SyncByteStream):
+                    stream.close()
+            if not isinstance(stream, ByteStream):
                 # If a streaming request has been read entirely into memory, then
                 # we can replace the stream with a raw bytes implementation,
                 # to ensure that any non-replayable streams can still be used.
@@ -726,8 +734,16 @@ class Request:
         """
         if not hasattr(self, "_content"):
             assert isinstance(self.stream, typing.AsyncIterable)
-            self._content = b"".join([part async for part in self.stream])
-            if not isinstance(self.stream, ByteStream):
+            stream = self.stream
+            try:
+                self._content = b"".join([part async for part in stream])
+            finally:
+                if isinstance(stream, AsyncByteStream) and not isinstance(
+                    stream, ByteStream
+                ):
+                    with _shield_cancellation():
+                        await stream.aclose()
+            if not isinstance(stream, ByteStream):
                 # If a streaming request has been read entirely into memory, then
                 # we can replace the stream with a raw bytes implementation,
                 # to ensure that any non-replayable streams can still be used.
@@ -1172,7 +1188,8 @@ class Response:
                     self.close()
                 self._content = chunks[0] if len(chunks) == 1 else b"".join(chunks)
             else:
-                self._content = b"".join(self.iter_bytes())
+                with _closing_iter(self.iter_bytes()) as byte_stream:
+                    self._content = b"".join(byte_stream)
         return self._content
 
     def iter_bytes(self, chunk_size: int | None = None) -> typing.Iterator[bytes]:
@@ -1356,7 +1373,8 @@ class Response:
                     await self.aclose()
                 self._content = chunks[0] if len(chunks) == 1 else b"".join(chunks)
             else:
-                self._content = b"".join([part async for part in self.aiter_bytes()])
+                async with _aclosing_iter(self.aiter_bytes()) as byte_stream:
+                    self._content = b"".join([part async for part in byte_stream])
         return self._content
 
     async def aiter_bytes(
@@ -1511,6 +1529,112 @@ class Response:
                     await self.stream.aclose()
 
 
+def _normalize_cookie_host(host: str) -> str:
+    normalized = host.lower().lstrip(".")
+    if normalized.endswith(".local") and "." not in normalized[:-6]:
+        normalized = normalized[:-6]
+    if normalized.startswith("[") and normalized.endswith("]"):
+        normalized = normalized[1:-1]
+    return normalized
+
+
+def _parse_cookie_ip(
+    host: str,
+) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    try:
+        return ipaddress.ip_address(host)
+    except ValueError:
+        return None
+
+
+def _request_cookie_host(request: urllib.request.Request) -> str:
+    hostname = urllib.parse.urlsplit(request.get_full_url()).hostname
+    return _normalize_cookie_host(hostname or request.host)
+
+
+class _StrictCookiePolicy(DefaultCookiePolicy):
+    """
+    Hardened cookie policy enforcing host-only isolation, exact IP literal
+    matching, and RFC 6265bis `__Secure-` / `__Host-` cookie prefixes.
+    """
+
+    def return_ok_domain(self, cookie: Cookie, request: urllib.request.Request) -> bool:
+        ok = super().return_ok_domain(cookie, request)
+        if not ok or cookie.domain == "":
+            return ok
+        req_host = _request_cookie_host(request)
+        cookie_domain = _normalize_cookie_host(cookie.domain)
+        req_ip = _parse_cookie_ip(req_host)
+        cookie_ip = _parse_cookie_ip(cookie_domain)
+        if req_ip is not None or cookie_ip is not None:
+            return req_ip == cookie_ip
+        if not cookie.domain_specified:
+            return cookie_domain == req_host
+        return True
+
+    def set_ok_domain(self, cookie: Cookie, request: urllib.request.Request) -> bool:
+        ok = super().set_ok_domain(cookie, request)
+        if ok and cookie.domain_specified:
+            req_ip = _parse_cookie_ip(_request_cookie_host(request))
+            cookie_ip = _parse_cookie_ip(_normalize_cookie_host(cookie.domain))
+            if req_ip is not None or cookie_ip is not None:
+                return req_ip == cookie_ip
+        return ok
+
+    def set_ok(self, cookie: Cookie, request: urllib.request.Request) -> bool:
+        if not super().set_ok(cookie, request):
+            return False
+        lower_name = cookie.name.lower()
+        if lower_name.startswith("__secure-"):
+            return request.type == "https" and bool(cookie.secure)
+        if lower_name.startswith("__host-"):
+            return (
+                request.type == "https"
+                and bool(cookie.secure)
+                and not cookie.domain_specified
+                and cookie.path_specified
+                and cookie.path == "/"
+            )
+        return True
+
+
+def _scope_cookies_for_url(
+    cookies: CookieTypes | None, url: URL | str
+) -> CookieTypes | None:
+    if not cookies or not isinstance(cookies, (dict, list)):
+        return cookies
+    parsed_url = url if isinstance(url, URL) else URL(url)
+    host = canonical_host(parsed_url.raw_host).decode("ascii")
+    host = f"[{host}]" if ":" in host else host
+    domain = "" if not host else (host if "." in host else f"{host}.local")
+    secure = parsed_url.scheme == "https"
+    scoped = Cookies()
+    items = cookies.items() if isinstance(cookies, dict) else cookies
+    for name, value in items:
+        scoped.jar.set_cookie(
+            Cookie(
+                version=0,
+                name=name,
+                value=value,
+                port=None,
+                port_specified=False,
+                domain=domain,
+                domain_specified=False,
+                domain_initial_dot=False,
+                path="/",
+                path_specified=True,
+                secure=secure,
+                expires=None,
+                discard=True,
+                comment=None,
+                comment_url=None,
+                rest={"HttpOnly": ""},
+                rfc2109=False,
+            )
+        )
+    return scoped
+
+
 class Cookies(typing.MutableMapping[str, str]):
     """
     HTTP Cookies, as a mutable mapping.
@@ -1518,16 +1642,19 @@ class Cookies(typing.MutableMapping[str, str]):
 
     def __init__(self, cookies: CookieTypes | None = None) -> None:
         if cookies is None or isinstance(cookies, dict):
-            self.jar = CookieJar()
+            self.jar = CookieJar(policy=_StrictCookiePolicy())
             if isinstance(cookies, dict):
                 for key, value in cookies.items():
                     self.set(key, value)
         elif isinstance(cookies, list):
-            self.jar = CookieJar()
+            self.jar = CookieJar(policy=_StrictCookiePolicy())
             for key, value in cookies:
                 self.set(key, value)
         elif isinstance(cookies, Cookies):
-            self.jar = CookieJar()
+            policy = getattr(cookies.jar, "_policy", None)
+            self.jar = CookieJar(
+                policy=policy if policy is not None else _StrictCookiePolicy()
+            )
             for cookie in cookies.jar:
                 self.jar.set_cookie(cookie)
         else:
@@ -1699,8 +1826,16 @@ class Cookies(typing.MutableMapping[str, str]):
         """
 
         def __init__(self, request: Request) -> None:
+            compat_url = request.url
+            if compat_url.userinfo:
+                compat_url = compat_url.copy_with(userinfo=None)
+            raw_host = compat_url.raw_host
+            if b":" in raw_host:
+                canon_host = canonical_host(raw_host)
+                if canon_host != raw_host:
+                    compat_url = compat_url.copy_with(host=canon_host.decode("ascii"))
             super().__init__(
-                url=str(request.url),
+                url=str(compat_url),
                 headers=dict(request.headers),
                 method=request.method,
             )

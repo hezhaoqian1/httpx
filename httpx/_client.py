@@ -29,8 +29,15 @@ from ._exceptions import (
 )
 from ._models import Cookies, Headers, Request, Response, _shield_cancellation
 from ._status_codes import codes
+from ._transports.asgi import ASGITransport
 from ._transports.base import AsyncBaseTransport, BaseTransport
-from ._transports.default import AsyncHTTPTransport, HTTPTransport
+from ._transports.default import (
+    AsyncHTTPTransport,
+    HTTPTransport,
+    _aclose_request_stream_on_error,
+    _close_request_stream_on_error,
+)
+from ._transports.wsgi import WSGITransport
 from ._types import (
     AsyncByteStream,
     AuthTypes,
@@ -1056,11 +1063,11 @@ class Client(BaseClient):
             with request_context(request=request):
                 response = transport.handle_request(request)
         except BaseException:
-            if (
-                isinstance(request.stream, IteratorByteStream)
-                and request.stream._is_stream_consumed
+            if getattr(transport.handle_request, "__func__", None) not in (
+                HTTPTransport.handle_request,
+                WSGITransport.handle_request,
             ):
-                request.stream.close()
+                _close_request_stream_on_error(request.stream)
             raise
 
         assert isinstance(response.stream, SyncByteStream)
@@ -1070,6 +1077,12 @@ class Client(BaseClient):
             response.stream, response=response, start=start
         )
         try:
+            if (
+                isinstance(request.stream, IteratorByteStream)
+                and request.stream._is_stream_consumed
+                and request.stream._is_generator
+            ):
+                request.stream.close()
             self.cookies.extract_cookies(response)
             response.default_encoding = self._default_encoding
 
@@ -1769,7 +1782,8 @@ class AsyncClient(BaseClient):
                 response = None
         finally:
             try:
-                await auth_flow.aclose()
+                with _shield_cancellation():
+                    await auth_flow.aclose()
             except BaseException:
                 if response is not None:
                     await response.aclose()
@@ -1833,12 +1847,11 @@ class AsyncClient(BaseClient):
             with request_context(request=request):
                 response = await transport.handle_async_request(request)
         except BaseException:
-            if (
-                isinstance(request.stream, AsyncIteratorByteStream)
-                and request.stream._is_stream_consumed
+            if getattr(transport.handle_async_request, "__func__", None) not in (
+                AsyncHTTPTransport.handle_async_request,
+                ASGITransport.handle_async_request,
             ):
-                with _shield_cancellation():
-                    await request.stream.aclose()
+                await _aclose_request_stream_on_error(request.stream)
             raise
 
         assert isinstance(response.stream, AsyncByteStream)
@@ -1847,6 +1860,13 @@ class AsyncClient(BaseClient):
             response.stream, response=response, start=start
         )
         try:
+            if (
+                isinstance(request.stream, AsyncIteratorByteStream)
+                and request.stream._is_stream_consumed
+                and request.stream._is_generator
+            ):
+                with _shield_cancellation():
+                    await request.stream.aclose()
             self.cookies.extract_cookies(response)
             response.default_encoding = self._default_encoding
 

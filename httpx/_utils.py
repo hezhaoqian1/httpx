@@ -3,9 +3,11 @@ from __future__ import annotations
 import ipaddress
 import os
 import re
+import stat
 import typing
 from urllib.request import getproxies
 
+from ._exceptions import InvalidURL
 from ._types import PrimitiveData
 
 if typing.TYPE_CHECKING:  # pragma: no cover
@@ -65,21 +67,33 @@ def get_environment_proxies() -> dict[str, str | None]:
             # NO_PROXY can include domains, IPv6, IPv4 addresses and "localhost"
             #   NO_PROXY=example.com,::1,localhost,192.168.0.0/16
             if "://" in hostname:
-                mounts[hostname] = None
+                mount_key = hostname
             elif hostname.startswith("["):
-                mounts[f"all://{hostname}"] = None
+                mount_key = f"all://{hostname}"
             elif is_ipv4_hostname(hostname):
-                mounts[f"all://{hostname}"] = None
+                mount_key = f"all://{hostname}"
             elif is_ipv6_hostname(hostname):
                 if "/" in hostname:
                     ip, prefix = hostname.split("/", 1)
-                    mounts[f"all://[{ip}]/{prefix}"] = None
+                    mount_key = f"all://[{ip}]/{prefix}"
                 else:
-                    mounts[f"all://[{hostname}]"] = None
+                    mount_key = f"all://[{hostname}]"
             elif _is_localhost_hostname(hostname):
-                mounts[f"all://{hostname.lower()}"] = None
+                mount_key = f"all://{hostname.lower()}"
             else:
-                mounts[f"all://*{hostname}"] = None
+                mount_key = (
+                    f"all://{hostname}"
+                    if hostname.startswith("*")
+                    else f"all://*{hostname}"
+                )
+            try:
+                pattern = URLPattern(mount_key)
+            except (ValueError, InvalidURL):
+                continue
+            if not (
+                "/" in hostname and "://" not in hostname and pattern._ip is not None
+            ):
+                mounts[mount_key] = None
 
     return mounts
 
@@ -100,7 +114,7 @@ def unquote(value: str) -> str:
     return value[1:-1] if len(value) >= 2 and value[0] == value[-1] == '"' else value
 
 
-def peek_filelike_length(stream: typing.Any) -> int | None:
+def peek_filelike_length(stream: typing.Any, *, from_start: bool = False) -> int | None:
     """
     Given a file-like stream object, return its length in number of bytes
     without reading it into memory.
@@ -108,21 +122,23 @@ def peek_filelike_length(stream: typing.Any) -> int | None:
     try:
         # Is it an actual file?
         fd = stream.fileno()
-        # Yup, seems to be an actual file.
-        length = os.fstat(fd).st_size
+        st = os.fstat(fd)
     except (AttributeError, OSError):
-        # No... Maybe it's something that supports random access, like `io.BytesIO`?
-        try:
-            # Assuming so, go to end of stream to figure out its length,
-            # then put it back in place.
-            offset = stream.tell()
-            length = stream.seek(0, os.SEEK_END)
-            stream.seek(offset)
-        except (AttributeError, OSError):
-            # Not even that? Sorry, we're doomed...
+        pass
+    else:
+        if not stat.S_ISREG(st.st_mode):
             return None
 
-    return length
+    try:
+        # Go to end of stream to figure out its length, then restore position.
+        offset: int = stream.tell()
+        stream.seek(0, os.SEEK_END)
+        length: int = stream.tell()
+        stream.seek(offset)
+    except (AttributeError, OSError):
+        # Not seekable? Sorry, we're doomed...
+        return None
+    return length if from_start else max(length - offset, 0)
 
 
 class URLPattern:
@@ -177,33 +193,54 @@ class URLPattern:
                 f'Instead of "{pattern}", use "{pattern}://"'
             )
 
-        url = URL(pattern)
+        wildcard_prefix = ""
+        parse_pattern = pattern
+        if "://" in pattern:
+            scheme_part, rest = pattern.split("://", 1)
+            if rest.startswith("*.") and len(rest) > 2 and rest[2] not in ":/?#*":
+                wildcard_prefix = "*."
+                parse_pattern = f"{scheme_part}://{rest[2:]}"
+            elif rest.startswith("*") and len(rest) > 1 and rest[1] not in ":/?#*":
+                wildcard_prefix = "*"
+                parse_pattern = f"{scheme_part}://{rest[1:]}"
+
+        url = URL(parse_pattern)
+        raw_host = url.raw_host.decode("ascii").lower()
+        raw_host = (
+            raw_host[:-1] if len(raw_host) > 1 and raw_host.endswith(".") else raw_host
+        )
         self.pattern = pattern
         self.scheme = "" if url.scheme == "all" else url.scheme
-        self.host = "" if url.host == "*" else url.host
+        self.host = (
+            "" if not raw_host or raw_host == "*" else f"{wildcard_prefix}{raw_host}"
+        )
         self.port = url.port
-        if self.port is None and url.scheme in _DEFAULT_PORTS and "://" in pattern:
-            self.port = URL(f"all://{pattern.split('://', 1)[1]}").port
+        if (
+            self.port is None
+            and url.scheme in _DEFAULT_PORTS
+            and "://" in parse_pattern
+        ):
+            self.port = URL(f"all://{parse_pattern.split('://', 1)[1]}").port
         self._ip: ipaddress.IPv4Address | ipaddress.IPv6Address | None = None
         self._network: ipaddress.IPv4Network | ipaddress.IPv6Network | None = None
         self.host_regex: typing.Pattern[str] | None = None
 
-        if not url.host or url.host == "*":
+        if not raw_host or raw_host == "*":
             pass
-        elif url.host.startswith("*."):
+        elif wildcard_prefix == "*.":
             # *.example.com should match "www.example.com", but not "example.com"
-            domain = re.escape(url.host[2:])
+            domain = re.escape(raw_host)
             self.host_regex = re.compile(f"^.+\\.{domain}$")
-        elif url.host.startswith("*"):
+        elif wildcard_prefix == "*":
             # *example.com should match "www.example.com" and "example.com"
-            domain = re.escape(url.host[1:])
+            domain = re.escape(raw_host)
             self.host_regex = re.compile(f"^(.+\\.)?{domain}$")
         else:
             try:
-                ip = ipaddress.ip_address(url.host)
+                ip = ipaddress.ip_address(raw_host)
             except ValueError:
                 # example.com should match "example.com" but not "www.example.com"
-                domain = re.escape(url.host)
+                domain = re.escape(raw_host)
                 self.host_regex = re.compile(f"^{domain}$")
             else:
                 if (
@@ -213,7 +250,7 @@ class URLPattern:
                     and url.path[1:].isdigit()
                 ):
                     self._network = ipaddress.ip_network(
-                        f"{url.host}{url.path}", strict=False
+                        f"{raw_host}{url.path}", strict=False
                     )
                 else:
                     self._ip = ip
@@ -226,17 +263,29 @@ class URLPattern:
                 other_ip = ipaddress.ip_address(other.host)
             except ValueError:
                 return False
+            if (
+                isinstance(other_ip, ipaddress.IPv6Address)
+                and other_ip.ipv4_mapped is not None
+                and (
+                    (self._network is not None and self._network.version == 4)
+                    or (self._ip is not None and self._ip.version == 4)
+                )
+            ):
+                other_ip = other_ip.ipv4_mapped
             if self._network is not None:
                 if other_ip not in self._network:
                     return False
             elif other_ip != self._ip:
                 return False
-        elif (
-            self.host
-            and self.host_regex is not None
-            and not self.host_regex.match(other.host)
-        ):
-            return False
+        elif self.host and self.host_regex is not None:
+            other_host = other.raw_host.decode("ascii").lower()
+            other_host = (
+                other_host[:-1]
+                if len(other_host) > 1 and other_host.endswith(".")
+                else other_host
+            )
+            if not self.host_regex.match(other_host):
+                return False
         if self.port is not None:
             other_port = (
                 other.port

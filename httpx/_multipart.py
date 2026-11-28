@@ -198,7 +198,7 @@ class FileField:
         if isinstance(self.file, (str, bytes)):
             return len(headers) + len(to_bytes(self.file))
 
-        file_length = peek_filelike_length(self.file)
+        file_length = peek_filelike_length(self.file, from_start=True)
 
         # If we can't determine the filesize without reading it into memory,
         # then return `None` here, to indicate an unknown file length.
@@ -232,7 +232,7 @@ class FileField:
         if hasattr(self.file, "seek"):
             try:
                 self.file.seek(0)
-            except io.UnsupportedOperation:
+            except OSError:
                 pass
 
         chunk = self.file.read(self.CHUNK_SIZE)

@@ -38,7 +38,12 @@ if typing.TYPE_CHECKING:
     import httpx  # pragma: no cover
 
 from .._config import DEFAULT_LIMITS, Limits, Proxy, create_ssl_context
-from .._content import AsyncIteratorByteStream, IteratorByteStream
+from .._content import (
+    AsyncIteratorByteStream,
+    ByteStream,
+    IteratorByteStream,
+    UnattachedStream,
+)
 from .._exceptions import (
     ConnectError,
     ConnectTimeout,
@@ -137,6 +142,24 @@ def map_httpcore_exceptions() -> _MapHttpcoreExceptions:
     return _MAP_HTTPCORE_EXCEPTIONS
 
 
+def _close_request_stream_on_error(stream: SyncByteStream) -> None:
+    if isinstance(stream, IteratorByteStream):
+        if stream._is_stream_consumed:
+            stream.close()
+    elif not isinstance(stream, (ByteStream, UnattachedStream)):
+        stream.close()
+
+
+async def _aclose_request_stream_on_error(stream: AsyncByteStream) -> None:
+    if isinstance(stream, AsyncIteratorByteStream):
+        if stream._is_stream_consumed:
+            with _shield_cancellation():
+                await stream.aclose()
+    elif not isinstance(stream, (ByteStream, UnattachedStream)):
+        with _shield_cancellation():
+            await stream.aclose()
+
+
 class ResponseStream(SyncByteStream):
     def __init__(self, httpcore_stream: typing.Iterable[bytes]) -> None:
         self._httpcore_stream = httpcore_stream
@@ -175,6 +198,7 @@ class HTTPTransport(BaseTransport):
         proxy = Proxy(url=proxy) if isinstance(proxy, (str, URL)) else proxy
         ssl_context = create_ssl_context(verify=verify, cert=cert, trust_env=trust_env)
 
+        self._proxy_port: int | None = proxy.url.port if proxy is not None else None
         if proxy is None:
             self._pool = httpcore.ConnectionPool(
                 ssl_context=ssl_context,
@@ -256,27 +280,27 @@ class HTTPTransport(BaseTransport):
     ) -> Response:
         assert isinstance(request.stream, SyncByteStream)
 
-        req = self._httpcore_request(
-            method=request.method,
-            url=self._httpcore_url(
-                scheme=request.url.raw_scheme,
-                host=request.url.raw_host,
-                port=request.url.port,
-                target=request.url.raw_path,
-            ),
-            headers=request.headers.raw,
-            content=request.stream,
-            extensions=request.extensions,
-        )
         try:
+            if request.url.port is not None and not (0 <= request.url.port <= 65535):
+                raise ConnectError(f"Invalid port: {request.url.port}")
+            if self._proxy_port is not None and not (0 <= self._proxy_port <= 65535):
+                raise ConnectError(f"Invalid proxy port: {self._proxy_port}")
+            req = self._httpcore_request(
+                method=request.method,
+                url=self._httpcore_url(
+                    scheme=request.url.raw_scheme,
+                    host=request.url.raw_host,
+                    port=request.url.port,
+                    target=request.url.raw_path,
+                ),
+                headers=request.headers.raw,
+                content=request.stream,
+                extensions=request.extensions,
+            )
             with _MAP_HTTPCORE_EXCEPTIONS:
                 resp = self._pool.handle_request(req)
         except BaseException as exc:
-            if (
-                isinstance(request.stream, IteratorByteStream)
-                and request.stream._is_stream_consumed
-            ):
-                request.stream.close()
+            _close_request_stream_on_error(request.stream)
             if type(exc) is UnicodeError:
                 raise ConnectError(str(exc)) from exc
             raise
@@ -334,6 +358,7 @@ class AsyncHTTPTransport(AsyncBaseTransport):
         proxy = Proxy(url=proxy) if isinstance(proxy, (str, URL)) else proxy
         ssl_context = create_ssl_context(verify=verify, cert=cert, trust_env=trust_env)
         self._uds = uds if proxy is None else None
+        self._proxy_port: int | None = proxy.url.port if proxy is not None else None
 
         if proxy is None:
             self._pool = httpcore.AsyncConnectionPool(
@@ -426,28 +451,27 @@ class AsyncHTTPTransport(AsyncBaseTransport):
     ) -> Response:
         assert isinstance(request.stream, AsyncByteStream)
 
-        req = self._httpcore_request(
-            method=request.method,
-            url=self._httpcore_url(
-                scheme=request.url.raw_scheme,
-                host=request.url.raw_host,
-                port=request.url.port,
-                target=request.url.raw_path,
-            ),
-            headers=request.headers.raw,
-            content=request.stream,
-            extensions=request.extensions,
-        )
         try:
+            if request.url.port is not None and not (0 <= request.url.port <= 65535):
+                raise ConnectError(f"Invalid port: {request.url.port}")
+            if self._proxy_port is not None and not (0 <= self._proxy_port <= 65535):
+                raise ConnectError(f"Invalid proxy port: {self._proxy_port}")
+            req = self._httpcore_request(
+                method=request.method,
+                url=self._httpcore_url(
+                    scheme=request.url.raw_scheme,
+                    host=request.url.raw_host,
+                    port=request.url.port,
+                    target=request.url.raw_path,
+                ),
+                headers=request.headers.raw,
+                content=request.stream,
+                extensions=request.extensions,
+            )
             with _MAP_HTTPCORE_EXCEPTIONS:
                 resp = await self._pool.handle_async_request(req)
         except BaseException as exc:
-            if (
-                isinstance(request.stream, AsyncIteratorByteStream)
-                and request.stream._is_stream_consumed
-            ):
-                with _shield_cancellation():
-                    await request.stream.aclose()
+            await _aclose_request_stream_on_error(request.stream)
             if type(exc) is UnicodeError:
                 raise ConnectError(str(exc)) from exc
             if (

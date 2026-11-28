@@ -5,8 +5,10 @@ import warnings
 from json import dumps as json_dumps
 from typing import (
     Any,
+    AsyncGenerator,
     AsyncIterable,
     AsyncIterator,
+    Generator,
     Iterable,
     Iterator,
     Mapping,
@@ -47,8 +49,15 @@ class IteratorByteStream(SyncByteStream):
         self._stream = stream
         self._is_stream_consumed = False
         self._is_generator = inspect.isgenerator(stream)
+        self._iter_gen: Generator[bytes, None, None] | None = None
 
     def __iter__(self) -> Iterator[bytes]:
+        gen = self._iter()
+        if self._is_generator and not self._is_stream_consumed:
+            self._iter_gen = gen
+        return gen
+
+    def _iter(self) -> Generator[bytes, None, None]:
         if self._is_stream_consumed and self._is_generator:
             raise StreamConsumed()
 
@@ -61,11 +70,20 @@ class IteratorByteStream(SyncByteStream):
                 chunk = self._stream.read(self.CHUNK_SIZE)
         else:
             # Otherwise iterate.
-            for part in self._stream:
-                yield part
+            try:
+                for part in self._stream:
+                    yield part
+            finally:
+                self._iter_gen = None
+                if self._is_generator:
+                    self.close()
 
     def close(self) -> None:
         if self._is_generator:
+            iter_gen = self._iter_gen
+            if iter_gen is not None:
+                self._iter_gen = None
+                iter_gen.close()
             close = getattr(self._stream, "close", None)
             if close is not None:
                 close()
@@ -78,8 +96,15 @@ class AsyncIteratorByteStream(AsyncByteStream):
         self._stream = stream
         self._is_stream_consumed = False
         self._is_generator = inspect.isasyncgen(stream)
+        self._aiter_gen: AsyncGenerator[bytes, None] | None = None
 
-    async def __aiter__(self) -> AsyncIterator[bytes]:
+    def __aiter__(self) -> AsyncIterator[bytes]:
+        gen = self._aiter()
+        if self._is_generator and not self._is_stream_consumed:
+            self._aiter_gen = gen
+        return gen
+
+    async def _aiter(self) -> AsyncGenerator[bytes, None]:
         if self._is_stream_consumed and self._is_generator:
             raise StreamConsumed()
 
@@ -92,11 +117,23 @@ class AsyncIteratorByteStream(AsyncByteStream):
                 chunk = await self._stream.aread(self.CHUNK_SIZE)
         else:
             # Otherwise iterate.
-            async for part in self._stream:
-                yield part
+            try:
+                async for part in self._stream:
+                    yield part
+            finally:
+                self._aiter_gen = None
+                if self._is_generator:
+                    from ._models import _shield_cancellation
+
+                    with _shield_cancellation():
+                        await self.aclose()
 
     async def aclose(self) -> None:
         if self._is_generator:
+            aiter_gen = self._aiter_gen
+            if aiter_gen is not None:
+                self._aiter_gen = None
+                await aiter_gen.aclose()
             aclose = getattr(self._stream, "aclose", None)
             if aclose is not None:
                 await aclose()

@@ -5,6 +5,7 @@ import itertools
 import sys
 import typing
 
+from .._content import ByteStream
 from .._models import Request, Response
 from .._types import SyncByteStream
 from .base import BaseTransport
@@ -98,7 +99,11 @@ class WSGITransport(BaseTransport):
         request.read()
         wsgi_input = io.BytesIO(request.content)
 
-        port = request.url.port or {"http": 80, "https": 443}[request.url.scheme]
+        port = (
+            str(request.url.port)
+            if request.url.port is not None
+            else {"http": "80", "https": "443"}.get(request.url.scheme, "80")
+        )
         environ = {
             "wsgi.version": (1, 0),
             "wsgi.url_scheme": request.url.scheme,
@@ -112,15 +117,19 @@ class WSGITransport(BaseTransport):
             "PATH_INFO": request.url.path,
             "QUERY_STRING": request.url.query.decode("ascii"),
             "SERVER_NAME": request.url.host,
-            "SERVER_PORT": str(port),
+            "SERVER_PORT": port,
             "SERVER_PROTOCOL": "HTTP/1.1",
             "REMOTE_ADDR": self.remote_addr,
         }
         for header_key, header_value in request.headers.raw:
-            key = header_key.decode("ascii").upper().replace("-", "_")
+            key = header_key.decode("latin-1").upper().replace("-", "_")
+            value = header_value.decode("latin-1")
             if key not in ("CONTENT_TYPE", "CONTENT_LENGTH"):
                 key = "HTTP_" + key
-            environ[key] = header_value.decode("ascii")
+                if key in environ:
+                    separator = "; " if key == "HTTP_COOKIE" else ", "
+                    value = f"{environ[key]}{separator}{value}"
+            environ[key] = value
 
         seen_status = None
         seen_response_headers = None
@@ -137,9 +146,14 @@ class WSGITransport(BaseTransport):
             seen_exc_info = exc_info
             return lambda _: None
 
-        result = self.app(environ, start_response)
+        try:
+            result = self.app(environ, start_response)
+            stream = WSGIByteStream(result)
+        except Exception:
+            if self.raise_app_exceptions:
+                raise
+            return Response(500)
 
-        stream = WSGIByteStream(result)
         try:
             assert seen_status is not None
             assert seen_response_headers is not None
@@ -148,9 +162,13 @@ class WSGITransport(BaseTransport):
 
             status_code = int(seen_status.split()[0])
             headers = [
-                (key.encode("ascii"), value.encode("ascii"))
+                (key.encode("latin-1"), value.encode("latin-1"))
                 for key, value in seen_response_headers
             ]
+
+            if request.method == "HEAD":
+                stream.close()
+                return Response(status_code, headers=headers, stream=ByteStream(b""))
 
             return Response(status_code, headers=headers, stream=stream)
         except BaseException:

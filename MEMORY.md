@@ -3,12 +3,13 @@
 - **Workspace**: `D:\oss-labs\httpx`
 - **Branch**: `ai-lab/httpx-hardening` (Base: `e347fb5`, HTTPX `0.29.0`)
 - **Python Toolchain**: `venv\Scripts\python.exe` (CPython 3.12.14), `venv\Scripts\pytest.exe`, `venv\Scripts\mypy.exe`, `venv\Scripts\ruff.exe`, `venv\Scripts\coverage.exe`
-- **Heartbeat Task**: `b49efedc-9fc6-4493-991b-722e904626f1/task-2181` (`*/15 * * * *`, `IsDaemon: true`; silent when idle — zero tool calls and no chat recap; update `HOURLY_BRIEF.md` only on commits, milestones, or new decisions)
+- **Heartbeat Task**: `b49efedc-9fc6-4493-991b-722e904626f1/task-2388` (`*/15 * * * *`, `IsDaemon: true`; silent when idle — zero tool calls and no chat recap; update `HOURLY_BRIEF.md` only on commits, milestones, or new decisions)
 
-## Ephemeral Subagent Workflow (Effective 2026-11-28 18:40 +08:00)
+## Ephemeral Subagent & Small-Batch Commit Workflow (Effective 2026-11-28)
+- **Small-Batch Commit Rule (User Directive 22:55, Mandatory)**: Commit EVERY self-contained small slice (1–4 files) immediately once it passes static/test/coverage/review gates — commit frequency MUST stay ahead of change accumulation; NEVER pile up 10+ uncommitted files across a whole round.
 - **Active Pattern**: Do **NOT** reuse the retired persistent subagent sessions below. For each independent task, spawn a fresh one-shot subagent via `invoke_subagent` with `Model="inherit"` and complete self-contained background:
   - **`DeepCoder`**: scoped coding, test, and benchmark implementation (parallelize independent file-disjoint tasks).
-  - **`DeepInvestigator`** (read-only): protocol/perf investigation AND mandatory pre-commit diff review (`VERDICT: APPROVE` before every commit, then fast-forward `git push github ai-lab/httpx-hardening`).
+  - **`DeepInvestigator` / `research` (read-only)**: deep protocol/perf investigation (`DeepInvestigator`) AND mandatory pre-commit diff review (`VERDICT: APPROVE` before every commit, then fast-forward `git push github ai-lab/httpx-hardening`).
 
 ## Retired Persistent Subagents — Final Handover Log (DO NOT revive/dispatch)
 
@@ -51,6 +52,9 @@
 27. `bd96f30` `refactor(typing,urlparse): eliminate bare type-ignores, fix CLI cookies deprecation, and reduce urlparse complexity` (PR-11; `VERDICT: APPROVE`; 0 bare `# type: ignore`; 100% cov; pushed)
 28. `d5ba8cd` `fix(security,parity): strip redirect metadata, canonicalize IPv6 origins, close WSGI/upload streams, align backend errors, and harden decoders` (PR-12; `VERDICT: APPROVE`; `434/434 = 100%` cov; 2,056 passed; pushed)
 29. `35e6d63` `perf(lab): add verified httpcore O(1) pool patch, 6-scenario correctness suite, TLS 1.3 HTTP/2 benchmark, and D3 upstream proposal` (Phase 5; `VERDICT: APPROVE`; `602/602` + `274/274 = 100%`; `2,056 passed, 0 failed` on isolated patched `httpcore` copy; pushed)
+30. `7594b80` `fix(models,decoders): harden RFC 8288 Link parser, gzip/deflate EOF integrity, and x-gzip/unsupported Content-Encoding` (PR-13; `VERDICT: APPROVE`; `190 failed -> 322 passed`, `680/680` + `46/46 = 100%` stmt+branch cov; `2,378 passed, 0 failed`; pushed)
+31. `7755924` `perf(lab): add verified h2/hyperframe lazy-trace & O(1) repr patches and D4/D5 upstream proposals` (`VERDICT: APPROVE`; `3/3`, `216/216` + `8/8 = 100%` cov; pending `github` GCM re-auth push)
+32. PR-14 (committing now): cookie origin/prefix/IP isolation, direct+proxy port `>65535` 5-way guard, `NO_PROXY` IDN/wildcard/CIDR hardening, stream/generator/pipe/ASGI/WSGI parity, and `_asyncio_backend` `2M/512K` watermarks (`VERDICT: APPROVE`; `280/280` modified lines + `1,189/1,189` test stmts = 100%; `2,425 passed, 0 failed, 1 skipped`)
 - **Upstream PR branches pushed to `github` fork (`origin/master` `e347fb5`)**: `upstream/harden-digest-auth` (`7d2405a`), `upstream/harden-multipart-headers` (`c9a1e27`), `upstream/harden-redirect-and-url-parsing` (`a06eb70`).
 
 ## Environment Notes

@@ -16,7 +16,7 @@ import rich.table
 
 from ._client import Client
 from ._exceptions import RequestError
-from ._models import Response
+from ._models import Response, _scope_cookies_for_url
 from ._status_codes import codes
 
 if typing.TYPE_CHECKING:
@@ -477,7 +477,7 @@ def main(
 
     try:
         with Client(
-            cookies=dict(cookies) or None,
+            cookies=_scope_cookies_for_url(dict(cookies) or None, url),
             proxy=proxy,
             timeout=timeout,
             http2=http2,

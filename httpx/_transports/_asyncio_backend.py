@@ -17,8 +17,8 @@ SOCKET_OPTION = typing.Union[
     typing.Tuple[int, int, None, int],
 ]
 
-_READ_HIGH_WATER: int = 512 * 1024
-_READ_LOW_WATER: int = 64 * 1024
+_READ_HIGH_WATER: int = 2 * 1024 * 1024
+_READ_LOW_WATER: int = 512 * 1024
 
 _T = typing.TypeVar("_T")
 
@@ -53,21 +53,31 @@ async def _await_with_timeout(
     try:
         return await task
     except asyncio.CancelledError:
+        cleaned = False
+
+        def _cleanup_done(t: asyncio.Task[_T]) -> None:
+            nonlocal cleaned
+            if (
+                not cleaned
+                and on_cancel_cleanup is not None
+                and not t.cancelled()
+                and t.exception() is None
+            ):
+                cleaned = True
+                on_cancel_cleanup(t.result())
+
         if not task.done():
+            if on_cancel_cleanup is not None:
+                task.add_done_callback(_cleanup_done)
             task.cancel()
             try:
-                result = await task
+                await task
             except BaseException:
                 pass
-            else:  # pragma: no cover
-                if on_cancel_cleanup is not None:
-                    on_cancel_cleanup(result)
-        elif (
-            not task.cancelled()
-            and task.exception() is None
-            and on_cancel_cleanup is not None
-        ):  # pragma: no cover
-            on_cancel_cleanup(task.result())
+            if task.done():
+                _cleanup_done(task)
+        else:
+            _cleanup_done(task)
         cur = asyncio.current_task()
         external_cancel = (
             cur is not None and hasattr(cur, "cancelling") and cur.cancelling() > 0
@@ -83,7 +93,17 @@ def _socket_is_readable(sock: typing.Any) -> bool:
     if sock is None:
         return False
     try:
-        readable, _, _ = select.select([sock], [], [], 0.0)
+        sock_fd = sock.fileno()
+        if sock_fd < 0:
+            raise ValueError("Invalid socket file descriptor.")
+        poll_factory = (
+            getattr(select, "poll", None) if sys.platform != "win32" else None
+        )
+        if poll_factory is not None:
+            poller = poll_factory()
+            poller.register(sock_fd, getattr(select, "POLLIN", 1))
+            return bool(poller.poll(0))
+        readable, _, _ = select.select([sock_fd], [], [], 0.0)
         return bool(readable)
     except (OSError, ValueError):
         return True
@@ -297,6 +317,9 @@ class _AsyncIOStream(httpcore.AsyncNetworkStream):
         if proto.closed or proto.closed_locally or self._transport.is_closing():
             raise httpcore.WriteError("Stream is closed.")
 
+        if timeout is not None and timeout <= 0:
+            raise httpcore.WriteTimeout("Write timed out.")
+
         deadline: float | None = (
             None if timeout is None else self._loop.time() + timeout
         )
@@ -493,6 +516,9 @@ class _AsyncIONetworkBackend(httpcore.AsyncNetworkBackend):
         except OSError as exc:
             transport.close()
             raise httpcore.ConnectError(str(exc)) from exc
+        except BaseException:
+            transport.close()
+            raise
 
         return _AsyncIOStream(loop=loop, transport=transport, protocol=protocol)
 
@@ -533,6 +559,9 @@ class _AsyncIONetworkBackend(httpcore.AsyncNetworkBackend):
         except OSError as exc:  # pragma: no cover
             transport.close()
             raise httpcore.ConnectError(str(exc)) from exc
+        except BaseException:  # pragma: no cover
+            transport.close()
+            raise
 
         return _AsyncIOStream(  # pragma: no cover
             loop=loop, transport=transport, protocol=protocol

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import collections.abc
 import typing
 
 from .._content import AsyncIteratorByteStream
@@ -186,7 +187,11 @@ class ASGITransport(AsyncBaseTransport):
                 if chunks_aclose is not None:
                     close_calls.append(chunks_aclose)
             close_calls.append(request.stream.aclose)
-            if isinstance(request.stream, AsyncIteratorByteStream):
+            if (
+                isinstance(request.stream, AsyncIteratorByteStream)
+                and not request.stream._is_generator
+                and isinstance(request.stream._stream, collections.abc.AsyncIterator)
+            ):
                 inner_aclose = getattr(request.stream._stream, "aclose", None)
                 if inner_aclose is not None:
                     close_calls.append(inner_aclose)

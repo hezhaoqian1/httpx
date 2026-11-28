@@ -168,9 +168,11 @@ class ASGITransport(AsyncBaseTransport):
                 if not more_body:
                     response_complete.set()
 
+        failed = False
         try:
             await self.app(scope, receive, send)
         except Exception:
+            failed = True
             if self.raise_app_exceptions:
                 raise
 
@@ -179,6 +181,9 @@ class ASGITransport(AsyncBaseTransport):
                 status_code = 500
             if response_headers is None:
                 response_headers = {}
+        except BaseException:
+            failed = True
+            raise
         finally:
             close_calls: list[typing.Callable[[], typing.Awaitable[typing.Any]]] = []
             chunks: object = request_body_chunks
@@ -186,7 +191,15 @@ class ASGITransport(AsyncBaseTransport):
                 chunks_aclose = getattr(request_body_chunks, "aclose", None)
                 if chunks_aclose is not None:
                     close_calls.append(chunks_aclose)
-            close_calls.append(request.stream.aclose)
+            if (
+                failed
+                or chunks is request.stream
+                or (
+                    isinstance(request.stream, AsyncIteratorByteStream)
+                    and request.stream._is_generator
+                )
+            ):
+                close_calls.append(request.stream.aclose)
             if (
                 isinstance(request.stream, AsyncIteratorByteStream)
                 and not request.stream._is_generator

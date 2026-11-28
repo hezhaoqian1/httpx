@@ -15,7 +15,7 @@
 ## Active Persistent Subagent Roster
 | Role | Type | `conversationId` | Ownership / Scope | Status |
 |---|---|---|---|---|
-| **Read-Only Reviewer & Protocol Auditor** | `research` | `1ea899e7-aa96-4830-96e7-c63d2ddaef81` | Read-only pre-commit diff review (`VERDICT: APPROVE` / `REQUEST_CHANGES`) & targeted protocol/decoder audits (ZERO writes) | Active (idle — approved PR-19A, ready for PR-19B) |
+| **Read-Only Reviewer & Protocol Auditor** | `research` | `1ea899e7-aa96-4830-96e7-c63d2ddaef81` | Read-only pre-commit diff review (`VERDICT: APPROVE` / `REQUEST_CHANGES`) & targeted protocol/decoder audits (ZERO writes) | Active (idle — approved PR-19B, ready for PR-19C) |
 
 ## Retired Persistent Subagents — Final Handover Log (DO NOT revive/dispatch)
 
@@ -69,7 +69,8 @@
 38. `5e39b75` `fix(decoders,models): coerce ByteChunker bytes, enforce RFC 9110 Content-Encoding OWS, and harden Brotli/Zstd/TextDecoder edges` (PR-17B; `VERDICT: APPROVE`; `6 failed -> 487 passed`, `35/35` modified lines + `120/120` & `8/8` branches = 100%; `2,456 passed, 0 failed`)
 39. `c0a42e6` `fix(client,urls): update IPv6 canonical redirect Host, harden default-auth/max_redirects, and fix URL.__eq__ transitivity` (PR-18A; `VERDICT: APPROVE`; `10 failed -> 210 passed`, `12/12` modified lines + `136/136` & `4/4` branches = 100%; `2,466 passed, 0 failed`)
 40. `1be167b` `fix(config,auth,multipart): redact Proxy.__repr__ headers, handle case-insensitive Digest qop, and quote-aware boundary parsing` (PR-18B; `VERDICT: APPROVE`; `5 failed -> 282 passed`, `44/44` modified lines + `43/43` & `6/6` branches = 100%; `2,471 passed, 0 failed`)
-41. PR-19A (committing now): fix `base_url` query/raw-fragment/`//host` merging, reject conflicting duplicate `Location` & preserve hostless redirect port, and forward `retries`/`local_address`/`uds` to proxy pools (`VERDICT: APPROVE`; `5 failed -> 177 passed`, `24/24` modified lines + `76/76` & `10/10` branches = 100%; `2,476 passed, 0 failed`)
+41. `bb62da4` `fix(client,transport): preserve base_url query/fragments, harden redirect Location/port, and forward proxy pool options` (PR-19A; `VERDICT: APPROVE`; `5 failed -> 177 passed`, `24/24` modified lines + `76/76` & `10/10` branches = 100%; `2,476 passed, 0 failed`)
+42. PR-19B (committing now): reject non-OWS trailing junk/CRLF/NUL after quoted multipart `boundary="..."` and detect conflicting duplicate `boundary=` parameters (`VERDICT: APPROVE`; `26 failed -> 187 passed`, 100% stmt+branch on modified `_multipart.py` lines & `34/34` + `2/2` test lines; `2,513 passed, 0 failed, 1 skipped`)
 - **Upstream PR branches pushed to `github` fork (`origin/master` `e347fb5`)**: `upstream/harden-digest-auth` (`7d2405a`), `upstream/harden-multipart-headers` (`c9a1e27`), `upstream/harden-redirect-and-url-parsing` (`a06eb70`).
 
 ## Environment Notes

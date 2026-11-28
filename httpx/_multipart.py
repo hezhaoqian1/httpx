@@ -66,6 +66,8 @@ def get_multipart_boundary_from_content_type(
     # https://www.rfc-editor.org/rfc/rfc2046#section-5.1.1
     n = len(params)
     i = 0
+    found = False
+    boundary: bytes | None = None
     while i < n:
         while i < n and params[i] in b" \t;":
             i += 1
@@ -97,17 +99,24 @@ def get_multipart_boundary_from_content_type(
                 else:
                     buf.append(ch)
                     i += 1
-            value = bytes(buf) if closed else params[val_start:]
+            tail_start = i
             while i < n and params[i] != ord(";"):
                 i += 1
+            if closed and not params[tail_start:i].strip(b" \t"):
+                value = bytes(buf)
+            else:
+                value = params[val_start:i].strip(b" \t")
         else:
             val_start = i
             while i < n and params[i] != ord(";"):
                 i += 1
             value = params[val_start:i].strip(b" \t")
         if key == b"boundary":
-            return value or None
-    return None
+            if found and value != boundary:
+                return b""
+            found = True
+            boundary = value
+    return boundary or None
 
 
 class DataField:

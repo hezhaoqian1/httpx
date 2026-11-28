@@ -67,11 +67,13 @@ class DeflateDecoder(ContentDecoder):
         self.first_attempt = True
         self.decompressor = zlib.decompressobj()
         self._buffer = b""
+        self.seen_data = False
 
     def decode(self, data: bytes) -> bytes:
         if not data:
             return b""
 
+        self.seen_data = True
         if self.first_attempt:
             data = self._buffer + data
             if len(data) < 2:
@@ -90,12 +92,17 @@ class DeflateDecoder(ContentDecoder):
             raise DecodingError(str(exc)) from exc
 
     def flush(self) -> bytes:
+        if not self.seen_data:
+            return b""
         try:
             data = self._buffer
             self._buffer = b""
-            return self.decompressor.decompress(data) + self.decompressor.flush()
+            output = self.decompressor.decompress(data) + self.decompressor.flush()
         except zlib.error as exc:  # pragma: no cover
             raise DecodingError(str(exc)) from exc
+        if not self.decompressor.eof:
+            raise DecodingError("Deflate data is incomplete")
+        return output
 
 
 class GZipDecoder(ContentDecoder):
@@ -107,10 +114,12 @@ class GZipDecoder(ContentDecoder):
 
     def __init__(self) -> None:
         self.decompressor = zlib.decompressobj(zlib.MAX_WBITS | 16)
+        self.seen_data = False
 
     def decode(self, data: bytes) -> bytes:
         if not data:
             return b""
+        self.seen_data = True
         try:
             output = self.decompressor.decompress(data)
             if not (self.decompressor.eof and self.decompressor.unused_data):
@@ -125,10 +134,15 @@ class GZipDecoder(ContentDecoder):
             raise DecodingError(str(exc)) from exc
 
     def flush(self) -> bytes:
+        if not self.seen_data:
+            return b""
         try:
-            return self.decompressor.flush()
+            output = self.decompressor.flush()
         except zlib.error as exc:  # pragma: no cover
             raise DecodingError(str(exc)) from exc
+        if not self.decompressor.eof:
+            raise DecodingError("Gzip data is incomplete")
+        return output
 
 
 class BrotliDecoder(ContentDecoder):

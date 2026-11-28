@@ -185,9 +185,15 @@ User directives (synced to all 3 persistent subagents after 04:17–05:38 API pr
 ## 2026-11-28 06:00 (+08:00) — Hourly Maintainer Check-In & Clean Landing of PR-12 + Phase 5
 User hourly check-in logged (synced to all 3 persistent subagents):
 1. All tests strictly 100% local deterministic (`MockTransport` / `ASGITransport` / `WSGITransport` / `127.0.0.1:0` loopback), zero external network dependencies.
-2. Land & push **Commit #28 (PR-12: 5 red-team P1 fixes + 100% cov Sync/Async reproducers)** followed immediately by **Commit #29 (Phase 5: verified `httpcore_o1_connection_pool.patch` v2 + `proto_httpcore_pool.py` + 6-scenario correctness suite + TLS 1.3 HTTP/2 benchmark & resilience suite + finalized `UPSTREAM_CANDIDATES.md` D3 & Executive `HOURLY_BRIEF.md`)**.
+2. Land & push **Commit #28 (`d5ba8cd`, PR-12: 5 red-team P1 fixes + 100% cov Sync/Async reproducers)** followed immediately by **Commit #29 (`35e6d63`, Phase 5: verified `httpcore_o1_connection_pool.patch` v2 + `proto_httpcore_pool.py` + 6-scenario correctness suite + TLS 1.3 HTTP/2 benchmark & resilience suite + finalized `UPSTREAM_CANDIDATES.md` D3 & Executive `HOURLY_BRIEF.md`)**.
 3. Next-hour focus after both commits land cleanly: RFC 8288 `_parse_header_links` quote/bracket/valueless-param hardening + RFC 9110 `x-gzip` / unsupported outer `Content-Encoding` + `GZipDecoder`/`DeflateDecoder` truncated-stream `eof` integrity hardening (**PR-13**) + core micro-benchmark refresh.
 4. Git policy strictly enforced: normal `git commit` (never `--no-verify`), fast-forward `git push github ai-lab/httpx-hardening` (never `--force`, never push to `origin`).
+
+## 2026-11-28 18:40 (+08:00) — Workflow Upgrade: 15-Min Silent Heartbeat & Ephemeral `DeepCoder`/`DeepInvestigator` Subagents
+User workflow directives (effective immediately):
+1. **15-Minute Silent-When-Idle Heartbeat**: Replaced old 5-minute cron with `*/15 * * * *` (`task-2181`, `IsDaemon: true`). On heartbeat, if nothing requires action, end the turn immediately with **ZERO tool calls** and **NO chat progress recap**. Update `HOURLY_BRIEF.md` **only** when there is a new commit, milestone, or decision.
+2. **Ephemeral One-Shot Subagents (`Model: "inherit"`)**: Retired the 3 persistent subagent sessions (`httpx-core-agent`, `httpx-fuzz-bench-agent`, `reviewer-agent`) and recorded their completed handover through Commit #29 (`35e6d63`) in `MEMORY.md`. For every independent task going forward, spawn fresh subagents via `invoke_subagent` with `Model="inherit"` and full self-contained background: **`DeepCoder`** for implementation/tests and **`DeepInvestigator`** for read-only investigation/audits. Parallelize independent tasks across multiple subagents; each finishes and terminates upon completion.
+3. **Preserved Pre-Commit & Push Gate**: Before every commit, spawn a fresh read-only `DeepInvestigator` to review the full diff; commit only after `VERDICT: APPROVE` (never `--no-verify`), and fast-forward `git push github ai-lab/httpx-hardening` immediately after committing (never `--force`, never push to `origin`).
 
 
 

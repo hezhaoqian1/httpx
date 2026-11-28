@@ -3,15 +3,20 @@
 - **Workspace**: `D:\oss-labs\httpx`
 - **Branch**: `ai-lab/httpx-hardening` (Base: `e347fb5`, HTTPX `0.29.0`)
 - **Python Toolchain**: `venv\Scripts\python.exe` (CPython 3.12.14), `venv\Scripts\pytest.exe`, `venv\Scripts\mypy.exe`, `venv\Scripts\ruff.exe`, `venv\Scripts\coverage.exe`
-- **Heartbeat Task**: `b49efedc-9fc6-4493-991b-722e904626f1/task-3` (`*/5 * * * *`, `IsDaemon: true`)
+- **Heartbeat Task**: `b49efedc-9fc6-4493-991b-722e904626f1/task-2181` (`*/15 * * * *`, `IsDaemon: true`; silent when idle — zero tool calls and no chat recap; update `HOURLY_BRIEF.md` only on commits, milestones, or new decisions)
 
-## Persistent Subagent Roster (NEVER destroy/recreate; reuse via `send_message`)
+## Ephemeral Subagent Workflow (Effective 2026-11-28 18:40 +08:00)
+- **Active Pattern**: Do **NOT** reuse the retired persistent subagent sessions below. For each independent task, spawn a fresh one-shot subagent via `invoke_subagent` with `Model="inherit"` and complete self-contained background:
+  - **`DeepCoder`**: scoped coding, test, and benchmark implementation (parallelize independent file-disjoint tasks).
+  - **`DeepInvestigator`** (read-only): protocol/perf investigation AND mandatory pre-commit diff review (`VERDICT: APPROVE` before every commit, then fast-forward `git push github ai-lab/httpx-hardening`).
 
-| Slot | Type | Role | `conversationId` | Ownership | Current Status |
+## Retired Persistent Subagents — Final Handover Log (DO NOT revive/dispatch)
+
+| Slot | Type | Role | `conversationId` | Ownership | Final Completed Handover (Through Commit #29 `35e6d63`) |
 |---|---|---|---|---|---|
-| **Slot 1** | `httpx-core-agent` | Core Security & URL Engineer | `1c5d10f0-c863-42ec-94dc-570392384e5d` | `httpx/` ONLY | Completed all 4 Phases (PR-1..PR-11, all APPROVED, 0 bare `# type: ignore`, `urlparse` cc 50→16) |
-| **Slot 2** | `httpx-fuzz-bench-agent` | Parity, Fuzz & Bench Engineer | `223f71bb-d4d8-423a-b211-46b5ea1388b2` | `tests/lab/`, `benchmarks/lab/` ONLY | Completed all lab parity, fuzz, soak, TLS/H2/proxy, PR-10B (`519/519`), and PR-11 (`100%`) suites + bench harness |
-| **Slot 3** | `reviewer-agent` | Security & Parity Auditor (Read-Only) | `afa73618-9f58-41e9-9440-67db628c608d` | Read-only (ZERO writes) | Issued strict red-team `VERDICT: APPROVE` across all 27 commits (PR-1..PR-11) |
+| **Slot 1** | `httpx-core-agent` | Core Security & URL Engineer | `1c5d10f0-c863-42ec-94dc-570392384e5d` | `httpx/` ONLY | Completed PR-1..PR-12 (`fe9b10e`..`d5ba8cd`), including PR-10B opt-in native `asyncio` backend (`337/337 = 100%`), PR-11 typing/complexity cleanup (0 bare `# type: ignore`, `urlparse` cc 50→16), and PR-12 5-P1 red-team fixes. Zero uncommitted work left. Retired cleanly. |
+| **Slot 2** | `httpx-fuzz-bench-agent` | Parity, Fuzz & Bench Engineer | `223f71bb-d4d8-423a-b211-46b5ea1388b2` | `tests/lab/`, `benchmarks/lab/` ONLY | Completed all lab parity/fuzz/soak/TLS/H2/proxy/PR-10B (`519/519`)/PR-11/PR-12 (`434/434`) suites, `proto_httpcore_pool.py`, `test_proto_httpcore_pool_correctness.py` (`602/602`, all 6 scenarios), `bench_h2_tls_loopback.py`, `test_pr12_h2_resilience_and_edges.py` (`274/274`), and `httpcore_o1_connection_pool.patch` v2 (`35e6d63`). Zero uncommitted work left. Retired cleanly. |
+| **Slot 3** | `reviewer-agent` | Security & Parity Auditor (Read-Only) | `afa73618-9f58-41e9-9440-67db628c608d` | Read-only (ZERO writes) | Issued strict red-team `VERDICT: APPROVE` across all 29 commits (`fe9b10e`..`35e6d63`), all 3 upstream PR branches (`7d2405a`, `c9a1e27`, `a06eb70`), and `httpcore_o1_connection_pool.patch` v2. Retired cleanly; pre-commit diff reviews now use fresh read-only `DeepInvestigator`. |
 
 ## Key Audit Findings Index (From `reviewer-agent` Round 1 Audit)
 
@@ -44,8 +49,8 @@
 25. `f86ff88` `bench(lab): add opt-in --backend {default,asyncio} CLI option across loopback, competitor, and layer benchmarks` (pushed)
 26. `3f84d72` `test(lab): add 100%-coverage native asyncio backend edge and parity test suite` (`519/519 = 100%` cov; `VERDICT: APPROVE`; pushed)
 27. `bd96f30` `refactor(typing,urlparse): eliminate bare type-ignores, fix CLI cookies deprecation, and reduce urlparse complexity` (PR-11; `VERDICT: APPROVE`; 0 bare `# type: ignore`; 100% cov; pushed)
-28. *(Committing)* `fix(security,parity): strip redirect metadata, canonicalize IPv6 origins, close WSGI/upload streams, align backend errors, and harden decoders` (PR-12; `VERDICT: APPROVE`; `434/434 = 100%` cov; 2,056 passed)
-29. *(Committing)* `perf(lab): add verified httpcore O(1) pool patch, 6-scenario correctness suite, TLS 1.3 HTTP/2 benchmark, and D3 upstream proposal` (Phase 5; `VERDICT: APPROVE`; `602/602` + `274/274 = 100%`; `2,056 passed, 0 failed` on isolated patched `httpcore` copy!)
+28. `d5ba8cd` `fix(security,parity): strip redirect metadata, canonicalize IPv6 origins, close WSGI/upload streams, align backend errors, and harden decoders` (PR-12; `VERDICT: APPROVE`; `434/434 = 100%` cov; 2,056 passed; pushed)
+29. `35e6d63` `perf(lab): add verified httpcore O(1) pool patch, 6-scenario correctness suite, TLS 1.3 HTTP/2 benchmark, and D3 upstream proposal` (Phase 5; `VERDICT: APPROVE`; `602/602` + `274/274 = 100%`; `2,056 passed, 0 failed` on isolated patched `httpcore` copy; pushed)
 - **Upstream PR branches pushed to `github` fork (`origin/master` `e347fb5`)**: `upstream/harden-digest-auth` (`7d2405a`), `upstream/harden-multipart-headers` (`c9a1e27`), `upstream/harden-redirect-and-url-parsing` (`a06eb70`).
 
 ## Environment Notes

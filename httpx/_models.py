@@ -5,7 +5,6 @@ import contextlib
 import datetime
 import email.message
 import json as jsonlib
-import re
 import typing
 import urllib.request
 from collections.abc import Mapping
@@ -57,6 +56,9 @@ __all__ = ["Cookies", "Headers", "Request", "Response"]
 
 SENSITIVE_HEADERS = {"authorization", "proxy-authorization"}
 _ASCII_COMPATIBLE_ENCODINGS = frozenset({"ascii", "utf-8", "iso-8859-1", "latin-1"})
+_CONTENT_ENCODING_ALIASES = {"x-gzip": "gzip"}
+_LINK_OWS = " \t\r\n"
+_LINK_OWS_COMMA = _LINK_OWS + ","
 
 _T = typing.TypeVar("_T")
 _SHIELDED_CLOSE_TIMEOUT: float = 1.0
@@ -137,6 +139,20 @@ def _parse_content_type_charset(content_type: str) -> str | None:
     return msg.get_content_charset(failobj=None)
 
 
+def _skip_link_ows(value: str, i: int) -> int:
+    n = len(value)
+    while i < n and value[i] in _LINK_OWS:
+        i += 1
+    return i
+
+
+def _scan_link_until_delim(value: str, i: int) -> int:
+    n = len(value)
+    while i < n and value[i] not in ";,":
+        i += 1
+    return i
+
+
 def _parse_header_links(value: str) -> list[dict[str, str]]:
     """
     Returns a list of parsed link headers, for more info see:
@@ -154,23 +170,76 @@ def _parse_header_links(value: str) -> list[dict[str, str]]:
     :return: list of parsed link headers
     """
     links: list[dict[str, str]] = []
-    replace_chars = " '\""
-    value = value.strip(replace_chars)
-    if not value:
-        return links
-    for val in re.split(", *<", value):
-        try:
-            url, params = val.split(";", 1)
-        except ValueError:
-            url, params = val, ""
-        link = {"url": url.strip("<> '\"")}
-        for param in params.split(";"):
-            try:
-                key, value = param.split("=")
-            except ValueError:
-                break
-            link[key.strip(replace_chars)] = value.strip(replace_chars)
-        links.append(link)
+    n = len(value)
+    i = 0
+
+    while i < n:
+        while i < n and value[i] in _LINK_OWS_COMMA:
+            i += 1
+        if i >= n:
+            break
+
+        has_brackets = value[i] == "<"
+        if has_brackets:
+            end = value.find(">", i + 1)
+            url = (
+                value[i + 1 :].strip(_LINK_OWS)
+                if end == -1
+                else value[i + 1 : end].strip(_LINK_OWS)
+            )
+            i = n if end == -1 else _scan_link_until_delim(value, end + 1)
+        else:
+            start = i
+            i = _scan_link_until_delim(value, i)
+            url = value[start:i].strip(_LINK_OWS)
+
+        link: dict[str, str] = {"url": url}
+
+        while i < n and value[i] == ";":
+            i = _skip_link_ows(value, i + 1)
+            if i >= n or value[i] in ";,":
+                continue
+
+            key_start = i
+            while i < n and value[i] not in "=;,":
+                i += 1
+            key = value[key_start:i].strip(_LINK_OWS)
+
+            if i < n and value[i] == "=":
+                i = _skip_link_ows(value, i + 1)
+                if i < n and value[i] == '"':
+                    i += 1
+                    chars: list[str] = []
+                    while i < n:
+                        ch = value[i]
+                        if ch == "\\" and i + 1 < n:
+                            chars.append(value[i + 1])
+                            i += 2
+                        elif ch == '"':
+                            i += 1
+                            break
+                        else:
+                            chars.append(ch)
+                            i += 1
+                    param_value = "".join(chars)
+                    i = _scan_link_until_delim(value, i)
+                elif i < n and value[i] == "'":
+                    end = value.find("'", i + 1)
+                    param_value = value[i + 1 :] if end == -1 else value[i + 1 : end]
+                    i = n if end == -1 else _scan_link_until_delim(value, end + 1)
+                else:
+                    val_start = i
+                    i = _scan_link_until_delim(value, i)
+                    param_value = value[val_start:i].strip(_LINK_OWS)
+            else:
+                param_value = ""
+
+            if key and key != "url":
+                link[key] = param_value
+
+        if has_brackets or url:
+            links.append(link)
+
     return links
 
 
@@ -884,11 +953,14 @@ class Response:
             values = self.headers.get_list("content-encoding", split_commas=True)
             for value in values:
                 value = value.strip().lower()
-                try:
-                    decoder_cls = SUPPORTED_DECODERS[value]
-                    decoders.append(decoder_cls())
-                except KeyError:
+                if not value:
                     continue
+                value = _CONTENT_ENCODING_ALIASES.get(value, value)
+                decoder_cls = SUPPORTED_DECODERS.get(value)
+                if decoder_cls is None:
+                    decoders.clear()
+                    break
+                decoders.append(decoder_cls())
 
             if len(decoders) == 1:
                 self._decoder = decoders[0]

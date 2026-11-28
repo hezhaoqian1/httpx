@@ -817,7 +817,8 @@ def test_pr7_deflate_decoder_empty_and_single_byte_flush() -> None:
 
     one_byte_dec = DeflateDecoder()
     assert one_byte_dec.decode(b"\x03") == b""
-    assert one_byte_dec.flush() == b""
+    with pytest.raises(httpx.DecodingError):
+        one_byte_dec.flush()
 
     bad_split_dec = DeflateDecoder()
     assert bad_split_dec.decode(b"\xff") == b""

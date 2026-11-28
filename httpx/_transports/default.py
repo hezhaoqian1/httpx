@@ -229,6 +229,9 @@ class HTTPTransport(BaseTransport):
                 keepalive_expiry=limits.keepalive_expiry,
                 http1=http1,
                 http2=http2,
+                uds=uds,
+                local_address=local_address,
+                retries=retries,
                 socket_options=socket_options,
             )
         elif proxy.url.scheme in ("socks5", "socks5h"):
@@ -254,6 +257,7 @@ class HTTPTransport(BaseTransport):
                 keepalive_expiry=limits.keepalive_expiry,
                 http1=http1,
                 http2=http2,
+                retries=retries,
             )
         else:  # pragma: no cover
             raise ValueError(
@@ -357,7 +361,9 @@ class AsyncHTTPTransport(AsyncBaseTransport):
 
         proxy = Proxy(url=proxy) if isinstance(proxy, (str, URL)) else proxy
         ssl_context = create_ssl_context(verify=verify, cert=cert, trust_env=trust_env)
-        self._uds = uds if proxy is None else None
+        self._uds = (
+            uds if proxy is None or proxy.url.scheme in ("http", "https") else None
+        )
         self._proxy_port: int | None = proxy.url.port if proxy is not None else None
 
         if proxy is None:
@@ -398,6 +404,9 @@ class AsyncHTTPTransport(AsyncBaseTransport):
                 keepalive_expiry=limits.keepalive_expiry,
                 http1=http1,
                 http2=http2,
+                uds=uds,
+                local_address=local_address,
+                retries=retries,
                 socket_options=socket_options,
                 network_backend=proxy_network_backend,
             )
@@ -424,6 +433,7 @@ class AsyncHTTPTransport(AsyncBaseTransport):
                 keepalive_expiry=limits.keepalive_expiry,
                 http1=http1,
                 http2=http2,
+                retries=retries,
                 network_backend=network_backend,
             )
         else:  # pragma: no cover

@@ -245,9 +245,10 @@ class BaseClient:
         return self._trust_env
 
     def _enforce_trailing_slash(self, url: URL) -> URL:
-        if url.raw_path.endswith(b"/"):
+        raw_path, sep, raw_query = url.raw_path.partition(b"?")
+        if raw_path.endswith(b"/"):
             return url
-        return url.copy_with(raw_path=url.raw_path + b"/")
+        return url.copy_with(raw_path=raw_path + b"/" + sep + raw_query)
 
     def _get_proxy_map(
         self, proxy: ProxyTypes | None, allow_env_proxies: bool
@@ -408,6 +409,8 @@ class BaseClient:
         """
         merge_url = url if isinstance(url, URL) else URL(url)
         if merge_url.is_relative_url:
+            if merge_url.raw_host:
+                return merge_url.copy_with(scheme=self.base_url.scheme)
             # To merge URLs we always append to the base URL. To get this
             # behaviour correct we always ensure the base URL ends in a '/'
             # separator, and strip any leading '/' from the merge URL.
@@ -419,8 +422,17 @@ class BaseClient:
             # URL('https://www.example.com/subpath/')
             # >>> client.build_request("GET", "/path").url
             # URL('https://www.example.com/subpath/path')
-            merge_raw_path = self.base_url.raw_path + merge_url.raw_path.lstrip(b"/")
-            return self.base_url.copy_with(raw_path=merge_raw_path)
+            base_path, _, base_query = self.base_url.raw_path.partition(b"?")
+            rel_path, rel_sep, rel_query = merge_url.raw_path.partition(b"?")
+            merge_raw_path = base_path + rel_path.lstrip(b"/")
+            if rel_sep:
+                merge_raw_path = merge_raw_path + b"?" + rel_query
+            elif base_query:
+                merge_raw_path = merge_raw_path + b"?" + base_query
+            fragment = merge_url._uri_reference.fragment
+            if fragment is None and self.base_url._uri_reference.fragment is None:
+                return self.base_url.copy_with(raw_path=merge_raw_path)
+            return self.base_url.copy_with(raw_path=merge_raw_path, fragment=fragment)
         return merge_url
 
     def _merge_cookies(self, cookies: CookieTypes | None = None) -> CookieTypes | None:
@@ -535,7 +547,13 @@ class BaseClient:
         """
         Return the URL for the redirect to follow.
         """
-        location = response.headers["Location"]
+        locations = response.headers.get_list("location")
+        if len(locations) > 1 and len(set(locations)) > 1:
+            raise RemoteProtocolError(
+                "Multiple conflicting Location headers in redirect response.",
+                request=request,
+            )
+        location = locations[0]
 
         try:
             url = URL(location)
@@ -543,7 +561,10 @@ class BaseClient:
             # Handle malformed 'Location' headers that are "absolute" form,
             # have no host. See: https://github.com/encode/httpx/issues/771
             if url.scheme and not url.host:
-                url = url.copy_with(host=request.url.host)
+                if url.port is None and url.scheme == request.url.scheme:
+                    url = url.copy_with(host=request.url.host, port=request.url.port)
+                else:
+                    url = url.copy_with(host=request.url.host)
 
             # Facilitate relative 'Location' headers, as allowed by RFC 7231.
             # (e.g. '/path/to/resource' instead of 'http://domain.tld/path/to/resource')

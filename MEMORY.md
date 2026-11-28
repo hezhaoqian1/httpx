@@ -5,11 +5,17 @@
 - **Python Toolchain**: `venv\Scripts\python.exe` (CPython 3.12.14), `venv\Scripts\pytest.exe`, `venv\Scripts\mypy.exe`, `venv\Scripts\ruff.exe`, `venv\Scripts\coverage.exe`
 - **Heartbeat Task**: `b49efedc-9fc6-4493-991b-722e904626f1/task-2758` (`*/15 * * * *`, `IsDaemon: true`; silent when idle — zero tool calls and no chat recap; update `HOURLY_BRIEF.md` only on commits, milestones, or new decisions)
 
-## Ephemeral Subagent & Small-Batch Commit Workflow (Effective 2026-11-28)
+## Subagent Lifecycle & Small-Batch Commit Policy (Effective 2026-11-29 01:23 +08:00)
+- **Persistent Role-Pinned Subagents (User Directive 01:23, Mandatory)**:
+  - Keep **one persistent conversation per role** running continuously via `send_message` — do **NOT** rotate/kill/respawn subagents per task or per milestone.
+  - Replace a role's subagent **ONLY** when one of 3 conditions occurs: (1) context pressure (`上下文吃紧`), (2) two consecutive zero-output rounds (`连续两轮零产出`), or (3) the role completely switches track (`角色彻底换赛道`).
+  - **Before replacing** any subagent, ALWAYS write a handover entry into `MEMORY.md`.
 - **Small-Batch Commit Rule (User Directive 22:55, Mandatory)**: Commit EVERY self-contained small slice (1–4 files) immediately once it passes static/test/coverage/review gates — commit frequency MUST stay ahead of change accumulation; NEVER pile up 10+ uncommitted files across a whole round.
-- **Active Pattern**: Do **NOT** reuse the retired persistent subagent sessions below. For each independent task, spawn a fresh one-shot subagent via `invoke_subagent` with `Model="inherit"` and complete self-contained background:
-  - **`DeepCoder`**: scoped coding, test, and benchmark implementation (parallelize independent file-disjoint tasks).
-  - **`DeepInvestigator` / `research` (read-only)**: deep protocol/perf investigation (`DeepInvestigator`) AND mandatory pre-commit diff review (`VERDICT: APPROVE` before every commit, then fast-forward `git push github ai-lab/httpx-hardening`).
+
+## Active Persistent Subagent Roster
+| Role | Type | `conversationId` | Ownership / Scope | Status |
+|---|---|---|---|---|
+| **Read-Only Reviewer & Protocol Auditor** | `research` | `1ea899e7-aa96-4830-96e7-c63d2ddaef81` | Read-only pre-commit diff review (`VERDICT: APPROVE` / `REQUEST_CHANGES`) & targeted protocol/decoder audits (ZERO writes) | Active (auditing remaining decoder edge paths) |
 
 ## Retired Persistent Subagents — Final Handover Log (DO NOT revive/dispatch)
 
@@ -58,7 +64,8 @@
 33. `86bba3a` `fix(decoders): reject deflate trailing data/Adler-32 bypass, fix zstd multi-frame reset and BOM-less UTF-16/32` (PR-15A; `VERDICT: APPROVE`; `9 failed -> 411 passed`, `42/42` modified lines + `140/140` & `14/14` branches = 100%; `2,434 passed, 0 failed`)
 34. `131339b` `fix(models): reject RFC 2231 NUL/non-text charsets and validate callable default_encoding` (PR-15B; `VERDICT: APPROVE`; `4 failed -> 110 passed`, `14/14` modified lines + `70/70` & `8/8` branches = 100%; `2,438 passed, 0 failed`)
 35. `7b46883` `fix(transport): abort asyncio transport on pending-write close, reject NaN timeouts, and align start_tls/write errors` (PR-16A; `VERDICT: APPROVE`; `4 failed -> 58 passed`, `31/31` modified lines + `183/183` test stmts = 100%; `2,442 passed, 0 failed`)
-36. PR-16B (committing now): preserve replayable custom `AsyncByteStream` across `307`/`308` in `ASGITransport` and deterministically close inner WSGI iterable generators in `WSGIByteStream.close()` (`VERDICT: APPROVE`; `3 failed -> 132 passed`, `wsgi.py` 100% + `asgi.py` modified 100% + `120/120` & `14/14` branches = 100%; `2,445 passed, 0 failed`)
+36. `b3f1948` `fix(transport): preserve replayable ASGI streams across redirects and close inner WSGI generators` (PR-16B; `VERDICT: APPROVE`; `3 failed -> 132 passed`, `wsgi.py` 100% + `asgi.py` modified 100% + `120/120` & `14/14` branches = 100%; `2,445 passed, 0 failed`)
+37. PR-17A (committing now): harden RFC 8288 `Link` parsing/per-header isolation, immutable `bytes` fast paths, `Response`/`Cookies` subclass & instance-shadowing guards, and atomic cross-encoding `Headers.update()` (`VERDICT: APPROVE`; `5 failed -> 467 passed`, `42/42` modified lines + `113/113` & `4/4` branches = 100%; `2,450 passed, 0 failed`)
 - **Upstream PR branches pushed to `github` fork (`origin/master` `e347fb5`)**: `upstream/harden-digest-auth` (`7d2405a`), `upstream/harden-multipart-headers` (`c9a1e27`), `upstream/harden-redirect-and-url-parsing` (`a06eb70`).
 
 ## Environment Notes
@@ -67,3 +74,5 @@
 - Native test caveats on Windows: `test_download` hits `click 8.5.1` deprecation warning under `filterwarnings=["error"]`; `test_write_timeout[asyncio]` is Windows ProactorEventLoop loopback timing (`[trio]` passes). Never modify/weaken upstream tests!
 - **HOST RESOURCE GUARD (2026-11-27 13:06, Mandatory)**: Host is at ~93% RAM / 100% CPU across 10 projects. Strictly single-process `pytest` (no xdist), max 1 heavy task (full pytest / mypy / coverage / benchmark) at a time queued through Director, small-scale benchmark parameters only, zero watchers/servers.
 - **GIT PUSH POLICY (2026-11-27 17:39, Mandatory)**: After EVERY commit, Director runs `git push github ai-lab/httpx-hardening` (fork `hezhaoqian1/httpx`). NEVER `--force` push. NEVER push to `origin` (`encode/httpx`).
+
+**Subagent Policy (2026-11-29)**: 每个角色一个长期会话，**不按时间轮换**；只有上下文吃紧、连续两轮零产出、角色换赛道这三种情况才换，换之前在 MEMORY.md 写交接。详见 `D:oss-labsSUBAGENT_POLICY.md`。

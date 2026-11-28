@@ -166,6 +166,9 @@ def _scan_link_until_delim(value: str, i: int) -> int:
     return i
 
 
+_SINGLE_OCCURRENCE_LINK_PARAMS = frozenset({"rel", "title", "title*", "type", "media"})
+
+
 def _parse_header_links(value: str) -> list[dict[str, str]]:
     """
     Returns a list of parsed link headers, for more info see:
@@ -216,7 +219,7 @@ def _parse_header_links(value: str) -> list[dict[str, str]]:
             key_start = i
             while i < n and value[i] not in "=;,":
                 i += 1
-            key = value[key_start:i].strip(_LINK_OWS)
+            key = value[key_start:i].strip(_LINK_OWS).lower()
 
             if i < n and value[i] == "=":
                 i = _skip_link_ows(value, i + 1)
@@ -247,7 +250,11 @@ def _parse_header_links(value: str) -> list[dict[str, str]]:
             else:
                 param_value = ""
 
-            if key and key != "url":
+            if (
+                key
+                and key != "url"
+                and (key not in _SINGLE_OCCURRENCE_LINK_PARAMS or key not in link)
+            ):
                 link[key] = param_value
 
         if has_brackets or url:
@@ -434,10 +441,61 @@ class Headers(typing.MutableMapping[str, str]):
         if not isinstance(headers, Headers):
             encoding = self._encoding if self._explicit_encoding else None
             headers = Headers(headers, encoding=encoding)
-        update_keys = {key for _, key, _ in headers._list}
+        src_enc = headers.encoding
+        dst_enc = self.encoding
+        if (
+            dst_enc == src_enc
+            or (
+                not self._explicit_encoding
+                and dst_enc == "ascii"
+                and src_enc in _ASCII_COMPATIBLE_ENCODINGS
+            )
+            or (src_enc == "ascii" and dst_enc in _ASCII_COMPATIBLE_ENCODINGS)
+        ):
+            update_keys = {key for _, key, _ in headers._list}
+            if self._list:
+                self._list = [item for item in self._list if item[1] not in update_keys]
+            self._list.extend(headers._list)
+            if not self._explicit_encoding:
+                self._encoding = None
+            return
+
+        target_enc = dst_enc if self._explicit_encoding else "utf-8"
+        update_str_keys: set[str] = set()
+        incoming: list[tuple[bytes, bytes, bytes]] = []
+        for raw_k, _, v in headers._list:
+            dec_k = raw_k.decode(src_enc)
+            lower_k = dec_k.lower()
+            update_str_keys.add(lower_k)
+            incoming.append(
+                (
+                    dec_k.encode(target_enc),
+                    lower_k.encode(target_enc),
+                    v.decode(src_enc).encode(target_enc),
+                )
+            )
         if self._list:
-            self._list = [item for item in self._list if item[1] not in update_keys]
-        self._list.extend(headers._list)
+            if not self._explicit_encoding and dst_enc != target_enc:
+                reencoded: list[tuple[bytes, bytes, bytes]] = []
+                for raw_k, _, v in self._list:
+                    dec_k = raw_k.decode(dst_enc)
+                    lower_k = dec_k.lower()
+                    if lower_k not in update_str_keys:
+                        reencoded.append(
+                            (
+                                dec_k.encode(target_enc),
+                                lower_k.encode(target_enc),
+                                v.decode(dst_enc).encode(target_enc),
+                            )
+                        )
+                self._list = reencoded
+            else:
+                self._list = [
+                    item
+                    for item in self._list
+                    if item[0].decode(dst_enc).lower() not in update_str_keys
+                ]
+        self._list.extend(incoming)
         if not self._explicit_encoding:
             self._encoding = None
 
@@ -1134,14 +1192,15 @@ class Response:
         """
         Returns the parsed header links of the response, if any
         """
-        header = self.headers.get("link")
-        if header is None:
+        header_values = self.headers.get_list("link")
+        if not header_values:
             return {}
 
-        return {
-            (link.get("rel") or link.get("url")): link
-            for link in _parse_header_links(header)
-        }
+        resolved: dict[str | None, dict[str, str]] = {}
+        for header in header_values:
+            for link in _parse_header_links(header):
+                resolved[link.get("rel") or link.get("url")] = link
+        return resolved
 
     @property
     def num_bytes_downloaded(self) -> int:
@@ -1174,6 +1233,8 @@ class Response:
                 and not self.is_closed
                 and type(self).iter_bytes is Response.iter_bytes
                 and type(self).iter_raw is Response.iter_raw
+                and "iter_bytes" not in self.__dict__
+                and "iter_raw" not in self.__dict__
                 and isinstance(self.stream, SyncByteStream)
             ):
                 decoder = self._get_content_decoder()
@@ -1182,7 +1243,7 @@ class Response:
                 chunks: list[bytes] = []
                 try:
                     with request_context(request=self._request):
-                        if isinstance(decoder, IdentityDecoder):
+                        if type(decoder) is IdentityDecoder:
                             for raw_stream_bytes in self.stream:
                                 self._num_bytes_downloaded += len(raw_stream_bytes)
                                 if raw_stream_bytes:
@@ -1199,7 +1260,11 @@ class Response:
                                 chunks.append(flushed)  # pragma: no cover
                 finally:
                     self.close()
-                self._content = chunks[0] if len(chunks) == 1 else b"".join(chunks)
+                self._content = (
+                    chunks[0]
+                    if len(chunks) == 1 and type(chunks[0]) is bytes
+                    else b"".join(chunks)
+                )
             else:
                 with _closing_iter(self.iter_bytes()) as byte_stream:
                     self._content = b"".join(byte_stream)
@@ -1220,10 +1285,11 @@ class Response:
             decoder = self._get_content_decoder()
             if (
                 chunk_size is None
-                and isinstance(decoder, IdentityDecoder)
+                and type(decoder) is IdentityDecoder
                 and not self.is_stream_consumed
                 and not self.is_closed
                 and type(self).iter_raw is Response.iter_raw
+                and "iter_raw" not in self.__dict__
                 and isinstance(self.stream, SyncByteStream)
             ):
                 self.is_stream_consumed = True
@@ -1359,6 +1425,8 @@ class Response:
                 and not self.is_closed
                 and type(self).aiter_bytes is Response.aiter_bytes
                 and type(self).aiter_raw is Response.aiter_raw
+                and "aiter_bytes" not in self.__dict__
+                and "aiter_raw" not in self.__dict__
                 and isinstance(self.stream, AsyncByteStream)
             ):
                 decoder = self._get_content_decoder()
@@ -1367,7 +1435,7 @@ class Response:
                 chunks: list[bytes] = []
                 try:
                     with request_context(request=self._request):
-                        if isinstance(decoder, IdentityDecoder):
+                        if type(decoder) is IdentityDecoder:
                             async for raw_stream_bytes in self.stream:
                                 self._num_bytes_downloaded += len(raw_stream_bytes)
                                 if raw_stream_bytes:
@@ -1384,7 +1452,11 @@ class Response:
                                 chunks.append(flushed)  # pragma: no cover
                 finally:
                     await self.aclose()
-                self._content = chunks[0] if len(chunks) == 1 else b"".join(chunks)
+                self._content = (
+                    chunks[0]
+                    if len(chunks) == 1 and type(chunks[0]) is bytes
+                    else b"".join(chunks)
+                )
             else:
                 async with _aclosing_iter(self.aiter_bytes()) as byte_stream:
                     self._content = b"".join([part async for part in byte_stream])
@@ -1407,10 +1479,11 @@ class Response:
             decoder = self._get_content_decoder()
             if (
                 chunk_size is None
-                and isinstance(decoder, IdentityDecoder)
+                and type(decoder) is IdentityDecoder
                 and not self.is_stream_consumed
                 and not self.is_closed
                 and type(self).aiter_raw is Response.aiter_raw
+                and "aiter_raw" not in self.__dict__
                 and isinstance(self.stream, AsyncByteStream)
             ):
                 self.is_stream_consumed = True
@@ -1680,7 +1753,8 @@ class Cookies(typing.MutableMapping[str, str]):
         if (
             type(self.jar) is CookieJar
             and response._request is not None
-            and isinstance(response.headers, Headers)
+            and type(response.headers) is Headers
+            and "multi_items" not in response.headers.__dict__
             and (
                 not response.headers._explicit_encoding
                 or response.headers._encoding in _ASCII_COMPATIBLE_ENCODINGS

@@ -20,6 +20,8 @@ All candidates are **ordered strictly by severity** (`CRITICAL` → `HIGH` → `
 | D1 | **HIGH** | Perf (`encode/httpcore`) | Native `asyncio.Protocol` `AsyncIOBackend` + 256 KiB `AsyncHTTP11Connection.READ_NUM_BYTES` (closes 2x Async gap) | `94e8873` | `httpcore/_backends/`, `httpcore/_async/http11.py` | Verified | Downstream Proposal |
 | D2 | **HIGH** | Perf (`agronholm/anyio`) | Watermarked read flow-control in `_asyncio.SocketStream.receive()` & non-generator `fail_after()` fast-path | *(Diagnosed)* | `anyio/_backends/_asyncio.py`, `anyio/_core/_tasks.py` | Diagnosed | Downstream Proposal |
 | D3 | **HIGH** | Perf + Bug (`encode/httpcore`) | O(1) `AsyncConnectionPool` scheduling, O(N²) `L294` idle-eviction bug fix, lazy expiry & native `AsyncEvent` (cuts `pool=32` `3.1x`, `select()` `18.6x–90x`) | `httpcore_o1_connection_pool.patch` | `httpcore/_async/connection_pool.py`, `httpcore/_synchronization.py` | Verified (Patch + 6-Scenario + Full Suite) | Downstream Proposal + Patch |
+| D4 | **HIGH** | Perf + HoL (`encode/httpcore`) | HTTP/2 O(N²) upload slicing fix (`11.9x` faster 4 MiB POST), `_read_lock` FIFO HoL fix (`-80%` tail), empty-write storm (`99.2%`), `SETTINGS` window/frame tuning & mux coalescing | *(Verified Prototype)* | `httpcore/_async/http2.py`, `httpcore/_sync/http2.py`, `httpcore/_synchronization.py` | Verified (Paired Loopback) | Downstream Proposal |
+| D5 | **HIGH** | Perf (`python-hyper/h2`, `hyperframe`) | Eliminate eager `repr(frame)` in `H2Connection._receive_frame` (`connection.py:1543`) & O(N) `binascii.hexlify` in `_raw_data_repr` (`frame.py:913-919`) (`-12.0%` to `-13.9%` H2 stream) | `h2_lazy_trace_logging.patch`, `hyperframe_bounded_dataframe_repr.patch` | `h2/connection.py`, `hyperframe/frame.py` | 100.0% (`test_h2_and_hyperframe_patches.py`) | Downstream Proposal + Patches |
 
 ---
 
@@ -360,7 +362,7 @@ assert r.encoding == "utf-8"  # bug: callable default_encoding never runs!
 
 # Part B — Downstream Dependency Performance Upstream Candidates
 
-> **Important**: The two performance bottlenecks below live in HTTPX's downstream I/O stack (`encode/httpcore` and `agronholm/anyio`), NOT in `encode/httpx` alone. They were diagnosed with full-stack `cProfile` + exact per-chunk suspension instrumentation on local `127.0.0.1:0` loopback sockets and validated via a local prototype (zero upstream pushes; documented here strictly as upstream issue/PR proposals).
+> **Important**: The five downstream performance and concurrency bottlenecks below live in HTTPX's downstream I/O and HTTP/2 stack (`encode/httpcore`, `agronholm/anyio`, `python-hyper/h2`, and `python-hyper/hyperframe`), NOT in `encode/httpx` alone. They were diagnosed with full-stack `cProfile`, syscall/frame instrumentation, and paired warm rounds on local `127.0.0.1:0` loopback sockets (zero upstream pushes; documented here strictly as upstream issue/PR proposals and isolated lab patches).
 
 ## D1. [HIGH · Performance | Target Upstream Repo: `encode/httpcore`] Add Native `asyncio.Protocol` `AsyncIOBackend` & Increase `READ_NUM_BYTES` (64 KiB → 256 KiB)
 
@@ -479,5 +481,162 @@ Measured on `127.0.0.1:0` `h11` loopback (same process, rotating paired rounds, 
   4. Mid-queue, mid-request, and mid-stream cancellation + non-cancellation `aclose()` error slot recovery;
   5. Real local TLS 1.3 + HTTP/2 shared-connection multiplexing (16 cold concurrent streams on 1 connection + `MAX_CONCURRENT_STREAMS` overflow + `GOAWAY` draining + errored-idle `ReadTimeout` recovery on `max_connections=1`);
   6. Same-origin exact FIFO ordering & adversarial cross-origin flood fairness (48 Origin A flood vs 10 Origin B -> zero starvation).
+
+---
+
+## D4. [HIGH · Performance & Head-of-Line Hardening | Target Upstream Repo: `encode/httpcore`] HTTP/2 Upload O(N²) Fix, `_read_lock` HoL Elimination, Empty-Write Storm & Settings/Lock Optimization
+
+- **Target Upstream Project**: `encode/httpcore` (audited & verified against `httpcore==1.0.9`; **zero upstream push, no separate fork created**)
+- **Affected Files**: `httpcore/_async/http2.py`, `httpcore/_sync/http2.py` *(via `scripts/unasync`)*, `httpcore/_synchronization.py`
+- **Status**: Diagnosed with exact `file:line` traces & verified via paired warm local TLS 1.3 + HTTP/2 benchmarks (companion to `D5` below)
+
+### 1. Problem & Root Cause (`httpcore==1.0.9`)
+Line-by-line audit and profiling of `AsyncHTTP2Connection` (`httpcore/_async/http2.py`) and `HTTP2Connection` (`httpcore/_sync/http2.py`) exposed **six compounding HTTP/2 throughput, tail-latency, and wire-efficiency defects**:
+1. **(M2) Quadratic `O(N²)` upload slicing + per-16 KiB write-lock flush (`httpcore/_async/http2.py:271-276` & `httpcore/_sync/http2.py:271-276`)**:
+   ```python
+   while data:
+       max_flow = await self._wait_for_outgoing_flow(request, stream_id)
+       chunk_size = min(len(data), max_flow)
+       chunk, data = data[:chunk_size], data[chunk_size:]
+       self._h2_state.send_data(stream_id, chunk)
+       await self._write_outgoing_data(request)
+   ```
+   Repeatedly re-slicing `data = data[chunk_size:]` on `bytes` copies the shrinking remainder on every `16 KiB` (`max_outbound_frame_size`) frame: **`~128 MiB`** copied per `2 MiB` POST and **`~512 MiB`** copied per `4 MiB` POST (scaling quadratically with chunk size!). In addition, `_write_outgoing_data(request)` is awaited on every single `16 KiB` frame, acquiring `_write_lock` and emitting a separate TLS record / socket write instead of framing and flushing up to the available flow-control window.
+2. **(M1) `_read_lock` FIFO Head-of-Line blocking across multiplexed streams (`httpcore/_async/http2.py:335-389, 441`)**:
+   `_receive_stream_event()` calls `_receive_events(request, stream_id)` whenever `self._events.get(stream_id)` is empty, queuing every waiting stream in strict FIFO order on `self._read_lock` (`line 349`). When stream #1 reads a TLS record containing complete responses for fast streams (#3..#16) and releases `_read_lock`, slow stream #2 (already queued ahead of them on `_read_lock`) acquires `_read_lock` and blocks inside `await self._read_incoming_data(request)` (`line 364`) → `await self._network_stream.read(self.READ_NUM_BYTES, timeout)` (`line 441`). Fast streams #3..#16 remain stalled behind slow stream #2's network `read()` even though their complete `ResponseReceived` / `DataReceived` / `StreamEnded` events are **already buffered in `self._events[sid]`**!
+3. **(C1) 99.2% empty `_write_outgoing_data()` lock storm (`httpcore/_async/http2.py:322, 388, 461-472`)**:
+   `_receive_response_body()` (`line 322`, after every `DataReceived`) and `_receive_events()` (`line 388`, after every read) unconditionally call `await self._write_outgoing_data(request)`. Because `h2`'s `acknowledge_received_data()` only emits a `WINDOW_UPDATE` once a window threshold is reached, **`1,286 / 1,296` (99.2%)** calls have zero outbound bytes yet still acquire `self._write_lock` (`anyio.Lock`), call `data_to_send() -> b""`, and await `self._network_stream.write(b"", timeout)`.
+4. **(C2) Per-stream 13 B `WINDOW_UPDATE` overhead (`httpcore/_async/http2.py:197-218, 250`)**:
+   `_send_connection_init()` (`lines 197-207`) leaves `SETTINGS_INITIAL_WINDOW_SIZE` at the RFC default (`65,535 B`) and instead calls `self._h2_state.increment_flow_control_window(2**24, stream_id=stream_id)` inside `_send_request_headers()` (`line 250`) on **every single request**. On small GET requests this adds a separate 13-byte `WINDOW_UPDATE` frame per stream — **`+81%` extra wire bytes** and **2× server-side frames** to parse per request.
+5. **(C3) Coupled `SETTINGS_MAX_FRAME_SIZE = 65536` + `READ_NUM_BYTES = 256 KiB` (`httpcore/_async/http2.py:43, 197-207`)**:
+   `httpcore` does not advertise `SettingCodes.MAX_FRAME_SIZE` (defaulting to `16 KiB`, forcing `128` `DataFrame`s per `2 MiB` body instead of `32`) and hardcodes `READ_NUM_BYTES = 64 * 1024` (`65,536 B`, `line 43`). **Critical coupling**: a `64 KiB` (`65,536 B`) payload frame has a `9 B` HTTP/2 header = **`65,545 B`** on the wire. Raising `MAX_FRAME_SIZE` to `65536` *without* raising `READ_NUM_BYTES >= 65,545` (e.g. `256 KiB = 262,144 B`) splits every single `64 KiB` frame across 2 socket reads!
+6. **(C4 / C5) `anyio.Lock`/`Semaphore` (`fast_acquire=False`) & mux write coalescing (`httpcore/_synchronization.py:68, 170`, `httpcore/_async/http2.py:96, 104`)**:
+   `AsyncLock` (`_synchronization.py:68`) and `AsyncSemaphore` (`_synchronization.py:170`) instantiate `anyio.Lock()` / `anyio.Semaphore()` with default `fast_acquire=False`, forcing an async checkpoint yield on every uncontended lock/semaphore acquire (`_state_lock` at `line 96`, `_init_lock` at `line 104` — acquired on every request even after `_sent_connection_init` is `True` — `_max_streams_semaphore` at `line 131`, `_read_lock`, and `_write_lock`). Furthermore, concurrent multiplexed streams submitting `HEADERS` on the same event-loop tick each trigger a separate `_network_stream.write()` TLS record instead of coalescing queued outbound bytes.
+
+### 2. Verified Warm Paired Evidence (Local TLS 1.3 + HTTP/2 Loopback)
+| Workload | Baseline (`httpcore 1.0.9`) | Optimized (`D4` Prototype) | Delta / Speedup | Primary Bottleneck(s) Fixed |
+|---|---:|---:|---:|---|
+| **`POST 2 MiB` upload** | `112.9 ms` (`17.7 MB/s`) | **`19.4–19.8 ms` (`101.0–103.1 MB/s`)** | **`5.70x–5.82x` (`-82.5%` to `-82.8%`)** | M2 (`memoryview` offset + windowed flush) |
+| **`POST 4 MiB` upload** | `403.3 ms` (`9.9 MB/s`) | **`33.8 ms` (`118.2 MB/s`)** | **`11.92x` (`-91.6%`)** | M2 (eliminates `~512 MiB` quadratic copy) |
+| **Mixed slow + fast H2 tail** | `104.6 ms` (`3/16` fast stalled) | **`21.0 ms` (`0/16` stalled)** | **`-80%` tail latency** | M1 (reader/waiter decoupling off `_read_lock`) |
+| **`mux_small` (`C1–C4`)** | baseline | **`-18.1%` latency** | **`1.22x` faster** | C1 + C2 + C3 + C4 (zero empty writes / `WINDOW_UPDATE` / lock churn) |
+| **`mux_small` (`C1–C5`)** | baseline | **`-40.9%` latency** | **`1.69x` faster** | C1–C4 + C5 (mux write coalescing) |
+| **`stream_2mb` (`16 KiB` real-world servers)** | baseline | **`-16.2%` latency** | **`1.19x` faster** | C1 + C3 (`256 KiB` reads) + C4 *(boosts to `-26.1%` with `D5`)* |
+| **`stream_2mb` (`64 KiB`-capable servers)** | baseline | **`-35.2%` latency** | **`1.54x` faster** | C1 + C3 (`64 KiB` frames + `256 KiB` reads) + C4 *(boosts to `-42.5%` with `D5`)* |
+
+### 3. Proposed Upstream Fix Summary
+1. **M2 (`_send_stream_data`)**: Wrap `data` in `memoryview(data)` with an integer cursor `offset` (`offset < len(view)`) instead of slicing `data = data[chunk_size:]`; inside a single flow window, feed `send_data(stream_id, view[offset : offset + chunk_size])` across consecutive available frames (e.g. up to the current window or a bounded batch like `256 KiB`) before flushing `_write_outgoing_data()` once (automatically mirrors to `_sync/http2.py` via `scripts/unasync`).
+2. **M1 (Event-driven reader coordinator replacing FIFO `_read_lock` queueing)**: Maintain a per-stream waiter event map plus a dedicated flow-control (`stream_id=None`) waiter list for `_wait_for_outgoing_flow()` (`httpcore/_async/http2.py:500`) alongside a single active-reader flag (`_reader_active`). Before waiting, a stream checks `self._events[sid]` (and `_connection_terminated` / `_read_exception`) without blocking behind an active reader; if another task is already reading, it awaits its waiter event (mapping any wait timeout cleanly to `httpcore.ReadTimeout`, NOT `AsyncEvent.wait`'s hardcoded `PoolTimeout`). As soon as the active reader dispatches inbound frames, it wakes matching `self._events[sid]` stream waiters AND wakes flow-control (`stream_id=None`) waiters on `WindowUpdated` / `RemoteSettingsChanged` frames so neither fast reads nor concurrent uploads stall.
+3. **C1 (Empty-write fast path)**: Always check `if self._write_exception is not None: raise self._write_exception` first, and inside `async with self._write_lock:` skip calling `await self._network_stream.write(...)` when `data_to_send` is empty (paired with C4 `fast_acquire=True` to remove lock-yield overhead without depending on private `h2._data_to_send` or risking early-return races while another task is still flushing queued bytes; any unlocked pre-check must be scoped strictly to post-`acknowledge_received_data` calls where the caller does not require prior writes to have flushed).
+4. **C2 + C3 (Coupled `SETTINGS` & `READ_NUM_BYTES`)**: Set bounded `SettingCodes.INITIAL_WINDOW_SIZE` (removing the per-stream `increment_flow_control_window(..., stream_id=stream_id)` at `line 250`) and `SettingCodes.MAX_FRAME_SIZE: 65536` in `_send_connection_init()` **strictly paired** with BOTH `READ_NUM_BYTES = 256 * 1024` (`262,144 >= 65,545`) AND explicit `self._h2_state.max_inbound_frame_size = 65536` (do **not** rely on `update_settings()` alone — see C3 Risk below).
+5. **C4 + C5 (`_synchronization.py` & mux coalescing)**: Extend the `try / except BaseException: await self.aclose()` block (`lines 106-115`) through `line 129` (or initialize `_max_streams_semaphore` directly with `initial_value=1, max_value=local_settings_max_streams` to eliminate the 99-`await` drain loop), move `self._sent_connection_init = True` (`line 117`) strictly **after** `line 129`, and only then guard `if not self._sent_connection_init:` before acquiring `_init_lock`; adopt `fast_acquire=True` (or native `asyncio` uncontended fast path while preserving Trio checkpoints) for internal `httpcore` locks/semaphores; optionally coalesce same-tick multiplexed `HEADERS` writes behind a single flush pass.
+
+### 4. Risks & Compatibility Matrix
+| Change | Risk / Edge Case | Required Mitigation |
+|---|---|---|
+| **C1 (Empty-write skip)** | `h2.connection.H2Connection` exposes no public `has_data_to_send()` API (`self._data_to_send` is private); moreover, skipping `_write_lock` before checking `_data_to_send` lets Task A return early while Task B is still flushing Task A's drained bytes (or about to fail with `WriteError`), masking write completion / `_write_exception`. | Always check `if self._write_exception is not None: raise self._write_exception` first, and drain/skip `if not data_to_send: return` **inside** `async with self._write_lock:` (relying on C4 `fast_acquire=True` for zero-yield uncontended acquires); if an unlocked pre-check is ever used on post-`acknowledge_received_data`, request a public `h2` `has_data_to_send` API and restrict it strictly to non-flushing ACK paths. |
+| **M1 (Reader/waiter decoupling)** | (1) `_wait_for_outgoing_flow()` (`http2.py:500`) calls `_receive_events(request, stream_id=None)` waiting for `WindowUpdated`/`RemoteSettingsChanged`, which never enter `self._events[sid]` — missing a `stream_id=None` wakeup deadlocks concurrent uploads; (2) `AsyncEvent.wait(timeout)` (`_synchronization.py:142, 148, 291`) hardcodes raising `PoolTimeout` instead of `ReadTimeout`; (3) if the sole active reader is cancelled or times out, waiting sibling streams could deadlock without a replacement reader. | Maintain a separate `stream_id=None` waiter list signaled on `WindowUpdated`/`RemoteSettingsChanged` (or every read cycle); translate wait timeouts explicitly to `httpcore.ReadTimeout`; wrap the active reader loop in `try / finally:` that clears `_reader_active`, wakes all waiters on `_read_exception`/`_connection_terminated`, and promotes one remaining waiter to become the next active reader on cancellation or timeout. |
+| **C2 (`INITIAL_WINDOW_SIZE`)** | Per RFC 9113 §6.5.2 & §6.9.1, `SETTINGS_INITIAL_WINDOW_SIZE` controls **only** per-stream windows (the connection-level window stays capped at `65,535 + 2**24 ≈ 16 MiB` via stream-0 `WINDOW_UPDATE` at `http2.py:217`). Setting per-stream `INITIAL_WINDOW_SIZE` as large as the connection window lets one slow/unconsumed stream exhaust the shared `16 MiB` connection window and starve sibling streams. | Cap `SETTINGS_INITIAL_WINDOW_SIZE` conservatively below the connection window (e.g. `1 MiB`–`4 MiB` per stream vs `16 MiB` connection window) so a single unconsumed stream cannot starve siblings while still eliminating per-stream `WINDOW_UPDATE` frames on small requests. |
+| **C3 (`MAX_FRAME_SIZE` + `READ_NUM_BYTES`)** | (1) Live-reproduced **`h2==4.4.1` `FrameTooLargeError` crash traps**: passing `MAX_FRAME_SIZE: 65536` to `h2.settings.Settings(client=True, initial_values={...})` creates a 1-element deque (`h2/settings.py:153`), so `local_settings.acknowledge()` (`h2/settings.py:167`) returns `{}` and `H2Connection._local_settings_acked()` (`h2/connection.py:2003-2005`) leaves `self.max_inbound_frame_size == 16384`; **even calling `update_settings()` after `initiate_connection()` still crashes live with `FrameTooLargeError`** on coalesced `SETTINGS ACK + 64 KiB DATA` reads because `h2/connection.py:1516` copies `self.max_inbound_frame_size` into `self.incoming_buffer.max_frame_size` only once before iterating frames (not mid-loop after `_local_settings_acked()`). (2) Raising `MAX_FRAME_SIZE = 65536` without raising `READ_NUM_BYTES >= 65,545` splits every `64 KiB` frame across 2 reads. | Set `self._h2_state.max_inbound_frame_size = 65536` explicitly alongside `Settings(initial_values=...)` (required — do not rely on `update_settings()` alone unless `h2/connection.py:2005` is also patched to refresh `incoming_buffer.max_frame_size`), and land `SETTINGS_MAX_FRAME_SIZE = 65536` and `READ_NUM_BYTES = 262144` atomically in the same commit with a unit assertion `READ_NUM_BYTES >= MAX_FRAME_SIZE + 9`. |
+| **C4 (`_init_lock` double-check) & C5 (Fast locks / write coalescing)** | In `httpcore/_async/http2.py:106-129` and `_sync/http2.py:106-129`, `self._sent_connection_init = True` executes at `line 117` **before** `_max_streams_semaphore` is created (`line 126`) and drained across 99 `await` yields (`lines 128-129`), and the `try / except BaseException: await self.aclose()` guard ends at `line 115`. Guarding `_init_lock` without reordering lets concurrent async tasks steal semaphore permits (deadlocking the initializer inside `_init_lock`) and crashes multithreaded sync callers with `AttributeError`; cancelling mid-drain with `_sent_connection_init == False` would let the next caller re-send the HTTP/2 preface. Trio also requires explicit cancellation checkpoints. | Extend the `try / except BaseException: await self.aclose()` block through `line 129` (or initialize the semaphore directly with `initial_value=1, max_value=local_settings_max_streams`) and move `self._sent_connection_init = True` strictly **after** `line 129` before adding the fast-path check; keep Trio on Trio-native checkpointing (`trio.lowlevel.checkpoint_if_cancelled` / `trio.Lock`); coalesce writes only when multiple streams are active (zero extra tick on single-stream requests). |
+
+### 5. Verification Status
+- **Scope**: Currently a **proposal + local prototype diagnosis** (no standalone `httpcore` HTTP/2 `.patch` committed yet, unlike `D3` and `D5`).
+- **Evidence Basis**: All Section 2 measurements were collected on local `127.0.0.1:0` TLS 1.3 + HTTP/2 loopback sockets (5-to-7 warm paired alternating rounds, `httpcore==1.0.9`, `h2==4.4.1`, `OpenSSL 3.5.7`), paired with per-thread `sys.setprofile` client-only profiling and live `h2==4.4.1` frame/settings reproducers (including live verification of the `FrameTooLargeError` trap in `C3` and the `+81.25%` per-stream `WINDOW_UPDATE` overhead in `C2`).
+- **Required Before Upstream PR Submission**: Export a clean `scripts/unasync`-compatible patch for `encode/httpcore` and verify across both `asyncio` and `trio` (plus sync `HTTP2Connection`) covering concurrent POST uploads under `_wait_for_outgoing_flow`, active-reader cancellation & `ReadTimeout` handoff, `64 KiB` inbound frames, `GOAWAY`/`RST_STREAM`, and full `httpcore` + `httpx` test suites.
+
+---
+
+## D5. [HIGH · Performance | Target Upstream Repos: `python-hyper/h2` & `python-hyper/hyperframe`] Eliminate Eager `repr(frame)` & O(N) `binascii.hexlify` on Every HTTP/2 `DataFrame`
+
+- **Target Upstream Projects**:
+  - Primary: `python-hyper/h2` (audited & verified against `h2==4.4.1`; upstream repo layout `src/h2/connection.py`, installed package `h2/connection.py`)
+  - Companion: `python-hyper/hyperframe` (audited & verified against `hyperframe==6.1.0`; upstream repo layout `src/hyperframe/frame.py`, installed package `hyperframe/frame.py`)
+- **Ready-to-Apply Lab Patches** *(apply cleanly with `git apply --whitespace=error --check` against installed package copies, or `git apply --directory=src` against upstream `src/`-layout repos; zero edits to `venv/` or upstream pushes)*:
+  - [`benchmarks/lab/patches/h2_lazy_trace_logging.patch`](benchmarks/lab/patches/h2_lazy_trace_logging.patch) (1-line fix in `h2/connection.py:1543`)
+  - [`benchmarks/lab/patches/hyperframe_bounded_dataframe_repr.patch`](benchmarks/lab/patches/hyperframe_bounded_dataframe_repr.patch) (`-4/+3` O(1) fix in `hyperframe/frame.py:913-919`)
+- **Verification Test Suite**: [`tests/lab/test_h2_and_hyperframe_patches.py`](tests/lab/test_h2_and_hyperframe_patches.py) (`100.0%` statement + branch coverage, `ruff` + `mypy --strict` clean)
+
+### 1. Problem & Root Cause (`h2==4.4.1` + `hyperframe==6.1.0`)
+During HTTP/2 response streaming, pure-Python `h2` / `hyperframe` consumed **`34–43%`** of client CPU. Function-level profiling exposed an astonishing hot-path waste on **every single inbound HTTP/2 frame** even when logging is completely disabled (`DummyLogger`, the default in `H2Configuration` and `httpcore`):
+1. **Eager `repr(frame)` before `DummyLogger.trace()` no-op (`h2/connection.py:1543`)**:
+   ```python
+   # h2/connection.py:1543 (ONLY eager repr() in any logger call across all of h2!)
+   self.config.logger.trace("Received frame: %s", repr(frame))
+   ```
+   Python evaluates `repr(frame)` **before** calling `DummyLogger.trace(*vargs, **kwargs)` (a no-op!) or `OutputLogger.trace()` (which checks `if self.trace_level:` before formatting). This directly contradicts:
+   - **`h2/connection.py:1510-1512`** just 33 lines above in the exact same file, which already passes lazy `"%r"`:
+     ```python
+     self.config.logger.trace(
+         "Process received data on connection. Received data: %r", data,
+     )
+     ```
+   - **`h2/events.py:668-670`**, whose docstring explicitly warns:
+     > *"This function [`binascii.hexlify`] is relatively expensive, so it should not be called on the mainline of the code. It's safe to use in things like object repr methods though."*
+2. **Unbounded O(N) `binascii.hexlify(data)` truncated to 20 hex chars (`hyperframe/frame.py:913-919`)**:
+   Because `DataFrame` inherits `Frame.__repr__` (`hyperframe/frame.py:78-86`), every `repr(DataFrame)` calls `Frame._body_repr()` → `_raw_data_repr(self.serialize_body())`:
+   ```python
+   def _raw_data_repr(data: bytes | None) -> str:
+       if not data:
+           return "None"
+       r = binascii.hexlify(data).decode("ascii")
+       if len(r) > 20:
+           r = r[:20] + "..."
+       return "<hex:" + r + ">"
+   ```
+   `_raw_data_repr()` hex-encodes and ASCII-decodes the **entire `16 KiB` (or `64 KiB` / `1 MiB`) payload** — allocating `4×` payload size in temporary `bytes` + `str` objects — **only to immediately discard everything after the first 20 hex characters (`10` bytes)!** On a `2 MiB` HTTP/2 download (`128 × 16 KiB` `DataFrame`s), `h2` + `hyperframe` eagerly hex-encodes all `2 MiB` (`8 MiB` of transient allocations) solely to pass the resulting string to `DummyLogger.trace()`, which throws it away.
+
+### 2. Verified Warm 7-Round Paired TLS 1.3 HTTP/2 `2 MiB` Streaming Evidence
+| Benchmark Setup (7 Warm Paired Rounds, TLS 1.3 + HTTP/2, `2 MiB` Stream) | Stock (`h2` + `hyperframe`) | Patched | Delta / Speedup | Patch Tested / Notes |
+|---|---:|---:|---:|---|
+| **`16 KiB`-capped preframed loopback server** (`asyncio` backend) | `22,381 us` | **`19,278 us`** | **`-13.9%` (`1.16x` faster)** | `h2` lazy-trace patch alone *(boosts `D4 + D5` from `-16.2% → -26.1%` on `16 KiB` servers and `-35.2% → -42.5%` on `64 KiB` servers)* |
+| **Loopback `_TlsBenchServer` (`bench_h2_tls_loopback.py`, `default` backend)** | `31,296 us` (`63.9 MB/s`) | **`27,539 us` (`72.6 MB/s`)** | **`-12.0%` (`1.14x` faster)** | `h2` lazy-trace patch alone (zero edits to `httpx` or `httpcore`) |
+| **Loopback `_TlsBenchServer` (`bench_h2_tls_loopback.py`, opt-in `asyncio` backend)** | `23,868 us` (`83.8 MB/s`) | **`22,379 us` (`89.4 MB/s`)** | **`-6.2%` (`1.07x` faster)** | `hyperframe` O(1) `_raw_data_repr` patch alone (eliminates full-frame `hexlify` even if `repr(frame)` is called or tracing is enabled) |
+
+### 3. Exact Proposed Upstream Fixes
+1. **`python-hyper/h2` (`benchmarks/lab/patches/h2_lazy_trace_logging.patch`, `-1/+1` line)**:
+   ```diff
+   --- a/h2/connection.py
+   +++ b/h2/connection.py
+   @@ -1540,7 +1540,7 @@ class H2Connection:
+               Removed from the public API.
+            """
+            events: list[Event]
+   -        self.config.logger.trace("Received frame: %s", repr(frame))
+   +        self.config.logger.trace("Received frame: %r", frame)
+            try:
+                # I don't love using __class__ here, maybe reconsider it.
+                frames, events = self._frame_dispatch_table[frame.__class__](frame)
+   ```
+2. **`python-hyper/hyperframe` (`benchmarks/lab/patches/hyperframe_bounded_dataframe_repr.patch`, `-4/+3` lines)**:
+   ```diff
+   --- a/hyperframe/frame.py
+   +++ b/hyperframe/frame.py
+   @@ -913,10 +913,9 @@ class ExtensionFrame(Frame):
+    def _raw_data_repr(data: bytes | None) -> str:
+        if not data:
+            return "None"
+   -    r = binascii.hexlify(data).decode("ascii")
+   -    if len(r) > 20:
+   -        r = r[:20] + "..."
+   -    return "<hex:" + r + ">"
+   +    if len(data) > 10:
+   +        return "<hex:" + binascii.hexlify(data[:10]).decode("ascii") + "...>"
+   +    return "<hex:" + binascii.hexlify(data).decode("ascii") + ">"
+
+
+    _FRAME_CLASSES: list[type[Frame]] = [
+   ```
+   *(Note: Fixing `_raw_data_repr` centrally accelerates all 5 callers in `hyperframe/frame.py` — `DataFrame` via `Frame._body_repr`, `HeadersFrame`, `PushPromiseFrame`, `ContinuationFrame`, and `ExtensionFrame` — while preserving exact padded `DataFrame` `serialize_body()` formatting. As a minor optional follow-up for `hyperframe` maintainers, `DataFrame.serialize_body()` could also return `self.data` directly when unpadded to skip its `b"".join` copy during `repr(DataFrame)`.)*
+
+### 4. Risks & Compatibility
+- **Output parity (100% identical)**: Because Python's `"%r" % (frame,)` invokes `repr(frame)` identically to `"%s" % (repr(frame),)`, log output for `OutputLogger(trace_level=True)`, `logging.Logger`-style custom loggers, and direct `repr(frame)` calls is **100% byte-for-byte identical** across all frame types (`DataFrame` unpadded/padded, `HeadersFrame`, `SettingsFrame`, `ContinuationFrame`, `ExtensionFrame`, etc.) and all payload lengths (`None`, `0`, `1..10`, `11+`, `16 KiB`, `64 KiB`, `1 MiB`).
+- **Subtle third-party test-mock caveat**: The only conceivable compatibility edge case is a custom third-party `logger.trace(fmt, *args)` mock in downstream unit tests that inspects raw `args[0]` and asserts `isinstance(args[0], str)` rather than formatting `fmt % args` or accepting `hyperframe.frame.Frame` objects. This is easy to document in `h2`'s release notes and is already inconsistent with `h2/connection.py:1510`, which passes raw `bytes`/`Buffer` to `logger.trace("... %r", data)`, and `h2/stream.py`, which passes `H2Stream` objects to `"%r"`.
+
+### 5. Verification (`tests/lab/test_h2_and_hyperframe_patches.py`)
+- Verified cleanly with `ruff format --diff`, `ruff check`, `mypy --strict`, and `100.0%` statement + branch coverage (`216/216` statements, `8/8` branches):
+  1. Both patches pass `git apply --whitespace=error --check`, `git apply`, and reverse `git apply -R --check` on isolated `tmp_path` copies of `h2/connection.py` and `hyperframe/frame.py` (SHA-256 verified zero mutation to `venv/`).
+  2. Real `H2Connection` frame exchange verifies `DataFrame.__repr__` is called **`0` times** under both default `DummyLogger()` and `OutputLogger(trace_level=False)` (vs once per `DataFrame` on stock `h2`), while `OutputLogger(file=buf, trace_level=True)` and custom lazy loggers produce **100% byte-for-byte identical** output to stock `h2`.
+  3. Patched `hyperframe._raw_data_repr` matches stock output byte-for-byte across `None`, `b""`, `b"\x00"`, every length `1..12`, `16 KiB`, `64 KiB`, padded & unpadded `DataFrame`, `HeadersFrame`, `ContinuationFrame`, `PushPromiseFrame`, and `ExtensionFrame`, while provably passing at most **`10` bytes** to `binascii.hexlify()` even on a `1 MiB` payload.
 
 

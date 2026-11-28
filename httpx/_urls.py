@@ -380,10 +380,17 @@ class URL:
         if isinstance(other, URL):
             return self._uri_reference == other._uri_reference
         if isinstance(other, str):
-            if str(self._uri_reference) == other:
+            ref = self._uri_reference
+            if str(ref) == other and (
+                ref.authority
+                or (
+                    not ref.path.startswith("//")
+                    and (ref.scheme or ":" not in ref.path.split("/", 1)[0])
+                )
+            ):
                 return True
             try:
-                return self._uri_reference == URL(other)._uri_reference
+                return ref == URL(other)._uri_reference
             except InvalidURL:
                 return False
         return False

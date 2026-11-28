@@ -124,6 +124,9 @@ class UseClientDefault:
 
 USE_CLIENT_DEFAULT = UseClientDefault()
 _DEFAULT_AUTH = Auth()
+_DEFAULT_AUTH_FLOW = Auth.auth_flow
+_DEFAULT_SYNC_AUTH_FLOW = Auth.sync_auth_flow
+_DEFAULT_ASYNC_AUTH_FLOW = Auth.async_auth_flow
 
 
 logger = logging.getLogger("httpx")
@@ -576,6 +579,10 @@ class BaseClient:
 
             # Update the Host header.
             headers["Host"] = url.netloc.decode("ascii")
+        elif url.netloc != request.url.netloc and headers.get(
+            "Host"
+        ) == request.url.netloc.decode("ascii"):
+            headers["Host"] = url.netloc.decode("ascii")
 
         if method != request.method and method == "GET":
             # If we've switched to a 'GET' request, then strip any headers which
@@ -965,7 +972,13 @@ class Client(BaseClient):
         follow_redirects: bool,
         history: list[Response],
     ) -> Response:
-        if type(auth) is Auth:
+        if (
+            auth is _DEFAULT_AUTH
+            and Auth.auth_flow is _DEFAULT_AUTH_FLOW
+            and Auth.sync_auth_flow is _DEFAULT_SYNC_AUTH_FLOW
+            and not Auth.requires_request_body
+            and not Auth.requires_response_body
+        ):
             return self._send_handling_redirects(
                 request,
                 follow_redirects=follow_redirects,
@@ -1013,7 +1026,7 @@ class Client(BaseClient):
         history: list[Response],
     ) -> Response:
         while True:
-            if (
+            if self.max_redirects < 0 or (
                 history
                 and sum(1 for r in history if r.has_redirect_location)
                 > self.max_redirects
@@ -1747,7 +1760,13 @@ class AsyncClient(BaseClient):
         follow_redirects: bool,
         history: list[Response],
     ) -> Response:
-        if type(auth) is Auth:
+        if (
+            auth is _DEFAULT_AUTH
+            and Auth.auth_flow is _DEFAULT_AUTH_FLOW
+            and Auth.async_auth_flow is _DEFAULT_ASYNC_AUTH_FLOW
+            and not Auth.requires_request_body
+            and not Auth.requires_response_body
+        ):
             return await self._send_handling_redirects(
                 request,
                 follow_redirects=follow_redirects,
@@ -1796,7 +1815,7 @@ class AsyncClient(BaseClient):
         history: list[Response],
     ) -> Response:
         while True:
-            if (
+            if self.max_redirects < 0 or (
                 history
                 and sum(1 for r in history if r.has_redirect_location)
                 > self.max_redirects

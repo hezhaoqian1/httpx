@@ -63,18 +63,24 @@ class DeflateDecoder(ContentDecoder):
     See: https://stackoverflow.com/questions/1838699
     """
 
+    _FALLBACK_BUFFER_LIMIT = 64
+
     def __init__(self) -> None:
         self.first_attempt = True
         self.decompressor = zlib.decompressobj()
         self._buffer = b""
+        self._fallback_buffer = b""
         self.seen_data = False
+        self._flushed = False
 
     def decode(self, data: bytes) -> bytes:
         if not data:
             return b""
+        if self._flushed or self.decompressor.eof:
+            raise DecodingError("Unexpected trailing data after deflate stream")
 
         self.seen_data = True
-        if self.first_attempt:
+        if self.first_attempt and not self._fallback_buffer:
             data = self._buffer + data
             if len(data) < 2:
                 self._buffer = data
@@ -82,22 +88,45 @@ class DeflateDecoder(ContentDecoder):
             self._buffer = b""
 
         was_first_attempt = self.first_attempt
-        self.first_attempt = False
         try:
-            return self.decompressor.decompress(data)
+            output = self.decompressor.decompress(data)
         except zlib.error as exc:
-            if was_first_attempt:
+            if was_first_attempt and "incorrect data check" not in str(exc):
+                replay = self._fallback_buffer + data
+                self.first_attempt = False
+                self._fallback_buffer = b""
                 self.decompressor = zlib.decompressobj(-zlib.MAX_WBITS)
-                return self.decode(data)
+                return self.decode(replay)
             raise DecodingError(str(exc)) from exc
+
+        if self.decompressor.unused_data:
+            raise DecodingError("Unexpected trailing data after deflate stream")
+        if was_first_attempt:
+            if (
+                output
+                or self.decompressor.eof
+                or len(self._fallback_buffer) + len(data) > self._FALLBACK_BUFFER_LIMIT
+            ):
+                self.first_attempt = False
+                self._fallback_buffer = b""
+            else:
+                self._fallback_buffer += data
+        return output
 
     def flush(self) -> bytes:
         if not self.seen_data:
             return b""
+        if self._flushed:
+            if not self.decompressor.eof:
+                raise DecodingError("Deflate data is incomplete")
+            return b""
+        self._flushed = True
         try:
             data = self._buffer
             self._buffer = b""
-            output = self.decompressor.decompress(data) + self.decompressor.flush()
+            output = (
+                self.decompressor.decompress(data) if data else b""
+            ) + self.decompressor.flush()
         except zlib.error as exc:  # pragma: no cover
             raise DecodingError(str(exc)) from exc
         if not self.decompressor.eof:
@@ -229,6 +258,8 @@ class ZStandardDecoder(ContentDecoder):
         self.seen_data = True
         output = io.BytesIO()
         try:
+            if self.decompressor.eof:
+                self.decompressor = zstandard.ZstdDecompressor().decompressobj()
             output.write(self.decompressor.decompress(data))
             while self.decompressor.eof and self.decompressor.unused_data:
                 unused_data = self.decompressor.unused_data
@@ -386,13 +417,28 @@ class TextDecoder:
     """
 
     def __init__(self, encoding: str = "utf-8") -> None:
+        self._encoding_name = codecs.lookup(encoding).name
         self.decoder = codecs.getincrementaldecoder(encoding)(errors="replace")
 
+    def _decode(self, data: bytes, *, final: bool) -> str:
+        try:
+            return self.decoder.decode(data, final)
+        except UnicodeError:
+            if self._encoding_name in ("utf-16", "utf-32"):
+                buffered = self.decoder.getstate()[0]
+                fallback = (
+                    "utf-16-le" if self._encoding_name == "utf-16" else "utf-32-le"
+                )
+                self._encoding_name = fallback
+                self.decoder = codecs.getincrementaldecoder(fallback)(errors="replace")
+                return self.decoder.decode(buffered + data, final)
+            raise
+
     def decode(self, data: bytes) -> str:
-        return self.decoder.decode(data)
+        return self._decode(data, final=False)
 
     def flush(self) -> str:
-        return self.decoder.decode(b"", True)
+        return self._decode(b"", final=True)
 
 
 _NEWLINE_CHARS = frozenset("\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029")

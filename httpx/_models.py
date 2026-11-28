@@ -105,15 +105,22 @@ async def _aclosing_iter(
                 await aclose()
 
 
+_DISALLOWED_TEXT_ENCODINGS = frozenset({"idna", "punycode", "undefined"})
+
+
 def _is_known_encoding(encoding: str) -> bool:
     """
-    Return `True` if `encoding` is a known codec.
+    Return `True` if `encoding` is a known text codec usable with `TextDecoder`.
     """
     try:
-        codecs.lookup(encoding)
-    except LookupError:
+        codec_info = codecs.lookup(encoding)
+    except (LookupError, ValueError):
         return False
-    return True
+    if not getattr(codec_info, "_is_text_encoding", True):
+        return False
+    if codec_info.name in _DISALLOWED_TEXT_ENCODINGS:
+        return False
+    return codec_info.incrementaldecoder is not None
 
 
 def _normalize_header_key(key: str | bytes, encoding: str | None = None) -> bytes:
@@ -139,7 +146,10 @@ def _parse_content_type_charset(content_type: str) -> str | None:
     # See: https://peps.python.org/pep-0594/#cgi
     msg = email.message.Message()
     msg["content-type"] = content_type
-    return msg.get_content_charset(failobj=None)
+    try:
+        return msg.get_content_charset(failobj=None)
+    except ValueError:
+        return None
 
 
 def _skip_link_ows(value: str, i: int) -> int:
@@ -924,7 +934,10 @@ class Response:
                 if isinstance(self.default_encoding, str):
                     encoding = self.default_encoding
                 elif hasattr(self, "_content"):
-                    encoding = self.default_encoding(self._content)
+                    detected = self.default_encoding(self._content)
+                    encoding = (
+                        detected if detected and _is_known_encoding(detected) else None
+                    )
                 else:
                     return "utf-8"
             self._encoding = encoding or "utf-8"

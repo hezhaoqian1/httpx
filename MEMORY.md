@@ -3,7 +3,7 @@
 - **Workspace**: `D:\oss-labs\httpx`
 - **Branch**: `ai-lab/httpx-hardening` (Base: `e347fb5`, HTTPX `0.29.0`)
 - **Python Toolchain**: `venv\Scripts\python.exe` (CPython 3.12.14), `venv\Scripts\pytest.exe`, `venv\Scripts\mypy.exe`, `venv\Scripts\ruff.exe`, `venv\Scripts\coverage.exe`
-- **Heartbeat Task**: `b49efedc-9fc6-4493-991b-722e904626f1/task-2388` (`*/15 * * * *`, `IsDaemon: true`; silent when idle — zero tool calls and no chat recap; update `HOURLY_BRIEF.md` only on commits, milestones, or new decisions)
+- **Heartbeat Task**: `b49efedc-9fc6-4493-991b-722e904626f1/task-2758` (`*/15 * * * *`, `IsDaemon: true`; silent when idle — zero tool calls and no chat recap; update `HOURLY_BRIEF.md` only on commits, milestones, or new decisions)
 
 ## Ephemeral Subagent & Small-Batch Commit Workflow (Effective 2026-11-28)
 - **Small-Batch Commit Rule (User Directive 22:55, Mandatory)**: Commit EVERY self-contained small slice (1–4 files) immediately once it passes static/test/coverage/review gates — commit frequency MUST stay ahead of change accumulation; NEVER pile up 10+ uncommitted files across a whole round.
@@ -54,7 +54,9 @@
 29. `35e6d63` `perf(lab): add verified httpcore O(1) pool patch, 6-scenario correctness suite, TLS 1.3 HTTP/2 benchmark, and D3 upstream proposal` (Phase 5; `VERDICT: APPROVE`; `602/602` + `274/274 = 100%`; `2,056 passed, 0 failed` on isolated patched `httpcore` copy; pushed)
 30. `7594b80` `fix(models,decoders): harden RFC 8288 Link parser, gzip/deflate EOF integrity, and x-gzip/unsupported Content-Encoding` (PR-13; `VERDICT: APPROVE`; `190 failed -> 322 passed`, `680/680` + `46/46 = 100%` stmt+branch cov; `2,378 passed, 0 failed`; pushed)
 31. `7755924` `perf(lab): add verified h2/hyperframe lazy-trace & O(1) repr patches and D4/D5 upstream proposals` (`VERDICT: APPROVE`; `3/3`, `216/216` + `8/8 = 100%` cov; pending `github` GCM re-auth push)
-32. PR-14 (committing now): cookie origin/prefix/IP isolation, direct+proxy port `>65535` 5-way guard, `NO_PROXY` IDN/wildcard/CIDR hardening, stream/generator/pipe/ASGI/WSGI parity, and `_asyncio_backend` `2M/512K` watermarks (`VERDICT: APPROVE`; `280/280` modified lines + `1,189/1,189` test stmts = 100%; `2,425 passed, 0 failed, 1 skipped`)
+32. `15bb8d4` `fix(security,parity,perf): harden cookie/port/NO_PROXY isolation, stream/ASGI/WSGI lifecycle, and asyncio H2 read watermarks` (PR-14; `VERDICT: APPROVE`; `280/280` modified lines + `1,189/1,189` test stmts = 100%; `2,425 passed, 0 failed, 1 skipped`)
+33. `86bba3a` `fix(decoders): reject deflate trailing data/Adler-32 bypass, fix zstd multi-frame reset and BOM-less UTF-16/32` (PR-15A; `VERDICT: APPROVE`; `9 failed -> 411 passed`, `42/42` modified lines + `140/140` & `14/14` branches = 100%; `2,434 passed, 0 failed`)
+34. PR-15B (committing now): harden `_parse_content_type_charset` RFC 2231 `%00` `ValueError`, `_is_known_encoding` non-text/disallowed codecs, and callable `default_encoding` validation (`VERDICT: APPROVE`; `4 failed -> 110 passed`, `14/14` modified lines + `70/70` & `8/8` branches = 100%; `2,438 passed, 0 failed`)
 - **Upstream PR branches pushed to `github` fork (`origin/master` `e347fb5`)**: `upstream/harden-digest-auth` (`7d2405a`), `upstream/harden-multipart-headers` (`c9a1e27`), `upstream/harden-redirect-and-url-parsing` (`a06eb70`).
 
 ## Environment Notes

@@ -560,7 +560,7 @@ class DigestAuth(Auth):
     def _resolve_qop(self, qop: bytes | None, request: Request) -> bytes | None:
         if qop is None:
             return None
-        qops = [item.strip() for item in qop.split(b",")]
+        qops = [item.strip().lower() for item in qop.split(b",")]
         if b"auth" in qops:
             return b"auth"
 

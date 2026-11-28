@@ -15,7 +15,7 @@
 ## Active Persistent Subagent Roster
 | Role | Type | `conversationId` | Ownership / Scope | Status |
 |---|---|---|---|---|
-| **Read-Only Reviewer & Protocol Auditor** | `research` | `1ea899e7-aa96-4830-96e7-c63d2ddaef81` | Read-only pre-commit diff review (`VERDICT: APPROVE` / `REQUEST_CHANGES`) & targeted protocol/decoder audits (ZERO writes) | Active (idle — approved PR-18A, ready for PR-18B) |
+| **Read-Only Reviewer & Protocol Auditor** | `research` | `1ea899e7-aa96-4830-96e7-c63d2ddaef81` | Read-only pre-commit diff review (`VERDICT: APPROVE` / `REQUEST_CHANGES`) & targeted protocol/decoder audits (ZERO writes) | Active (idle — approved PR-18B, ready for PR-19A) |
 
 ## Retired Persistent Subagents — Final Handover Log (DO NOT revive/dispatch)
 
@@ -67,7 +67,8 @@
 36. `b3f1948` `fix(transport): preserve replayable ASGI streams across redirects and close inner WSGI generators` (PR-16B; `VERDICT: APPROVE`; `3 failed -> 132 passed`, `wsgi.py` 100% + `asgi.py` modified 100% + `120/120` & `14/14` branches = 100%; `2,445 passed, 0 failed`)
 37. `e85f8eb` `fix(models): enforce RFC 8288 link rules, immutable bytes fast paths, subclass guards, and atomic cross-encoding Headers.update` (PR-17A; `VERDICT: APPROVE`; `5 failed -> 467 passed`, `42/42` modified lines + `113/113` & `4/4` branches = 100%; `2,450 passed, 0 failed`)
 38. `5e39b75` `fix(decoders,models): coerce ByteChunker bytes, enforce RFC 9110 Content-Encoding OWS, and harden Brotli/Zstd/TextDecoder edges` (PR-17B; `VERDICT: APPROVE`; `6 failed -> 487 passed`, `35/35` modified lines + `120/120` & `8/8` branches = 100%; `2,456 passed, 0 failed`)
-39. PR-18A (committing now): update canonical IPv6 redirect `Host`, gate default-auth fast path on `_DEFAULT_AUTH` sentinel + class guards, restore `max_redirects < 0`, and close `URL.__eq__()` transitivity ambiguities (`VERDICT: APPROVE`; `10 failed -> 210 passed`, `12/12` modified lines + `136/136` & `4/4` branches = 100%; `2,466 passed, 0 failed`)
+39. `c0a42e6` `fix(client,urls): update IPv6 canonical redirect Host, harden default-auth/max_redirects, and fix URL.__eq__ transitivity` (PR-18A; `VERDICT: APPROVE`; `10 failed -> 210 passed`, `12/12` modified lines + `136/136` & `4/4` branches = 100%; `2,466 passed, 0 failed`)
+40. PR-18B (committing now): redact sensitive headers in `Proxy.__repr__()`, make `DigestAuth._resolve_qop()` case-insensitive, and use O(N) quote-aware multipart boundary scanner (`VERDICT: APPROVE`; `5 failed -> 282 passed`, `44/44` modified lines + `43/43` & `6/6` branches = 100%; `2,471 passed, 0 failed`)
 - **Upstream PR branches pushed to `github` fork (`origin/master` `e347fb5`)**: `upstream/harden-digest-auth` (`7d2405a`), `upstream/harden-multipart-headers` (`c9a1e27`), `upstream/harden-redirect-and-url-parsing` (`a06eb70`).
 
 ## Environment Notes

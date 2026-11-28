@@ -64,13 +64,49 @@ def get_multipart_boundary_from_content_type(
         return None
     # parse boundary according to
     # https://www.rfc-editor.org/rfc/rfc2046#section-5.1.1
-    for section in params.split(b";"):
-        stripped = section.strip(b" \t")
-        if stripped.lower().startswith(b"boundary="):
-            boundary = stripped[len(b"boundary=") :]
-            if len(boundary) >= 2 and boundary[:1] == boundary[-1:] == b'"':
-                boundary = boundary[1:-1]
-            return boundary or None
+    n = len(params)
+    i = 0
+    while i < n:
+        while i < n and params[i] in b" \t;":
+            i += 1
+        if i >= n:
+            break
+        key_start = i
+        while i < n and params[i] not in b"=;":
+            i += 1
+        key = params[key_start:i].strip(b" \t").lower()
+        if i >= n or params[i] == ord(";"):
+            continue
+        i += 1  # skip '='
+        while i < n and params[i] in b" \t":
+            i += 1
+        if i < n and params[i] == ord('"'):
+            val_start = i
+            i += 1
+            buf = bytearray()
+            closed = False
+            while i < n:
+                ch = params[i]
+                if ch == ord("\\") and i + 1 < n:
+                    buf.append(params[i + 1])
+                    i += 2
+                elif ch == ord('"'):
+                    i += 1
+                    closed = True
+                    break
+                else:
+                    buf.append(ch)
+                    i += 1
+            value = bytes(buf) if closed else params[val_start:]
+            while i < n and params[i] != ord(";"):
+                i += 1
+        else:
+            val_start = i
+            while i < n and params[i] != ord(";"):
+                i += 1
+            value = params[val_start:i].strip(b" \t")
+        if key == b"boundary":
+            return value or None
     return None
 
 

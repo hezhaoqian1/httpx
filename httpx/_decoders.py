@@ -194,6 +194,7 @@ class BrotliDecoder(ContentDecoder):
 
         self.decompressor = brotli.Decompressor()
         self.seen_data = False
+        self._flushed = False
         self._decompress: typing.Callable[[bytes], bytes]
         if hasattr(self.decompressor, "decompress"):
             # The 'brotlicffi' package.
@@ -205,6 +206,11 @@ class BrotliDecoder(ContentDecoder):
     def decode(self, data: bytes) -> bytes:
         if not data:
             return b""
+        if self._flushed or (
+            hasattr(self.decompressor, "is_finished")
+            and self.decompressor.is_finished()
+        ):
+            raise DecodingError("Unexpected trailing data after brotli stream")
         self.seen_data = True
         try:
             return self._decompress(data)
@@ -212,22 +218,21 @@ class BrotliDecoder(ContentDecoder):
             raise DecodingError(str(exc)) from exc
 
     def flush(self) -> bytes:
-        if not self.seen_data:
+        if not self.seen_data or self._flushed:
             return b""
         try:
             if hasattr(self.decompressor, "finish"):
                 # Only available in the 'brotlicffi' package.
-
-                # As the decompressor decompresses eagerly, this
-                # will never actually emit any data. However, it will potentially throw
-                # errors if a truncated or damaged data stream has been used.
-                self.decompressor.finish()  # pragma: no cover
+                output: bytes | None = self.decompressor.finish()
             elif (
                 hasattr(self.decompressor, "is_finished")
                 and not self.decompressor.is_finished()
             ):
                 raise DecodingError("Brotli data is incomplete")
-            return b""
+            else:
+                output = b""
+            self._flushed = True
+            return output or b""
         except brotli.error as exc:  # pragma: no cover
             raise DecodingError(str(exc)) from exc
 
@@ -250,10 +255,13 @@ class ZStandardDecoder(ContentDecoder):
 
         self.decompressor = zstandard.ZstdDecompressor().decompressobj()
         self.seen_data = False
+        self._flushed = False
 
     def decode(self, data: bytes) -> bytes:
         if not data:
             return b""
+        if self._flushed:
+            raise DecodingError("Unexpected trailing data after zstd stream")
         assert zstandard is not None
         self.seen_data = True
         output = io.BytesIO()
@@ -270,7 +278,7 @@ class ZStandardDecoder(ContentDecoder):
         return output.getvalue()
 
     def flush(self) -> bytes:
-        if not self.seen_data:
+        if not self.seen_data or self._flushed:
             return b""
         try:
             ret = self.decompressor.flush()  # note: this is a no-op
@@ -278,6 +286,7 @@ class ZStandardDecoder(ContentDecoder):
             raise DecodingError(str(exc)) from exc
         if not self.decompressor.eof:
             raise DecodingError("Zstandard data is incomplete")  # pragma: no cover
+        self._flushed = True
         return bytes(ret)
 
 
@@ -318,12 +327,13 @@ class ByteChunker:
         self._chunk_size = chunk_size
 
     def decode(self, content: bytes) -> list[bytes]:
-        chunk_size = self._chunk_size
-        if chunk_size is None:
-            return [content] if content else []
-
         if not content:
             return []
+        if type(content) is not bytes:
+            content = bytes(content)
+        chunk_size = self._chunk_size
+        if chunk_size is None:
+            return [content]
 
         if not self._buffer:
             if len(content) < chunk_size:
@@ -417,8 +427,14 @@ class TextDecoder:
     """
 
     def __init__(self, encoding: str = "utf-8") -> None:
-        self._encoding_name = codecs.lookup(encoding).name
-        self.decoder = codecs.getincrementaldecoder(encoding)(errors="replace")
+        codec_info = codecs.lookup(encoding)
+        if (
+            not getattr(codec_info, "_is_text_encoding", True)
+            or codec_info.incrementaldecoder is None
+        ):
+            raise LookupError(f"unknown text encoding: {encoding!r}")
+        self._encoding_name = codec_info.name
+        self.decoder = codec_info.incrementaldecoder(errors="replace")
 
     def _decode(self, data: bytes, *, final: bool) -> str:
         try:

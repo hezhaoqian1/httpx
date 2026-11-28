@@ -15,7 +15,7 @@
 ## Active Persistent Subagent Roster
 | Role | Type | `conversationId` | Ownership / Scope | Status |
 |---|---|---|---|---|
-| **Read-Only Reviewer & Protocol Auditor** | `research` | `1ea899e7-aa96-4830-96e7-c63d2ddaef81` | Read-only pre-commit diff review (`VERDICT: APPROVE` / `REQUEST_CHANGES`) & targeted protocol/decoder audits (ZERO writes) | Active (auditing remaining decoder edge paths) |
+| **Read-Only Reviewer & Protocol Auditor** | `research` | `1ea899e7-aa96-4830-96e7-c63d2ddaef81` | Read-only pre-commit diff review (`VERDICT: APPROVE` / `REQUEST_CHANGES`) & targeted protocol/decoder audits (ZERO writes) | Active (idle — approved PR-17B, ready for PR-18A) |
 
 ## Retired Persistent Subagents — Final Handover Log (DO NOT revive/dispatch)
 
@@ -65,7 +65,8 @@
 34. `131339b` `fix(models): reject RFC 2231 NUL/non-text charsets and validate callable default_encoding` (PR-15B; `VERDICT: APPROVE`; `4 failed -> 110 passed`, `14/14` modified lines + `70/70` & `8/8` branches = 100%; `2,438 passed, 0 failed`)
 35. `7b46883` `fix(transport): abort asyncio transport on pending-write close, reject NaN timeouts, and align start_tls/write errors` (PR-16A; `VERDICT: APPROVE`; `4 failed -> 58 passed`, `31/31` modified lines + `183/183` test stmts = 100%; `2,442 passed, 0 failed`)
 36. `b3f1948` `fix(transport): preserve replayable ASGI streams across redirects and close inner WSGI generators` (PR-16B; `VERDICT: APPROVE`; `3 failed -> 132 passed`, `wsgi.py` 100% + `asgi.py` modified 100% + `120/120` & `14/14` branches = 100%; `2,445 passed, 0 failed`)
-37. PR-17A (committing now): harden RFC 8288 `Link` parsing/per-header isolation, immutable `bytes` fast paths, `Response`/`Cookies` subclass & instance-shadowing guards, and atomic cross-encoding `Headers.update()` (`VERDICT: APPROVE`; `5 failed -> 467 passed`, `42/42` modified lines + `113/113` & `4/4` branches = 100%; `2,450 passed, 0 failed`)
+37. `e85f8eb` `fix(models): enforce RFC 8288 link rules, immutable bytes fast paths, subclass guards, and atomic cross-encoding Headers.update` (PR-17A; `VERDICT: APPROVE`; `5 failed -> 467 passed`, `42/42` modified lines + `113/113` & `4/4` branches = 100%; `2,450 passed, 0 failed`)
+38. PR-17B (committing now): harden `ByteChunker` exact-`bytes` coercion, strict RFC 9110 `Content-Encoding` OWS, `BrotliDecoder`/`ZStandardDecoder` post-`flush()` & legacy-brotli guards, and `TextDecoder` non-text codec rejection (`VERDICT: APPROVE`; `6 failed -> 487 passed`, `35/35` modified lines + `120/120` & `8/8` branches = 100%; `2,456 passed, 0 failed`)
 - **Upstream PR branches pushed to `github` fork (`origin/master` `e347fb5`)**: `upstream/harden-digest-auth` (`7d2405a`), `upstream/harden-multipart-headers` (`c9a1e27`), `upstream/harden-redirect-and-url-parsing` (`a06eb70`).
 
 ## Environment Notes

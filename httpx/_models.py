@@ -1037,17 +1037,20 @@ class Response:
                 return self._decoder
 
             decoders: list[ContentDecoder] = []
-            values = self.headers.get_list("content-encoding", split_commas=True)
-            for value in values:
-                value = value.strip().lower()
-                if not value:
+            for header in self.headers.get_list("content-encoding"):
+                for raw_value in header.split(","):
+                    value = raw_value.strip(" \t").lower()
+                    if not value:
+                        continue
+                    value = _CONTENT_ENCODING_ALIASES.get(value, value)
+                    decoder_cls = SUPPORTED_DECODERS.get(value)
+                    if decoder_cls is None:
+                        decoders.clear()
+                        break
+                    decoders.append(decoder_cls())
+                else:
                     continue
-                value = _CONTENT_ENCODING_ALIASES.get(value, value)
-                decoder_cls = SUPPORTED_DECODERS.get(value)
-                if decoder_cls is None:
-                    decoders.clear()
-                    break
-                decoders.append(decoder_cls())
+                break
 
             if len(decoders) == 1:
                 self._decoder = decoders[0]

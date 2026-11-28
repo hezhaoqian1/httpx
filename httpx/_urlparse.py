@@ -232,7 +232,7 @@ class ParseResult(typing.NamedTuple):
         )
 
 
-def _validate_component(key: str, value: str) -> None:
+def _validate_component_text(key: str, value: str) -> None:
     if len(value) > MAX_URL_LENGTH:
         raise InvalidURL(f"URL component '{key}' too long")
 
@@ -247,6 +247,10 @@ def _validate_component(key: str, value: str) -> None:
             f"{char!r} at position {idx}."
         )
         raise InvalidURL(error)
+
+
+def _validate_component(key: str, value: str) -> None:
+    _validate_component_text(key, value)
 
     # Ensure that keyword arguments match as a valid regex.
     if not COMPONENT_REGEX[key].fullmatch(value):
@@ -289,12 +293,6 @@ def _normalize_and_validate_kwargs(kwargs: dict[str, str | None]) -> None:
         netloc = kwargs.pop("netloc") or ""
         kwargs["host"], kwargs["port"] = _split_netloc(netloc)
 
-    # Replace "username" and/or "password" with "userinfo".
-    if "username" in kwargs or "password" in kwargs:
-        username = quote(kwargs.pop("username", "") or "", safe=USERNAME_SAFE)
-        password = quote(kwargs.pop("password", "") or "", safe=PASSWORD_SAFE)
-        kwargs["userinfo"] = f"{username}:{password}" if password else username
-
     # Replace "raw_path" with "path" and "query".
     if "raw_path" in kwargs:
         kwargs["path"], kwargs["query"] = _split_raw_path(kwargs.pop("raw_path"))
@@ -311,6 +309,33 @@ def _normalize_and_validate_kwargs(kwargs: dict[str, str | None]) -> None:
     for key, value in kwargs.items():
         if value is not None:
             _validate_component(key, value)
+
+
+def _merge_userinfo_credentials(
+    existing_userinfo: str,
+    has_username: bool,
+    raw_username: str | None,
+    has_password: bool,
+    raw_password: str | None,
+) -> str:
+    existing_user, _, existing_pass = existing_userinfo.partition(":")
+    if has_username:
+        if raw_username is not None:
+            _validate_component_text("username", raw_username)
+        username = quote(raw_username or "", safe=USERNAME_SAFE)
+    else:
+        username = quote(existing_user, safe=USERNAME_SAFE)
+
+    if has_password:
+        if raw_password is not None:
+            _validate_component_text("password", raw_password)
+        password = quote(raw_password or "", safe=PASSWORD_SAFE)
+    else:
+        password = quote(existing_pass, safe=USERINFO_SAFE)
+
+    userinfo = f"{username}:{password}" if password else username
+    _validate_component("userinfo", userinfo)
+    return userinfo
 
 
 def urlparse(url: str = "", **kwargs: str | None) -> ParseResult:
@@ -331,6 +356,11 @@ def urlparse(url: str = "", **kwargs: str | None) -> ParseResult:
             f"Invalid non-printable ASCII character in URL, {char!r} at position {idx}."
         )
         raise InvalidURL(error)
+
+    has_username = "username" in kwargs
+    raw_username = kwargs.pop("username", None)
+    has_password = "password" in kwargs
+    raw_password = kwargs.pop("password", None)
 
     if kwargs:
         _normalize_and_validate_kwargs(kwargs)
@@ -359,6 +389,10 @@ def urlparse(url: str = "", **kwargs: str | None) -> ParseResult:
     # * 'userinfo' and 'host' may be empty strings.
     # * 'port' may be 'None'.
     userinfo = kwargs.get("userinfo", authority_dict["userinfo"]) or ""
+    if has_username or has_password:
+        userinfo = _merge_userinfo_credentials(
+            userinfo, has_username, raw_username, has_password, raw_password
+        )
     host = kwargs.get("host", authority_dict["host"]) or ""
     port = kwargs.get("port", authority_dict["port"])
 
@@ -395,7 +429,7 @@ def urlparse(url: str = "", **kwargs: str | None) -> ParseResult:
     )
 
 
-_UNSAFE_IDNA_HOST_CHARS = frozenset('\\"`{}|@ ')
+_IDNA_LDH_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 
 
 def _encode_punycode_host(host: str, lower_host: str) -> str:
@@ -403,18 +437,19 @@ def _encode_punycode_host(host: str, lower_host: str) -> str:
         return idna.encode(lower_host).decode("ascii")
     except idna.InvalidCodepoint:
         # Preserve WHATWG/IDNA-2003 compatibility for valid punycode
-        # hostnames disallowed by strict IDNA-2008 (e.g. "xn--n3h").
-        if any(ch in _UNSAFE_IDNA_HOST_CHARS for ch in lower_host):
-            raise InvalidURL(f"Invalid IDNA hostname: {host!r}")
+        # hostnames disallowed by strict IDNA-2008 (e.g. "xn--n3h"),
+        # while enforcing strict STD3/LDH label rules on every label.
         stripped = lower_host[:-1] if lower_host.endswith(".") else lower_host
         labels = stripped.split(".")
-        if len(stripped) > 253 or any(not label or len(label) > 63 for label in labels):
+        if len(stripped) > 253 or any(
+            not _IDNA_LDH_LABEL_RE.fullmatch(label) for label in labels
+        ):
             raise InvalidURL(f"Invalid IDNA hostname: {host!r}")
         try:
             lower_host.encode("ascii").decode("idna")
         except UnicodeError:
             raise InvalidURL(f"Invalid IDNA hostname: {host!r}")
-        return quote(lower_host, safe=HOST_SAFE)
+        return lower_host
     except idna.IDNAError:
         raise InvalidURL(f"Invalid IDNA hostname: {host!r}")
 

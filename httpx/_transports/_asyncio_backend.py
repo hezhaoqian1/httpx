@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import collections
 import ipaddress
+import math
 import select
 import socket
 import ssl
@@ -28,6 +29,26 @@ def _wake_waiter(waiter: asyncio.Future[bool] | None, result: bool) -> None:
         waiter.set_result(result)
 
 
+def _validate_timeout(timeout: float | None) -> None:
+    if timeout is not None and math.isnan(timeout):
+        raise ValueError("Timeout must not be NaN.")
+
+
+def _has_pending_write(transport: asyncio.Transport) -> bool:
+    try:
+        return transport.get_write_buffer_size() > 0
+    except (NotImplementedError, AttributeError):
+        return False
+
+
+def _abort_transport(transport: asyncio.Transport) -> None:
+    try:
+        transport.abort()
+    except NotImplementedError:
+        if not transport.is_closing():
+            transport.close()
+
+
 async def _await_with_timeout(
     coro: typing.Coroutine[typing.Any, typing.Any, _T],
     timeout: float | None,
@@ -36,6 +57,9 @@ async def _await_with_timeout(
 ) -> _T:
     if timeout is None:
         return await coro
+    if math.isnan(timeout):
+        coro.close()
+        raise ValueError("Timeout must not be NaN.")
     if timeout <= 0:
         coro.close()
         raise TimeoutError()
@@ -236,6 +260,7 @@ class _AsyncIOStream(httpcore.AsyncNetworkStream):
         return data
 
     async def read(self, max_bytes: int, timeout: float | None = None) -> bytes:
+        _validate_timeout(timeout)
         proto = self._protocol
         while True:
             if proto.closed_locally:
@@ -308,6 +333,7 @@ class _AsyncIOStream(httpcore.AsyncNetworkStream):
             raise httpcore.WriteError("Connection closed while writing.")
 
     async def write(self, buffer: bytes, timeout: float | None = None) -> None:
+        _validate_timeout(timeout)
         if not buffer:
             return
 
@@ -331,6 +357,11 @@ class _AsyncIOStream(httpcore.AsyncNetworkStream):
         except OSError as exc:
             raise httpcore.WriteError(str(exc)) from exc
 
+        if proto.error is not None:
+            raise httpcore.WriteError(str(proto.error)) from proto.error
+        if proto.closed or proto.closed_locally or self._transport.is_closing():
+            raise httpcore.WriteError("Connection closed while writing.")
+
         if proto.writing_paused:
             await self._wait_write_ready(deadline)
 
@@ -340,11 +371,18 @@ class _AsyncIOStream(httpcore.AsyncNetworkStream):
         proto.chunks.clear()
         proto.buffered_bytes = 0
         if not proto.closed:
+            needs_abort = (
+                proto.writing_paused
+                or proto.error is not None
+                or _has_pending_write(self._transport)
+            )
             proto.closed = True
             proto.writing_paused = False
             _wake_waiter(proto.read_waiter, True)
             _wake_waiter(proto.write_waiter, True)
-            if not self._transport.is_closing():
+            if needs_abort:
+                _abort_transport(self._transport)
+            elif not self._transport.is_closing():
                 self._transport.close()
 
     async def start_tls(
@@ -402,7 +440,7 @@ class _AsyncIOStream(httpcore.AsyncNetworkStream):
         except TimeoutError as exc:
             await self.aclose()
             raise httpcore.ConnectTimeout("TLS handshake timed out.") from exc
-        except (OSError, ssl.SSLError) as exc:
+        except (OSError, ssl.SSLError, UnicodeError) as exc:
             await self.aclose()
             raise httpcore.ConnectError(str(exc)) from exc
         except BaseException:
@@ -568,6 +606,8 @@ class _AsyncIONetworkBackend(httpcore.AsyncNetworkBackend):
         )
 
     async def sleep(self, seconds: float) -> None:
+        if math.isnan(seconds):
+            raise ValueError("Sleep duration must not be NaN.")
         await asyncio.sleep(seconds)
 
 

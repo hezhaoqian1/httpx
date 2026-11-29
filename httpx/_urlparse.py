@@ -436,6 +436,16 @@ def _normalize_and_validate_kwargs(kwargs: dict[str, str | None]) -> None:
             _validate_component(key, value)
 
 
+def _replace_percent_encoded(match: typing.Match[str]) -> str:
+    return "%25" + match.group(0)[1:]
+
+
+def _escape_percent_encoded(value: str) -> str:
+    if "%" in value:
+        return PERCENT_ENCODED_REGEX.sub(_replace_percent_encoded, value)
+    return value
+
+
 def _merge_userinfo_credentials(
     existing_userinfo: str,
     has_username: bool,
@@ -447,14 +457,18 @@ def _merge_userinfo_credentials(
     if has_username:
         if raw_username is not None:
             _validate_component_text("username", raw_username)
-        username = quote(raw_username or "", safe=USERNAME_SAFE)
+            username = quote(_escape_percent_encoded(raw_username), safe=USERNAME_SAFE)
+        else:
+            username = ""
     else:
         username = quote(existing_user, safe=USERNAME_SAFE)
 
     if has_password:
         if raw_password is not None:
             _validate_component_text("password", raw_password)
-        password = quote(raw_password or "", safe=PASSWORD_SAFE)
+            password = quote(_escape_percent_encoded(raw_password), safe=PASSWORD_SAFE)
+        else:
+            password = ""
     else:
         password = quote(existing_pass, safe=USERINFO_SAFE)
 

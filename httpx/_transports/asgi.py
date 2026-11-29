@@ -104,7 +104,10 @@ class ASGITransport(AsyncBaseTransport):
         self,
         request: Request,
     ) -> Response:
-        assert isinstance(request.stream, AsyncByteStream)
+        if not isinstance(request.stream, AsyncByteStream):
+            raise RuntimeError(
+                "Attempted to send a sync request with an ASGITransport instance."
+            )
 
         # ASGI scope.
         scope = {
@@ -128,42 +131,47 @@ class ASGITransport(AsyncBaseTransport):
         body_read = False
 
         # Response.
-        status_code = None
-        response_headers = None
-        body_parts = []
+        status_code: int | None = None
+        response_headers: typing.Any = None
+        body_parts: list[bytes] = []
         response_started = False
         response_complete = create_event()
 
-        # ASGI callables.
-
-        async def receive() -> dict[str, typing.Any]:
-            nonlocal request_complete, body_read
-
-            if request_complete:
-                await response_complete.wait()
-                return {"type": "http.disconnect"}
-
-            assert request_body_chunks is not None
-            body_read = True
-            try:
-                body = await request_body_chunks.__anext__()
-            except StopAsyncIteration:
-                request_complete = True
-                return {"type": "http.request", "body": b"", "more_body": False}
-            return {"type": "http.request", "body": body, "more_body": True}
+        # ASGI send callable.
 
         async def send(message: typing.MutableMapping[str, typing.Any]) -> None:
             nonlocal status_code, response_headers, response_started
 
             if message["type"] == "http.response.start":
-                assert not response_started
+                if response_started:
+                    raise RuntimeError(
+                        "ASGI application sent duplicate 'http.response.start' message."
+                    )
 
-                status_code = message["status"]
-                response_headers = message.get("headers", [])
+                raw_status = message["status"]
+                if not isinstance(raw_status, int) or isinstance(raw_status, bool):
+                    raise RuntimeError(
+                        "ASGI 'http.response.start' message 'status' must be an int."
+                    )
+                raw_headers = message.get("headers", [])
+                if raw_headers is None:
+                    raw_headers = []
+
+                status_code = raw_status
+                response_headers = raw_headers
                 response_started = True
 
             elif message["type"] == "http.response.body":
-                assert not response_complete.is_set()
+                if not response_started:
+                    raise RuntimeError(
+                        "ASGI application sent 'http.response.body' before"
+                        " 'http.response.start'."
+                    )
+                if response_complete.is_set():
+                    raise RuntimeError(
+                        "ASGI application sent 'http.response.body' after"
+                        " response was completed."
+                    )
                 body = message.get("body", b"")
                 more_body = message.get("more_body", False)
 
@@ -176,13 +184,37 @@ class ASGITransport(AsyncBaseTransport):
         failed = False
         try:
             try:
-                request_body_chunks = request.stream.__aiter__()
+                body_chunks = request.stream.__aiter__()
+                request_body_chunks = body_chunks
             except BaseException:
                 failed = True
                 raise
 
+            async def receive() -> dict[str, typing.Any]:
+                nonlocal request_complete, body_read
+
+                if request_complete:
+                    await response_complete.wait()
+                    return {"type": "http.disconnect"}
+
+                body_read = True
+                try:
+                    body = await body_chunks.__anext__()
+                except StopAsyncIteration:
+                    request_complete = True
+                    return {"type": "http.request", "body": b"", "more_body": False}
+                return {"type": "http.request", "body": body, "more_body": True}
+
             try:
                 await self.app(scope, receive, send)
+                if status_code is None:
+                    raise RuntimeError(
+                        "ASGI application returned without starting a response."
+                    )
+                if not response_complete.is_set():
+                    raise RuntimeError(
+                        "ASGI application returned without completing the response."
+                    )
             except Exception:
                 failed = True
                 if self.raise_app_exceptions:
@@ -191,7 +223,6 @@ class ASGITransport(AsyncBaseTransport):
                 response_complete.set()
                 if status_code is None:
                     status_code = 500
-                if response_headers is None:
                     response_headers = {}
             except BaseException:
                 failed = True
@@ -245,10 +276,6 @@ class ASGITransport(AsyncBaseTransport):
                         first_exc = exc
             if first_exc is not None:  # pragma: no cover
                 raise first_exc
-
-        assert response_complete.is_set()
-        assert status_code is not None
-        assert response_headers is not None
 
         stream = ASGIResponseStream(body_parts)
 

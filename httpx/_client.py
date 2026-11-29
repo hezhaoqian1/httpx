@@ -765,6 +765,10 @@ class BaseClient:
             headers.pop("Content-Encoding", None)
             headers.pop("Content-Language", None)
             headers.pop("Content-Location", None)
+            headers.pop("Content-Range", None)
+            headers.pop("Content-MD5", None)
+            headers.pop("Content-Digest", None)
+            headers.pop("Expect", None)
 
         # We should use the client cookie store to determine any cookie header,
         # rather than whatever was on the original outgoing request.

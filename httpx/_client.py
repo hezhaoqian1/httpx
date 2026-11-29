@@ -1016,9 +1016,14 @@ class Client(BaseClient):
         assert isinstance(response.stream, SyncByteStream)
 
         response.request = request
-        response.stream = BoundSyncStream(
-            response.stream, response=response, start=start
-        )
+        if response.is_closed:
+            if not hasattr(response, "_elapsed"):
+                elapsed = time.perf_counter() - start
+                response.elapsed = datetime.timedelta(seconds=elapsed)
+        else:
+            response.stream = BoundSyncStream(
+                response.stream, response=response, start=start
+            )
         self.cookies.extract_cookies(response)
         response.default_encoding = self._default_encoding
 
@@ -1731,9 +1736,14 @@ class AsyncClient(BaseClient):
 
         assert isinstance(response.stream, AsyncByteStream)
         response.request = request
-        response.stream = BoundAsyncStream(
-            response.stream, response=response, start=start
-        )
+        if response.is_closed:
+            if not hasattr(response, "_elapsed"):
+                elapsed = time.perf_counter() - start
+                response.elapsed = datetime.timedelta(seconds=elapsed)
+        else:
+            response.stream = BoundAsyncStream(
+                response.stream, response=response, start=start
+            )
         self.cookies.extract_cookies(response)
         response.default_encoding = self._default_encoding
 

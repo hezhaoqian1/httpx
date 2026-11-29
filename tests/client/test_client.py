@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sys
 import typing
 from datetime import timedelta
 
@@ -7,6 +8,9 @@ import chardet
 import pytest
 
 import httpx
+
+if typing.TYPE_CHECKING:  # pragma: no cover
+    from _typeshed.wsgi import StartResponse, WSGIEnvironment
 
 
 def autodetect(content):
@@ -460,3 +464,233 @@ def test_client_decode_text_using_explicit_encoding():
         assert response.reason_phrase == "OK"
         assert response.encoding == "ISO-8859-1"
         assert response.text == text
+
+
+@pytest.mark.anyio
+async def test_client_elapsed_on_prebuffered_responses() -> None:
+    factories: tuple[typing.Callable[[], httpx.Response], ...] = (
+        lambda: httpx.Response(200),
+        lambda: httpx.Response(200, content=b"raw-bytes"),
+        lambda: httpx.Response(200, text="hello-text"),
+        lambda: httpx.Response(200, json={"ok": True}),
+    )
+
+    for make_response in factories:
+        sync_hook_elapsed: list[timedelta] = []
+
+        def sync_handler(
+            request: httpx.Request,
+            *,
+            factory: typing.Callable[[], httpx.Response] = make_response,
+        ) -> httpx.Response:
+            return factory()
+
+        def sync_hook(
+            response: httpx.Response,
+            *,
+            sink: list[timedelta] = sync_hook_elapsed,
+        ) -> None:
+            sink.append(response.elapsed)
+
+        with httpx.Client(
+            transport=httpx.MockTransport(sync_handler),
+            event_hooks={"response": [sync_hook]},
+            trust_env=False,
+        ) as client:
+            r_get = client.get("https://example.com/get")
+            assert isinstance(r_get.elapsed, timedelta)
+            assert r_get.elapsed >= timedelta(0)
+            assert type(r_get.stream) is httpx.ByteStream
+
+            with client.stream("GET", "https://example.com/stream") as r_stream:
+                assert isinstance(r_stream.elapsed, timedelta)
+                assert r_stream.elapsed >= timedelta(0)
+                assert type(r_stream.stream) is httpx.ByteStream
+                r_stream.read()
+            assert isinstance(r_stream.elapsed, timedelta)
+
+        assert len(sync_hook_elapsed) == 2
+        assert all(e >= timedelta(0) for e in sync_hook_elapsed)
+
+        async_hook_elapsed: list[timedelta] = []
+
+        async def async_handler(
+            request: httpx.Request,
+            *,
+            factory: typing.Callable[[], httpx.Response] = make_response,
+        ) -> httpx.Response:
+            return factory()
+
+        async def async_hook(
+            response: httpx.Response,
+            *,
+            sink: list[timedelta] = async_hook_elapsed,
+        ) -> None:
+            sink.append(response.elapsed)
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(async_handler),
+            event_hooks={"response": [async_hook]},
+            trust_env=False,
+        ) as async_client:
+            ar_get = await async_client.get("https://example.com/get")
+            assert isinstance(ar_get.elapsed, timedelta)
+            assert ar_get.elapsed >= timedelta(0)
+            assert type(ar_get.stream) is httpx.ByteStream
+
+            async with async_client.stream(
+                "GET", "https://example.com/stream"
+            ) as ar_stream:
+                assert isinstance(ar_stream.elapsed, timedelta)
+                assert ar_stream.elapsed >= timedelta(0)
+                assert type(ar_stream.stream) is httpx.ByteStream
+                await ar_stream.aread()
+            assert isinstance(ar_stream.elapsed, timedelta)
+
+        assert len(async_hook_elapsed) == 2
+        assert all(e >= timedelta(0) for e in async_hook_elapsed)
+
+
+@pytest.mark.anyio
+async def test_client_elapsed_redirects_closed_errors_and_preset_preservation() -> None:
+    # Redirect chain with pre-buffered responses (sync & async)
+    def redirect_sync(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/start":
+            return httpx.Response(302, headers={"Location": "/end"})
+        return httpx.Response(200, text="done")
+
+    async def redirect_async(request: httpx.Request) -> httpx.Response:
+        return redirect_sync(request)
+
+    with httpx.Client(
+        transport=httpx.MockTransport(redirect_sync),
+        follow_redirects=True,
+        trust_env=False,
+    ) as client:
+        r_redir = client.get("https://example.com/start")
+    assert r_redir.status_code == 200
+    assert len(r_redir.history) == 1
+    assert isinstance(r_redir.history[0].elapsed, timedelta)
+    assert r_redir.history[0].elapsed >= timedelta(0)
+    assert isinstance(r_redir.elapsed, timedelta)
+    assert r_redir.elapsed >= timedelta(0)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(redirect_async),
+        follow_redirects=True,
+        trust_env=False,
+    ) as async_client:
+        ar_redir = await async_client.get("https://example.com/start")
+    assert ar_redir.status_code == 200
+    assert len(ar_redir.history) == 1
+    assert isinstance(ar_redir.history[0].elapsed, timedelta)
+    assert ar_redir.history[0].elapsed >= timedelta(0)
+    assert isinstance(ar_redir.elapsed, timedelta)
+    assert ar_redir.elapsed >= timedelta(0)
+
+    # Custom transports returning pre-closed Response(500) (sync & async)
+    class Closed500SyncTransport(httpx.BaseTransport):
+        def handle_request(self, request: httpx.Request) -> httpx.Response:
+            return httpx.Response(500)
+
+    class Closed500AsyncTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            return httpx.Response(500)
+
+    with httpx.Client(transport=Closed500SyncTransport(), trust_env=False) as client:
+        r_500 = client.get("https://example.com/error")
+    assert r_500.status_code == 500
+    assert isinstance(r_500.elapsed, timedelta)
+    assert r_500.elapsed >= timedelta(0)
+
+    async with httpx.AsyncClient(
+        transport=Closed500AsyncTransport(), trust_env=False
+    ) as async_client:
+        ar_500 = await async_client.get("https://example.com/error")
+    assert ar_500.status_code == 500
+    assert isinstance(ar_500.elapsed, timedelta)
+    assert ar_500.elapsed >= timedelta(0)
+
+    # WSGITransport(raise_app_exceptions=False) 500 response populates elapsed
+    def error_wsgi(
+        environ: WSGIEnvironment, start_response: StartResponse
+    ) -> typing.Iterable[bytes]:
+        try:
+            raise RuntimeError("wsgi-error")
+        except RuntimeError:
+            start_response("500 Internal Server Error", [], sys.exc_info())
+        return [b"error"]
+
+    with httpx.Client(
+        transport=httpx.WSGITransport(app=error_wsgi, raise_app_exceptions=False),
+        trust_env=False,
+    ) as client:
+        r_wsgi = client.get("http://wsgi.example.com/error")
+    assert r_wsgi.status_code == 500
+    assert isinstance(r_wsgi.elapsed, timedelta)
+    assert r_wsgi.elapsed >= timedelta(0)
+
+    # Pre-set elapsed on an already-closed response is preserved untouched
+    preset = timedelta(seconds=12.5)
+
+    def preset_sync(request: httpx.Request) -> httpx.Response:
+        resp = httpx.Response(200, content=b"cached")
+        resp.elapsed = preset
+        return resp
+
+    async def preset_async(request: httpx.Request) -> httpx.Response:
+        return preset_sync(request)
+
+    with httpx.Client(
+        transport=httpx.MockTransport(preset_sync), trust_env=False
+    ) as client:
+        r_preset = client.get("https://example.com/cached")
+    assert r_preset.elapsed == preset
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(preset_async), trust_env=False
+    ) as async_client:
+        ar_preset = await async_client.get("https://example.com/cached")
+    assert ar_preset.elapsed == preset
+
+
+@pytest.mark.anyio
+async def test_client_elapsed_streaming_and_standalone_contracts() -> None:
+    class SyncStream(httpx.SyncByteStream):
+        def __iter__(self) -> typing.Iterator[bytes]:
+            yield b"stream-sync"
+
+    class AsyncStream(httpx.AsyncByteStream):
+        async def __aiter__(self) -> typing.AsyncIterator[bytes]:
+            yield b"stream-async"
+
+    def stream_sync(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, stream=SyncStream())
+
+    async def stream_async(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, stream=AsyncStream())
+
+    with httpx.Client(
+        transport=httpx.MockTransport(stream_sync), trust_env=False
+    ) as client:
+        with client.stream("GET", "https://example.com/stream") as r_sync:
+            with pytest.raises(RuntimeError, match=r"'\.elapsed'"):
+                _ = r_sync.elapsed
+            assert r_sync.read() == b"stream-sync"
+        assert isinstance(r_sync.elapsed, timedelta)
+        assert r_sync.elapsed >= timedelta(0)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(stream_async), trust_env=False
+    ) as async_client:
+        async with async_client.stream("GET", "https://example.com/stream") as r_async:
+            with pytest.raises(RuntimeError, match=r"'\.elapsed'"):
+                _ = r_async.elapsed
+            assert await r_async.aread() == b"stream-async"
+        assert isinstance(r_async.elapsed, timedelta)
+        assert r_async.elapsed >= timedelta(0)
+
+    # Standalone pre-buffered Response outside a client still raises RuntimeError
+    standalone = httpx.Response(200, content=b"standalone")
+    with pytest.raises(RuntimeError, match=r"'\.elapsed'"):
+        _ = standalone.elapsed

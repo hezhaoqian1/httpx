@@ -213,9 +213,18 @@ class FileField:
             # the opposite (it overwrites the headerwith the 3rd tuple element)
             headers["Content-Type"] = content_type
 
+        seen_headers: set[str] = set()
         for header_name, header_value in headers.items():
             if not _HEADER_NAME_RE.fullmatch(header_name):
                 raise ValueError(f"Invalid multipart header name: {header_name!r}")
+            lower_name = header_name.lower()
+            if lower_name == "content-disposition":
+                raise ValueError(
+                    "Multipart part headers must not override 'Content-Disposition'."
+                )
+            if lower_name in seen_headers:
+                raise ValueError(f"Duplicate multipart header name: {header_name!r}")
+            seen_headers.add(lower_name)
             if any(
                 (ord(ch) < 0x20 and ch != "\t") or ord(ch) == 0x7F
                 for ch in header_value
@@ -232,6 +241,8 @@ class FileField:
             raise TypeError(
                 "Multipart file uploads must be opened in binary mode, not text mode."
             )
+        if isinstance(fileobj, (bytearray, memoryview)):
+            fileobj = bytes(fileobj)
 
         self.filename = filename
         self.file = fileobj

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import inspect
+import io
 import warnings
 from json import dumps as json_dumps
 from typing import (
@@ -8,6 +9,7 @@ from typing import (
     AsyncGenerator,
     AsyncIterable,
     AsyncIterator,
+    Callable,
     Generator,
     Iterable,
     Iterator,
@@ -50,16 +52,39 @@ class IteratorByteStream(SyncByteStream):
         self._is_stream_consumed = False
         self._is_generator = inspect.isgenerator(stream)
         self._iter_gen: Generator[bytes, None, None] | None = None
+        self._rewind: tuple[Callable[[int], Any], int] | None = None
+        if hasattr(stream, "read"):
+            seekable = getattr(stream, "seekable", None)
+            tell = getattr(stream, "tell", None)
+            seek = getattr(stream, "seek", None)
+            if callable(seek) and callable(tell):
+                try:
+                    if seekable is None or seekable():
+                        self._rewind = (seek, tell())
+                except (OSError, ValueError):
+                    pass
 
     def __iter__(self) -> Iterator[bytes]:
         gen = self._iter()
-        if not (self._is_generator and self._is_stream_consumed):
+        if not (
+            self._is_stream_consumed
+            and (
+                self._is_generator
+                or (hasattr(self._stream, "read") and self._rewind is None)
+            )
+        ):
             self._iter_gen = gen
         return gen
 
     def _iter(self) -> Generator[bytes, None, None]:
-        if self._is_stream_consumed and self._is_generator:
-            raise StreamConsumed()
+        if self._is_stream_consumed:
+            if self._is_generator:
+                raise StreamConsumed()
+            if hasattr(self._stream, "read"):
+                if self._rewind is None:
+                    raise StreamConsumed()
+                seek, offset = self._rewind
+                seek(offset)
 
         self._is_stream_consumed = True
         if hasattr(self._stream, "read"):
@@ -113,12 +138,17 @@ class AsyncIteratorByteStream(AsyncByteStream):
 
     def __aiter__(self) -> AsyncIterator[bytes]:
         gen = self._aiter()
-        if not (self._is_generator and self._is_stream_consumed):
+        if not (
+            self._is_stream_consumed
+            and (self._is_generator or hasattr(self._stream, "aread"))
+        ):
             self._aiter_gen = gen
         return gen
 
     async def _aiter(self) -> AsyncGenerator[bytes, None]:
-        if self._is_stream_consumed and self._is_generator:
+        if self._is_stream_consumed and (
+            self._is_generator or hasattr(self._stream, "aread")
+        ):
             raise StreamConsumed()
 
         self._is_stream_consumed = True
@@ -165,6 +195,24 @@ class AsyncIteratorByteStream(AsyncByteStream):
                     await self._stream.aclose()
 
 
+class _DualIteratorByteStream(SyncByteStream, AsyncByteStream):
+    def __init__(self, stream: Iterable[bytes]) -> None:
+        self._sync_stream = IteratorByteStream(stream)
+        self._async_stream = AsyncIteratorByteStream(cast(AsyncIterable[bytes], stream))
+
+    def __iter__(self) -> Iterator[bytes]:
+        return iter(self._sync_stream)
+
+    def close(self) -> None:
+        self._sync_stream.close()
+
+    def __aiter__(self) -> AsyncIterator[bytes]:
+        return aiter(self._async_stream)
+
+    async def aclose(self) -> None:
+        await self._async_stream.aclose()
+
+
 class UnattachedStream(AsyncByteStream, SyncByteStream):
     """
     If a request or response is serialized using pickle, then it is no longer
@@ -183,13 +231,35 @@ class UnattachedStream(AsyncByteStream, SyncByteStream):
 def encode_content(
     content: str | bytes | Iterable[bytes] | AsyncIterable[bytes],
 ) -> tuple[dict[str, str], SyncByteStream | AsyncByteStream]:
-    if isinstance(content, (bytes, str)):
-        body = content.encode("utf-8") if isinstance(content, str) else content
+    if isinstance(content, (bytes, bytearray, memoryview, str)):
+        if isinstance(content, str):
+            body = content.encode("utf-8")
+        elif isinstance(content, (bytearray, memoryview)):
+            body = bytes(content)
+        else:
+            body = content
         content_length = len(body)
         headers = {"Content-Length": str(content_length)} if body else {}
         return headers, ByteStream(body)
 
-    elif isinstance(content, Iterable) and not isinstance(content, dict):
+    if isinstance(content, io.TextIOBase) or isinstance(
+        getattr(content, "file", None), io.TextIOBase
+    ):
+        raise TypeError(
+            "Expected bytes or bytes-like object, or a binary file-like object, "
+            "not a text-mode stream."
+        )
+
+    if isinstance(content, ByteStream):
+        headers = (
+            {"Content-Length": str(len(content._stream))} if content._stream else {}
+        )
+        return headers, content
+
+    if isinstance(content, SyncByteStream) and isinstance(content, AsyncByteStream):
+        return {"Transfer-Encoding": "chunked"}, content
+
+    if isinstance(content, Iterable) and not isinstance(content, dict):
         # `not isinstance(content, dict)` is a bit oddly specific, but it
         # catches a case that's easy for users to make in error, and would
         # otherwise pass through here, like any other bytes-iterable,
@@ -200,9 +270,11 @@ def encode_content(
             headers = {"Transfer-Encoding": "chunked"}
         else:
             headers = {"Content-Length": str(content_length_or_none)}
+        if isinstance(content, AsyncIterable):
+            return headers, _DualIteratorByteStream(cast(Iterable[bytes], content))
         return headers, IteratorByteStream(cast(Iterable[bytes], content))
 
-    elif isinstance(content, AsyncIterable):
+    if isinstance(content, AsyncIterable):
         headers = {"Transfer-Encoding": "chunked"}
         return headers, AsyncIteratorByteStream(content)
 

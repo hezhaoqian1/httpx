@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import types
 import typing
 from datetime import timedelta
 
@@ -7,6 +8,9 @@ import chardet
 import pytest
 
 import httpx
+
+if typing.TYPE_CHECKING:  # pragma: no cover
+    from _typeshed.wsgi import StartResponse, WSGIEnvironment
 
 
 def autodetect(content):
@@ -460,3 +464,274 @@ def test_client_decode_text_using_explicit_encoding():
         assert response.reason_phrase == "OK"
         assert response.encoding == "ISO-8859-1"
         assert response.text == text
+
+
+@pytest.mark.anyio
+async def test_client_transport_polarity_and_type_validation() -> None:
+    def dummy_wsgi(
+        environ: WSGIEnvironment, start_response: StartResponse
+    ) -> typing.Iterable[bytes]:
+        start_response("200 OK", [])  # pragma: no cover
+        return [b""]  # pragma: no cover
+
+    async def dummy_asgi(
+        scope: typing.MutableMapping[str, typing.Any],
+        receive: typing.Callable[
+            [], typing.Awaitable[typing.MutableMapping[str, typing.Any]]
+        ],
+        send: typing.Callable[
+            [typing.MutableMapping[str, typing.Any]], typing.Awaitable[None]
+        ],
+    ) -> None:
+        return  # pragma: no cover
+
+    async with httpx.AsyncHTTPTransport() as async_transport:
+        with pytest.raises(
+            TypeError,
+            match=(
+                r"Client 'transport' must be a BaseTransport, "
+                r"not an AsyncBaseTransport\."
+            ),
+        ):
+            httpx.Client(
+                transport=typing.cast(typing.Any, async_transport), trust_env=False
+            )
+
+    asgi_transport = httpx.ASGITransport(app=dummy_asgi)
+    with pytest.raises(
+        TypeError,
+        match=(
+            r"Client 'transport' must be a BaseTransport, "
+            r"not an AsyncBaseTransport\."
+        ),
+    ):
+        httpx.Client(transport=typing.cast(typing.Any, asgi_transport), trust_env=False)
+
+    with httpx.HTTPTransport() as sync_transport:
+        with pytest.raises(
+            TypeError,
+            match=(
+                r"AsyncClient 'transport' must be an AsyncBaseTransport, "
+                r"not a BaseTransport\."
+            ),
+        ):
+            httpx.AsyncClient(
+                transport=typing.cast(typing.Any, sync_transport), trust_env=False
+            )
+
+    wsgi_transport = httpx.WSGITransport(app=dummy_wsgi)
+    with pytest.raises(
+        TypeError,
+        match=(
+            r"AsyncClient 'transport' must be an AsyncBaseTransport, "
+            r"not a BaseTransport\."
+        ),
+    ):
+        httpx.AsyncClient(
+            transport=typing.cast(typing.Any, wsgi_transport), trust_env=False
+        )
+
+    for bad_transport in (123, "http://example.com", object()):
+        with pytest.raises(
+            TypeError,
+            match=r"Invalid type for 'transport'\. Expected BaseTransport or None",
+        ):
+            httpx.Client(
+                transport=typing.cast(typing.Any, bad_transport), trust_env=False
+            )
+
+        with pytest.raises(
+            TypeError,
+            match=(
+                r"Invalid type for 'transport'\. Expected AsyncBaseTransport or None"
+            ),
+        ):
+            httpx.AsyncClient(
+                transport=typing.cast(typing.Any, bad_transport), trust_env=False
+            )
+
+
+@pytest.mark.anyio
+async def test_client_mounts_validation_and_no_transport_leak() -> None:
+    for bad_mounts in ("https://", [], [("https://", None)], 123):
+        with pytest.raises(
+            TypeError,
+            match=r"Invalid type for 'mounts'\. Expected a mapping or None",
+        ):
+            httpx.Client(mounts=typing.cast(typing.Any, bad_mounts), trust_env=False)
+
+        with pytest.raises(
+            TypeError,
+            match=r"Invalid type for 'mounts'\. Expected a mapping or None",
+        ):
+            httpx.AsyncClient(
+                mounts=typing.cast(typing.Any, bad_mounts), trust_env=False
+            )
+
+    for bad_key in (123, None):
+        with pytest.raises(
+            TypeError,
+            match=r"Invalid type for mount pattern\. Expected str",
+        ):
+            httpx.Client(
+                mounts=typing.cast(typing.Any, {bad_key: None}), trust_env=False
+            )
+
+        with pytest.raises(
+            TypeError,
+            match=r"Invalid type for mount pattern\. Expected str",
+        ):
+            httpx.AsyncClient(
+                mounts=typing.cast(typing.Any, {bad_key: None}), trust_env=False
+            )
+
+    async with httpx.AsyncHTTPTransport() as async_transport:
+        with pytest.raises(
+            TypeError,
+            match=(
+                r"Client mount transport must be a BaseTransport, "
+                r"not an AsyncBaseTransport\."
+            ),
+        ):
+            httpx.Client(
+                mounts=typing.cast(typing.Any, {"https://": async_transport}),
+                trust_env=False,
+            )
+
+    with httpx.HTTPTransport() as sync_transport:
+        with pytest.raises(
+            TypeError,
+            match=(
+                r"AsyncClient mount transport must be an AsyncBaseTransport, "
+                r"not a BaseTransport\."
+            ),
+        ):
+            httpx.AsyncClient(
+                mounts=typing.cast(typing.Any, {"https://": sync_transport}),
+                trust_env=False,
+            )
+
+    for bad_val in (123, "http://proxy.example.com"):
+        with pytest.raises(
+            TypeError,
+            match=r"Invalid type for mount transport\. Expected BaseTransport or None",
+        ):
+            httpx.Client(
+                mounts=typing.cast(typing.Any, {"https://": bad_val}), trust_env=False
+            )
+
+        with pytest.raises(
+            TypeError,
+            match=(
+                r"Invalid type for mount transport\. "
+                r"Expected AsyncBaseTransport or None"
+            ),
+        ):
+            httpx.AsyncClient(
+                mounts=typing.cast(typing.Any, {"https://": bad_val}), trust_env=False
+            )
+
+    sync_init_calls: list[str] = []
+
+    class TrackingClient(httpx.Client):
+        def _init_transport(
+            self, *args: typing.Any, **kwargs: typing.Any
+        ) -> httpx.BaseTransport:
+            sync_init_calls.append("transport")  # pragma: no cover
+            return super()._init_transport(*args, **kwargs)  # pragma: no cover
+
+        def _init_proxy_transport(
+            self, *args: typing.Any, **kwargs: typing.Any
+        ) -> httpx.BaseTransport:
+            sync_init_calls.append("proxy")  # pragma: no cover
+            return super()._init_proxy_transport(*args, **kwargs)  # pragma: no cover
+
+    async_init_calls: list[str] = []
+
+    class TrackingAsyncClient(httpx.AsyncClient):
+        def _init_transport(
+            self, *args: typing.Any, **kwargs: typing.Any
+        ) -> httpx.AsyncBaseTransport:
+            async_init_calls.append("transport")  # pragma: no cover
+            return super()._init_transport(*args, **kwargs)  # pragma: no cover
+
+        def _init_proxy_transport(
+            self, *args: typing.Any, **kwargs: typing.Any
+        ) -> httpx.AsyncBaseTransport:
+            async_init_calls.append("proxy")  # pragma: no cover
+            return super()._init_proxy_transport(*args, **kwargs)  # pragma: no cover
+
+    for bad_kwargs in (
+        {"mounts": "invalid"},
+        {"mounts": {123: None}},
+        {"mounts": {"https://": 123}},
+        {"transport": 123},
+    ):
+        with pytest.raises(TypeError):
+            TrackingClient(
+                proxy="http://proxy.example.com:8080",
+                trust_env=False,
+                **typing.cast(typing.Any, bad_kwargs),
+            )
+        with pytest.raises(TypeError):
+            TrackingAsyncClient(
+                proxy="http://proxy.example.com:8080",
+                trust_env=False,
+                **typing.cast(typing.Any, bad_kwargs),
+            )
+
+    assert sync_init_calls == []
+    assert async_init_calls == []
+
+
+@pytest.mark.anyio
+async def test_client_valid_transport_and_mounts() -> None:
+    class CustomSyncTransport(httpx.BaseTransport):
+        def handle_request(self, request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, text="custom-sync")
+
+    class CustomAsyncTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, text="custom-async")
+
+    def sync_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text="mock-sync")
+
+    async def async_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text="mock-async")
+
+    mock_sync = httpx.MockTransport(sync_handler)
+    with httpx.Client(
+        transport=mock_sync,
+        mounts=types.MappingProxyType(
+            {"https://example.com": mock_sync, "http://": None}
+        ),
+        trust_env=False,
+    ) as client:
+        assert client.get("https://example.com/").text == "mock-sync"
+        assert client.get("http://other.example.com/").text == "mock-sync"
+
+    mock_async = httpx.MockTransport(async_handler)
+    async with httpx.AsyncClient(
+        transport=mock_async,
+        mounts=types.MappingProxyType(
+            {"https://example.com": mock_async, "http://": None}
+        ),
+        trust_env=False,
+    ) as async_client:
+        assert (await async_client.get("https://example.com/")).text == "mock-async"
+        assert (
+            await async_client.get("http://other.example.com/")
+        ).text == "mock-async"
+
+    with httpx.Client(
+        transport=CustomSyncTransport(), mounts={}, trust_env=False
+    ) as custom_client:
+        assert custom_client.get("https://example.com/").text == "custom-sync"
+
+    async with httpx.AsyncClient(
+        transport=CustomAsyncTransport(), mounts={}, trust_env=False
+    ) as custom_async_client:
+        assert (
+            await custom_async_client.get("https://example.com/")
+        ).text == "custom-async"

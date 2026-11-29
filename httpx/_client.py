@@ -251,6 +251,18 @@ class BaseClient:
             return {"all://": proxy}
 
     @property
+    def max_redirects(self) -> int:
+        return self._max_redirects
+
+    @max_redirects.setter
+    def max_redirects(self, max_redirects: int) -> None:
+        if isinstance(max_redirects, bool) or not isinstance(max_redirects, int):
+            raise TypeError(
+                f"'max_redirects' must be an int, got {type(max_redirects).__name__}."
+            )
+        self._max_redirects = max_redirects
+
+    @property
     def timeout(self) -> Timeout:
         return self._timeout
 

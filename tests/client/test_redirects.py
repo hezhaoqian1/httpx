@@ -445,3 +445,174 @@ async def test_async_invalid_redirect():
             await client.get(
                 "http://example.org/invalid_redirect", follow_redirects=True
             )
+
+
+@pytest.mark.parametrize(
+    "bad_value",
+    [
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        1.5,
+        True,
+        False,
+        "5",
+        None,
+    ],
+)
+@pytest.mark.anyio
+async def test_max_redirects_invalid_type(bad_value: typing.Any) -> None:
+    sync_init_calls = 0
+
+    class TrackingClient(httpx.Client):
+        def _init_transport(
+            self, *args: typing.Any, **kwargs: typing.Any
+        ) -> httpx.BaseTransport:
+            nonlocal sync_init_calls
+            sync_init_calls += 1  # pragma: no cover
+            return super()._init_transport(*args, **kwargs)  # pragma: no cover
+
+        def _init_proxy_transport(
+            self, *args: typing.Any, **kwargs: typing.Any
+        ) -> httpx.BaseTransport:
+            nonlocal sync_init_calls
+            sync_init_calls += 1  # pragma: no cover
+            return super()._init_proxy_transport(*args, **kwargs)  # pragma: no cover
+
+    with pytest.raises(TypeError, match="'max_redirects' must be an int"):
+        TrackingClient(
+            max_redirects=bad_value,
+            proxy="http://proxy.example.com:8080",
+            trust_env=False,
+        )
+    assert sync_init_calls == 0
+
+    async_init_calls = 0
+
+    class TrackingAsyncClient(httpx.AsyncClient):
+        def _init_transport(
+            self, *args: typing.Any, **kwargs: typing.Any
+        ) -> httpx.AsyncBaseTransport:
+            nonlocal async_init_calls
+            async_init_calls += 1  # pragma: no cover
+            return super()._init_transport(*args, **kwargs)  # pragma: no cover
+
+        def _init_proxy_transport(
+            self, *args: typing.Any, **kwargs: typing.Any
+        ) -> httpx.AsyncBaseTransport:
+            nonlocal async_init_calls
+            async_init_calls += 1  # pragma: no cover
+            return super()._init_proxy_transport(*args, **kwargs)  # pragma: no cover
+
+    with pytest.raises(TypeError, match="'max_redirects' must be an int"):
+        TrackingAsyncClient(
+            max_redirects=bad_value,
+            proxy="http://proxy.example.com:8080",
+            trust_env=False,
+        )
+    assert async_init_calls == 0
+
+    with httpx.Client(max_redirects=3, trust_env=False) as client:
+        with pytest.raises(TypeError, match="'max_redirects' must be an int"):
+            client.max_redirects = bad_value
+        assert client.max_redirects == 3
+
+    async with httpx.AsyncClient(max_redirects=3, trust_env=False) as async_client:
+        with pytest.raises(TypeError, match="'max_redirects' must be an int"):
+            async_client.max_redirects = bad_value
+        assert async_client.max_redirects == 3
+
+
+@pytest.mark.anyio
+async def test_max_redirects_valid_int_values() -> None:
+    def make_redirect_handler(
+        max_hops: int,
+    ) -> tuple[list[int], typing.Callable[[httpx.Request], httpx.Response]]:
+        hops = [0]
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            hops[0] += 1
+            if hops[0] <= max_hops:
+                return httpx.Response(302, headers={"Location": f"/hop-{hops[0]}"})
+            return httpx.Response(200, text="done")
+
+        return hops, handler
+
+    # max_redirects=-1 raises TooManyRedirects immediately (0 hops sent)
+    hops_sync_neg, handler_sync_neg = make_redirect_handler(5)
+    with httpx.Client(
+        transport=httpx.MockTransport(handler_sync_neg),
+        follow_redirects=True,
+        max_redirects=-1,
+        trust_env=False,
+    ) as client:
+        assert client.max_redirects == -1
+        with pytest.raises(httpx.TooManyRedirects):
+            client.get("https://example.org/start")
+    assert hops_sync_neg[0] == 0
+
+    hops_async_neg, handler_async_neg = make_redirect_handler(5)
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler_async_neg),
+        follow_redirects=True,
+        max_redirects=-1,
+        trust_env=False,
+    ) as async_client:
+        assert async_client.max_redirects == -1
+        with pytest.raises(httpx.TooManyRedirects):
+            await async_client.get("https://example.org/start")
+    assert hops_async_neg[0] == 0
+
+    # max_redirects=0 sends the initial request then rejects the first redirect
+    hops_sync_zero, handler_sync_zero = make_redirect_handler(5)
+    with httpx.Client(
+        transport=httpx.MockTransport(handler_sync_zero),
+        follow_redirects=True,
+        max_redirects=0,
+        trust_env=False,
+    ) as client:
+        assert client.max_redirects == 0
+        with pytest.raises(httpx.TooManyRedirects):
+            client.get("https://example.org/start")
+    assert hops_sync_zero[0] == 1
+
+    hops_async_zero, handler_async_zero = make_redirect_handler(5)
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler_async_zero),
+        follow_redirects=True,
+        max_redirects=0,
+        trust_env=False,
+    ) as async_client:
+        assert async_client.max_redirects == 0
+        with pytest.raises(httpx.TooManyRedirects):
+            await async_client.get("https://example.org/start")
+    assert hops_async_zero[0] == 1
+
+    # max_redirects=1 follows 1 redirect hop; valid reassignment updates property
+    hops_sync_one, handler_sync_one = make_redirect_handler(1)
+    with httpx.Client(
+        transport=httpx.MockTransport(handler_sync_one),
+        follow_redirects=True,
+        max_redirects=1,
+        trust_env=False,
+    ) as client:
+        response = client.get("https://example.org/start")
+        assert response.status_code == 200
+        assert response.text == "done"
+        client.max_redirects = 20
+        assert client.max_redirects == 20
+    assert hops_sync_one[0] == 2
+
+    hops_async_one, handler_async_one = make_redirect_handler(1)
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler_async_one),
+        follow_redirects=True,
+        max_redirects=1,
+        trust_env=False,
+    ) as async_client:
+        async_response = await async_client.get("https://example.org/start")
+        assert async_response.status_code == 200
+        assert async_response.text == "done"
+        async_client.max_redirects = 20
+        assert async_client.max_redirects == 20
+    assert hops_async_one[0] == 2

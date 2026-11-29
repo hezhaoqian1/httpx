@@ -968,6 +968,7 @@ class Client(BaseClient):
         history: list[Response],
     ) -> Response:
         while True:
+            self._set_timeout(request)
             if len(history) > self.max_redirects:
                 raise TooManyRedirects(
                     "Exceeded maximum allowed redirects.", request=request
@@ -1683,6 +1684,7 @@ class AsyncClient(BaseClient):
         history: list[Response],
     ) -> Response:
         while True:
+            self._set_timeout(request)
             if len(history) > self.max_redirects:
                 raise TooManyRedirects(
                     "Exceeded maximum allowed redirects.", request=request

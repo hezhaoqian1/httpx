@@ -770,3 +770,205 @@ def test_sync_auth() -> None:
 
     assert response.status_code == 200
     assert response.json() == {"auth": "sync-auth"}
+
+
+class RefreshTokenAuth(httpx.Auth):
+    def __init__(
+        self,
+        refresh_extensions: dict[str, typing.Any] | None = None,
+    ) -> None:
+        self._refresh_extensions = refresh_extensions
+
+    def auth_flow(
+        self, request: httpx.Request
+    ) -> typing.Generator[httpx.Request, httpx.Response, None]:
+        response = yield request
+        if response.status_code == 401:
+            refresh_request = httpx.Request(
+                "POST",
+                "https://auth.example.org/token",
+                extensions=self._refresh_extensions,
+            )
+            refresh_response = yield refresh_request
+            token = refresh_response.text
+            retry_request = httpx.Request(
+                request.method,
+                request.url,
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            yield retry_request
+
+
+def test_sync_auth_new_requests_inherit_or_preserve_timeout() -> None:
+    client_timeout = httpx.Timeout(12.5)
+    hook_timeouts: list[tuple[str, typing.Any]] = []
+    transport_timeouts: list[tuple[str, typing.Any]] = []
+
+    def request_hook(request: httpx.Request) -> None:
+        hook_timeouts.append((str(request.url), request.extensions.get("timeout")))
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        transport_timeouts.append((str(request.url), request.extensions.get("timeout")))
+        if request.url.host == "auth.example.org":
+            return httpx.Response(200, text="fresh-token")
+        if request.headers.get("Authorization") != "Bearer fresh-token":
+            return httpx.Response(401)
+        return httpx.Response(200, text="ok")
+
+    # 1. Refresh & retry requests constructed in Auth.auth_flow inherit
+    #    client.timeout before request event hooks and transport dispatch.
+    with httpx.Client(
+        transport=httpx.MockTransport(handler),
+        timeout=client_timeout,
+        event_hooks={"request": [request_hook]},
+    ) as client:
+        response = client.get("https://api.example.org/data", auth=RefreshTokenAuth())
+        already_authed = client.get(
+            "https://api.example.org/data",
+            headers={"Authorization": "Bearer fresh-token"},
+            auth=RefreshTokenAuth(),
+        )
+
+    assert response.status_code == 200
+    assert already_authed.status_code == 200
+    expected = [
+        ("https://api.example.org/data", client_timeout.as_dict()),
+        ("https://auth.example.org/token", client_timeout.as_dict()),
+        ("https://api.example.org/data", client_timeout.as_dict()),
+        ("https://api.example.org/data", client_timeout.as_dict()),
+    ]
+    assert hook_timeouts == expected
+    assert transport_timeouts == expected
+
+    # 2. Explicit per-request timeouts (including Timeout(2.5) and Timeout(None))
+    #    on auth-generated requests are preserved.
+    for explicit_timeout in (httpx.Timeout(2.5), httpx.Timeout(None)):
+        hook_timeouts.clear()
+        transport_timeouts.clear()
+        with httpx.Client(
+            transport=httpx.MockTransport(handler),
+            timeout=client_timeout,
+            event_hooks={"request": [request_hook]},
+        ) as client:
+            response = client.get(
+                "https://api.example.org/data",
+                auth=RefreshTokenAuth(
+                    refresh_extensions={"timeout": explicit_timeout.as_dict()}
+                ),
+            )
+        assert response.status_code == 200
+        assert hook_timeouts[1] == (
+            "https://auth.example.org/token",
+            explicit_timeout.as_dict(),
+        )
+        assert transport_timeouts[1] == (
+            "https://auth.example.org/token",
+            explicit_timeout.as_dict(),
+        )
+
+    # 3. FunctionAuth returning a brand-new Request also inherits client.timeout.
+    hook_timeouts.clear()
+    transport_timeouts.clear()
+
+    def replace_request(request: httpx.Request) -> httpx.Request:
+        return httpx.Request(
+            request.method,
+            request.url,
+            headers={"Authorization": "Bearer fresh-token"},
+        )
+
+    with httpx.Client(
+        transport=httpx.MockTransport(handler),
+        timeout=client_timeout,
+        event_hooks={"request": [request_hook]},
+    ) as client:
+        response = client.get("https://api.example.org/fn", auth=replace_request)
+
+    assert response.status_code == 200
+    assert hook_timeouts == [("https://api.example.org/fn", client_timeout.as_dict())]
+    assert transport_timeouts == [
+        ("https://api.example.org/fn", client_timeout.as_dict())
+    ]
+
+
+@pytest.mark.anyio
+async def test_async_auth_new_requests_inherit_or_preserve_timeout() -> None:
+    client_timeout = httpx.Timeout(12.5)
+    hook_timeouts: list[tuple[str, typing.Any]] = []
+    transport_timeouts: list[tuple[str, typing.Any]] = []
+
+    async def request_hook(request: httpx.Request) -> None:
+        hook_timeouts.append((str(request.url), request.extensions.get("timeout")))
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        transport_timeouts.append((str(request.url), request.extensions.get("timeout")))
+        if request.url.host == "auth.example.org":
+            return httpx.Response(200, text="fresh-token")
+        if request.headers.get("Authorization") != "Bearer fresh-token":
+            return httpx.Response(401)
+        return httpx.Response(200, text="ok")
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler),
+        timeout=client_timeout,
+        event_hooks={"request": [request_hook]},
+    ) as client:
+        response = await client.get(
+            "https://api.example.org/data", auth=RefreshTokenAuth()
+        )
+
+    assert response.status_code == 200
+    expected = [
+        ("https://api.example.org/data", client_timeout.as_dict()),
+        ("https://auth.example.org/token", client_timeout.as_dict()),
+        ("https://api.example.org/data", client_timeout.as_dict()),
+    ]
+    assert hook_timeouts == expected
+    assert transport_timeouts == expected
+
+    for explicit_timeout in (httpx.Timeout(2.5), httpx.Timeout(None)):
+        hook_timeouts.clear()
+        transport_timeouts.clear()
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler),
+            timeout=client_timeout,
+            event_hooks={"request": [request_hook]},
+        ) as client:
+            response = await client.get(
+                "https://api.example.org/data",
+                auth=RefreshTokenAuth(
+                    refresh_extensions={"timeout": explicit_timeout.as_dict()}
+                ),
+            )
+        assert response.status_code == 200
+        assert hook_timeouts[1] == (
+            "https://auth.example.org/token",
+            explicit_timeout.as_dict(),
+        )
+        assert transport_timeouts[1] == (
+            "https://auth.example.org/token",
+            explicit_timeout.as_dict(),
+        )
+
+    hook_timeouts.clear()
+    transport_timeouts.clear()
+
+    def replace_request(request: httpx.Request) -> httpx.Request:
+        return httpx.Request(
+            request.method,
+            request.url,
+            headers={"Authorization": "Bearer fresh-token"},
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler),
+        timeout=client_timeout,
+        event_hooks={"request": [request_hook]},
+    ) as client:
+        response = await client.get("https://api.example.org/fn", auth=replace_request)
+
+    assert response.status_code == 200
+    assert hook_timeouts == [("https://api.example.org/fn", client_timeout.as_dict())]
+    assert transport_timeouts == [
+        ("https://api.example.org/fn", client_timeout.as_dict())
+    ]

@@ -134,6 +134,9 @@ class ASGITransport(AsyncBaseTransport):
         async def receive() -> dict[str, typing.Any]:
             nonlocal request_complete
 
+            if response_complete.is_set():
+                return {"type": "http.disconnect"}
+
             if request_complete:
                 await response_complete.wait()
                 return {"type": "http.disconnect"}

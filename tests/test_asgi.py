@@ -1,5 +1,7 @@
 import json
+import typing
 
+import anyio
 import pytest
 
 import httpx
@@ -222,3 +224,193 @@ async def test_asgi_exc_no_raise():
         response = await client.get("http://www.example.org/")
 
         assert response.status_code == 500
+
+
+@pytest.mark.anyio
+async def test_asgi_disconnect_after_response_complete_without_reading_body() -> None:
+    events: list[typing.MutableMapping[str, typing.Any]] = []
+
+    async def app(
+        scope: typing.MutableMapping[str, typing.Any],
+        receive: typing.Callable[
+            [], typing.Awaitable[typing.MutableMapping[str, typing.Any]]
+        ],
+        send: typing.Callable[
+            [typing.MutableMapping[str, typing.Any]], typing.Awaitable[None]
+        ],
+    ) -> None:
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok", "more_body": False})
+        events.append(await receive())
+        events.append(await receive())
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport) as client:
+        response = await client.get("http://www.example.org/")
+
+    assert response.status_code == 200
+    assert response.content == b"ok"
+    assert events == [{"type": "http.disconnect"}, {"type": "http.disconnect"}]
+
+
+@pytest.mark.anyio
+async def test_asgi_disconnect_after_response_complete_preserves_unread_stream() -> (
+    None
+):
+    post_response_events: list[typing.MutableMapping[str, typing.Any]] = []
+
+    async def app(
+        scope: typing.MutableMapping[str, typing.Any],
+        receive: typing.Callable[
+            [], typing.Awaitable[typing.MutableMapping[str, typing.Any]]
+        ],
+        send: typing.Callable[
+            [typing.MutableMapping[str, typing.Any]], typing.Awaitable[None]
+        ],
+    ) -> None:
+        if scope["path"] == "/skip":
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send(
+                {"type": "http.response.body", "body": b"done", "more_body": False}
+            )
+            post_response_events.append(await receive())
+            return
+
+        if scope["path"] == "/old":
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 307,
+                    "headers": [(b"location", b"/new")],
+                }
+            )
+            await send({"type": "http.response.body", "body": b"", "more_body": False})
+            post_response_events.append(await receive())
+            return
+
+        if scope["path"] == "/partial":
+            first = await receive()
+            assert first == {
+                "type": "http.request",
+                "body": b"first",
+                "more_body": True,
+            }
+            await send({"type": "http.response.start", "status": 413, "headers": []})
+            await send(
+                {"type": "http.response.body", "body": b"too large", "more_body": False}
+            )
+            post_response_events.append(await receive())
+            return
+
+        parts: list[bytes] = []
+        more_body = True
+        while more_body:
+            message = await receive()
+            body = message.get("body", b"")
+            if body:
+                parts.append(body)
+            more_body = message.get("more_body", False)
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send(
+            {"type": "http.response.body", "body": b"".join(parts), "more_body": False}
+        )
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, follow_redirects=True) as client:
+        skipped_pulled: list[bytes] = []
+
+        async def skipped_body() -> typing.AsyncIterator[bytes]:
+            skipped_pulled.append(b"never")  # pragma: no cover
+            yield b"never"  # pragma: no cover
+
+        skip_response = await client.post(
+            "http://www.example.org/skip", content=skipped_body()
+        )
+        assert skip_response.status_code == 200
+        assert skip_response.content == b"done"
+        assert skipped_pulled == []
+
+        async def redirect_body() -> typing.AsyncIterator[bytes]:
+            yield b"hello-"
+            yield b"world"
+
+        redirect_response = await client.post(
+            "http://www.example.org/old", content=redirect_body()
+        )
+        assert redirect_response.status_code == 200
+        assert redirect_response.content == b"hello-world"
+
+        partial_pulled: list[bytes] = []
+
+        async def partial_body() -> typing.AsyncIterator[bytes]:
+            partial_pulled.append(b"first")
+            yield b"first"
+            partial_pulled.append(b"second")  # pragma: no cover
+            yield b"second"  # pragma: no cover
+
+        partial_response = await client.post(
+            "http://www.example.org/partial", content=partial_body()
+        )
+        assert partial_response.status_code == 413
+        assert partial_response.content == b"too large"
+        assert partial_pulled == [b"first"]
+
+    assert post_response_events == [
+        {"type": "http.disconnect"},
+        {"type": "http.disconnect"},
+        {"type": "http.disconnect"},
+    ]
+
+
+@pytest.mark.anyio
+async def test_asgi_concurrent_disconnect_wait_after_request_complete() -> None:
+    concurrent_events: list[typing.MutableMapping[str, typing.Any]] = []
+    post_events: list[typing.MutableMapping[str, typing.Any]] = []
+
+    async def app(
+        scope: typing.MutableMapping[str, typing.Any],
+        receive: typing.Callable[
+            [], typing.Awaitable[typing.MutableMapping[str, typing.Any]]
+        ],
+        send: typing.Callable[
+            [typing.MutableMapping[str, typing.Any]], typing.Awaitable[None]
+        ],
+    ) -> None:
+        parts: list[bytes] = []
+        more_body = True
+        while more_body:
+            message = await receive()
+            body = message.get("body", b"")
+            if body:
+                parts.append(body)
+            more_body = message.get("more_body", False)
+
+        listener_started = anyio.Event()
+
+        async def watch_disconnect() -> None:
+            listener_started.set()
+            concurrent_events.append(await receive())
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(watch_disconnect)
+            await listener_started.wait()
+            await anyio.lowlevel.checkpoint()
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send(
+                {
+                    "type": "http.response.body",
+                    "body": b"".join(parts),
+                    "more_body": False,
+                }
+            )
+
+        post_events.append(await receive())
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport) as client:
+        response = await client.post("http://www.example.org/", content=b"payload")
+
+    assert response.status_code == 200
+    assert response.content == b"payload"
+    assert concurrent_events == [{"type": "http.disconnect"}]
+    assert post_events == [{"type": "http.disconnect"}]

@@ -2434,7 +2434,11 @@ class Cookies(typing.MutableMapping[str, str]):
         """
         normalized_domain = None if domain is None else _normalize_cookie_domain(domain)
         if normalized_domain is not None and path is not None:
-            return self.jar.clear(normalized_domain, path, name)
+            try:
+                self.jar.clear(normalized_domain, path, name)
+            except KeyError:
+                pass
+            return
 
         remove = [
             cookie
@@ -2459,7 +2463,10 @@ class Cookies(typing.MutableMapping[str, str]):
             if domain is None:
                 raise ValueError("Cannot specify 'path' without 'domain'.")
             args.append(path)
-        self.jar.clear(*args)
+        try:
+            self.jar.clear(*args)
+        except KeyError:
+            pass
 
     def update(self, cookies: CookieTypes | None = None) -> None:  # type: ignore[override]
         cookies = Cookies(cookies)

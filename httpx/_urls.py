@@ -638,41 +638,72 @@ class QueryParams(typing.Mapping[str, str]):
 
         if value is None:
             self._dict: dict[str, list[str]] = {}
-        elif isinstance(value, (str, bytes)):
-            if not value:
-                self._dict = {}
-            else:
-                value_str = value.decode("ascii") if isinstance(value, bytes) else value
-                self._dict = parse_qs(value_str, keep_blank_values=True)
-        elif isinstance(value, QueryParams):
-            self._dict = {k: list(v) for k, v in value._dict.items()}
-        else:
-            dict_value: dict[typing.Any, list[typing.Any]] = {}
+            return
+
+        if type(value) is not dict:
+            if isinstance(value, (str, bytes)):
+                if not value:
+                    self._dict = {}
+                else:
+                    value_str = (
+                        value.decode("ascii") if isinstance(value, bytes) else value
+                    )
+                    if (
+                        type(value_str) is str
+                        and "%" not in value_str
+                        and "+" not in value_str
+                    ):
+                        parsed: dict[str, list[str]] = {}
+                        for part in value_str.split("&"):
+                            if part:
+                                k, _, v = part.partition("=")
+                                if k in parsed:
+                                    parsed[k].append(v)
+                                else:
+                                    parsed[k] = [v]
+                        self._dict = parsed
+                    else:
+                        self._dict = parse_qs(value_str, keep_blank_values=True)
+                return
             if isinstance(value, (list, tuple)):
                 # Convert list inputs like:
                 #     [("a", "123"), ("a", "456"), ("b", "789")]
                 # To a dict representation, like:
                 #     {"a": ["123", "456"], "b": ["789"]}
+                dict_value: dict[typing.Any, list[typing.Any]] = {}
                 for item in value:
                     dict_value.setdefault(item[0], []).append(item[1])
-            else:
-                # Convert dict inputs like:
-                #    {"a": "123", "b": ["456", "789"]}
-                # To dict inputs where values are always lists, like:
-                #    {"a": ["123"], "b": ["456", "789"]}
-                dict_value = {
-                    k: list(v) if isinstance(v, (list, tuple)) else [v]
-                    for k, v in value.items()
+                self._dict = {
+                    k if type(k) is str else str(k): [
+                        x if type(x) is str else primitive_value_to_str(x) for x in v
+                    ]
+                    for k, v in dict_value.items()
                 }
+                return
+            if isinstance(value, QueryParams):
+                self._dict = {k: list(v) for k, v in value._dict.items()}
+                return
 
-            # Ensure that keys and values are neatly coerced to strings.
-            # We coerce values `True` and `False` to JSON-like "true" and "false"
-            # representations, and coerce `None` values to the empty string.
-            self._dict = {
-                str(k): [primitive_value_to_str(item) for item in v]
-                for k, v in dict_value.items()
-                if v
-            }
+        # Convert dict / mapping inputs like:
+        #    {"a": "123", "b": ["456", "789"]}
+        # To dict inputs where values are always lists of strings, like:
+        #    {"a": ["123"], "b": ["456", "789"]}
+        # Coerce `True`/`False` to JSON-like "true"/"false" and `None` to "".
+        result: dict[str, list[str]] = {}
+        mapping: typing.Mapping[typing.Any, typing.Any] = value
+        for raw_k, raw_v in mapping.items():
+            key = raw_k if type(raw_k) is str else str(raw_k)
+            if type(raw_v) is str:
+                result[key] = [raw_v]
+            elif isinstance(raw_v, (list, tuple)):
+                if raw_v:
+                    result[key] = [
+                        item if type(item) is str else primitive_value_to_str(item)
+                        for item in raw_v
+                    ]
+            else:
+                result[key] = [primitive_value_to_str(raw_v)]
+        self._dict = result
 
     def keys(self) -> typing.KeysView[str]:
         """

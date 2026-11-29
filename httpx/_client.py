@@ -661,13 +661,19 @@ class BaseClient:
         headers = self._redirect_headers(request, url, method)
         stream = self._redirect_stream(request, method)
         cookies = self.cookies if self.cookies else None
+        extensions = dict(request.extensions)
+        extensions.pop("target", None)
+        if not _same_origin(url, request.url) and not _is_https_redirect(
+            request.url, url
+        ):
+            extensions.pop("sni_hostname", None)
         return Request(
             method=method,
             url=url,
             headers=headers,
             cookies=cookies,
             stream=stream,
-            extensions=request.extensions,
+            extensions=extensions,
         )
 
     def _redirect_method(self, request: Request, response: Response) -> str:

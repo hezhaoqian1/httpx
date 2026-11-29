@@ -33,11 +33,55 @@ Our exception hierarchy:
 
 from __future__ import annotations
 
+import sys
 import typing
 from types import TracebackType
 
 if typing.TYPE_CHECKING:
     from ._models import Request, Response  # pragma: no cover
+
+_E = typing.TypeVar("_E", bound=BaseException)
+
+
+def _reconstruct_exception(cls: type[_E], args: tuple[typing.Any, ...]) -> _E:
+    if not (isinstance(cls, type) and issubclass(cls, (HTTPStatusError, StreamError))):
+        raise TypeError(f"Cannot reconstruct non-httpx exception type {cls!r}.")
+    return typing.cast(_E, BaseException.__new__(cls, *args))
+
+
+def _exception_state(exc: BaseException) -> typing.Any:
+    if sys.version_info < (3, 11):  # pragma: no cover
+        getstate = getattr(exc, "__getstate__", None)
+        if getstate is not None:
+            return getstate()
+        merged: dict[str, typing.Any] = dict(exc.__dict__)
+        for base in type(exc).__mro__:
+            slots = base.__dict__.get("__slots__")
+            if not slots:
+                continue
+            slot_names = (slots,) if isinstance(slots, str) else slots
+            for name in slot_names:
+                if name in ("__dict__", "__weakref__"):
+                    continue
+                attr = (
+                    f"_{base.__name__.lstrip('_')}{name}"
+                    if name.startswith("__") and not name.endswith("__")
+                    else name
+                )
+                if hasattr(exc, attr):
+                    merged[attr] = getattr(exc, attr)
+        return merged or None
+
+    state = exc.__getstate__()
+    if (
+        isinstance(state, tuple)
+        and type(exc).__getstate__ is object.__getstate__
+        and type(exc).__setstate__ is BaseException.__setstate__
+    ):
+        dict_state, slot_state = state
+        return {**(dict_state or {}), **slot_state}
+    return state
+
 
 __all__ = [
     "CloseError",
@@ -267,6 +311,13 @@ class HTTPStatusError(HTTPError):
         self.request = request
         self.response = response
 
+    def __reduce__(self) -> tuple[typing.Any, ...]:
+        return (
+            _reconstruct_exception,
+            (type(self), self.args),
+            _exception_state(self),
+        )
+
 
 class InvalidURL(Exception):
     """
@@ -304,6 +355,13 @@ class StreamError(RuntimeError):
 
     def __init__(self, message: str) -> None:
         super().__init__(message)
+
+    def __reduce__(self) -> tuple[typing.Any, ...]:
+        return (
+            _reconstruct_exception,
+            (type(self), self.args),
+            _exception_state(self),
+        )
 
 
 class StreamConsumed(StreamError):

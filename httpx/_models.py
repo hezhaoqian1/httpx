@@ -27,6 +27,7 @@ from ._decoders import (
     MultiDecoder,
     TextChunker,
     TextDecoder,
+    _validate_chunk_size,
 )
 from ._exceptions import (
     CookieConflict,
@@ -1719,8 +1720,7 @@ class Response:
         A byte-iterator over the decoded response content.
         This allows us to handle gzip, deflate, brotli, and zstd encoded responses.
         """
-        if chunk_size is not None and chunk_size <= 0:
-            raise ValueError("chunk_size must be a positive integer.")
+        _validate_chunk_size(chunk_size)
         if hasattr(self, "_content"):
             chunk_size = len(self._content) if chunk_size is None else chunk_size
             for i in range(0, len(self._content), max(chunk_size, 1)):
@@ -1806,8 +1806,7 @@ class Response:
         that handles both gzip, deflate, etc but also detects the content's
         string encoding.
         """
-        if chunk_size is not None and chunk_size <= 0:
-            raise ValueError("chunk_size must be a positive integer.")
+        _validate_chunk_size(chunk_size)
         if (
             hasattr(self, "_content")
             and type(self).iter_bytes is Response.iter_bytes
@@ -2042,8 +2041,7 @@ class Response:
         A byte-iterator over the decoded response content.
         This allows us to handle gzip, deflate, brotli, and zstd encoded responses.
         """
-        if chunk_size is not None and chunk_size <= 0:
-            raise ValueError("chunk_size must be a positive integer.")
+        _validate_chunk_size(chunk_size)
         if hasattr(self, "_content"):
             chunk_size = len(self._content) if chunk_size is None else chunk_size
             for i in range(0, len(self._content), max(chunk_size, 1)):
@@ -2131,8 +2129,7 @@ class Response:
         that handles both gzip, deflate, etc but also detects the content's
         string encoding.
         """
-        if chunk_size is not None and chunk_size <= 0:
-            raise ValueError("chunk_size must be a positive integer.")
+        _validate_chunk_size(chunk_size)
         if (
             hasattr(self, "_content")
             and type(self).aiter_bytes is Response.aiter_bytes

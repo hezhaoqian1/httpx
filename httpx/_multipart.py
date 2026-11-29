@@ -5,9 +5,11 @@ import io
 import mimetypes
 import os
 import re
+import stat
 import typing
 from pathlib import Path
 
+from ._exceptions import StreamConsumed
 from ._types import (
     AsyncByteStream,
     FileContent,
@@ -209,7 +211,7 @@ class FileField:
     """
 
     CHUNK_SIZE = 64 * 1024
-    __slots__ = ("name", "filename", "file", "headers", "_headers")
+    __slots__ = ("name", "filename", "file", "headers", "_headers", "_is_consumed")
 
     def __init__(self, name: str, value: FileTypes) -> None:
         if not isinstance(name, str):
@@ -360,6 +362,7 @@ class FileField:
         self.file = fileobj
         self.headers = headers
         self._headers: bytes | None = None
+        self._is_consumed: bool = False
 
     def get_length(self) -> int | None:
         headers = self.render_headers()
@@ -418,6 +421,31 @@ class FileField:
 
         return headers
 
+    def _rewind_for_read(self, file_obj: typing.IO[bytes]) -> None:
+        if type(file_obj) is io.BytesIO:
+            file_obj.seek(0)
+            return
+        is_non_regular_fd = False
+        try:
+            fd = file_obj.fileno()
+            st = os.fstat(fd)
+        except (AttributeError, OSError):
+            pass
+        else:
+            is_non_regular_fd = not stat.S_ISREG(st.st_mode)
+        seekable = False
+        if not is_non_regular_fd and hasattr(file_obj, "seek"):
+            seekable_fn = getattr(file_obj, "seekable", None)
+            try:
+                if not callable(seekable_fn) or seekable_fn():
+                    file_obj.seek(0)
+                    seekable = True
+            except OSError:
+                pass
+        if not seekable and self._is_consumed:
+            raise StreamConsumed()
+        self._is_consumed = True
+
     def render_data(self) -> typing.Iterator[bytes]:
         file_obj = self.file
         if isinstance(file_obj, bytes):
@@ -427,14 +455,7 @@ class FileField:
             yield file_obj.encode()
             return
 
-        if type(file_obj) is io.BytesIO:
-            file_obj.seek(0)
-        elif hasattr(file_obj, "seek"):
-            try:
-                file_obj.seek(0)
-            except OSError:
-                pass
-
+        self._rewind_for_read(file_obj)
         read = file_obj.read
         chunk_size = self.CHUNK_SIZE
         chunk = read(chunk_size)
@@ -550,6 +571,7 @@ class MultipartStream(SyncByteStream, AsyncByteStream):
                         continue
                     chunks = (headers, data)
                 else:
+                    field._rewind_for_read(file_obj)
                     buf.append(boundary_prefix)
                     buf_len += boundary_prefix_len
                     h_len = len(headers)
@@ -565,14 +587,6 @@ class MultipartStream(SyncByteStream, AsyncByteStream):
                             yield b"".join(buf)
                             buf.clear()
                             buf_len = 0
-
-                    if type(file_obj) is io.BytesIO:
-                        file_obj.seek(0)
-                    elif hasattr(file_obj, "seek"):
-                        try:
-                            file_obj.seek(0)
-                        except OSError:
-                            pass
 
                     read = file_obj.read
                     file_chunk_size = field.CHUNK_SIZE

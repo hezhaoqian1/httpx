@@ -631,6 +631,8 @@ class _AsyncIONetworkBackend(httpcore.AsyncNetworkBackend):
     async def sleep(self, seconds: float) -> None:
         if math.isnan(seconds):
             raise ValueError("Sleep duration must not be NaN.")
+        if seconds < 0:
+            raise ValueError("Sleep duration must be a non-negative number.")
         await asyncio.sleep(seconds)
 
 

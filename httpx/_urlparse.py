@@ -383,7 +383,7 @@ def encode_host(host: str) -> str:
         #
         # reg-name    = *( unreserved / pct-encoded / sub-delims )
         WHATWG_SAFE = '"`{}%|\\'
-        return quote(host.lower(), safe=SUB_DELIMS + WHATWG_SAFE)
+        return quote(host.lower(), safe=SUB_DELIMS + WHATWG_SAFE).lower()
 
     # IDNA hostnames
     try:

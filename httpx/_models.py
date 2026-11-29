@@ -549,7 +549,7 @@ class Response:
             headers, stream = encode_response(content, text, html, json)
             self._prepare(headers)
             self.stream = stream
-            if isinstance(stream, ByteStream):
+            if type(stream) is ByteStream:
                 # Load the response body, except for streaming content.
                 self.read()
         else:

@@ -141,6 +141,7 @@ class _AsyncIOProtocol(asyncio.Protocol):
         "reading_paused",
         "writing_paused",
         "eof",
+        "is_tls",
         "closed",
         "closed_locally",
         "error",
@@ -155,6 +156,7 @@ class _AsyncIOProtocol(asyncio.Protocol):
         self.reading_paused: bool = False
         self.writing_paused: bool = False
         self.eof: bool = False
+        self.is_tls: bool = False
         self.closed: bool = False
         self.closed_locally: bool = False
         self.error: BaseException | None = None
@@ -182,7 +184,11 @@ class _AsyncIOProtocol(asyncio.Protocol):
     def eof_received(self) -> bool:
         self.eof = True
         _wake_waiter(self.read_waiter, True)
-        return False
+        return (
+            not self.is_tls
+            and self.transport is not None
+            and self.transport.get_extra_info("ssl_object") is None
+        )
 
     def pause_writing(self) -> None:
         self.writing_paused = True
@@ -261,6 +267,8 @@ class _AsyncIOStream(httpcore.AsyncNetworkStream):
 
     async def read(self, max_bytes: int, timeout: float | None = None) -> bytes:
         _validate_timeout(timeout)
+        if max_bytes <= 0:
+            raise ValueError("max_bytes must be a positive integer")
         proto = self._protocol
         while True:
             if proto.closed_locally:
@@ -422,6 +430,7 @@ class _AsyncIOStream(httpcore.AsyncNetworkStream):
         if sys.version_info >= (3, 11):
             tls_kwargs["ssl_shutdown_timeout"] = 1.0
 
+        proto.is_tls = True
         coro = self._loop.start_tls(
             self._transport,
             proto,
@@ -435,7 +444,9 @@ class _AsyncIOStream(httpcore.AsyncNetworkStream):
                 coro,
                 timeout,
                 self._loop,
-                on_cancel_cleanup=lambda tr: tr.close() if tr is not None else None,
+                on_cancel_cleanup=lambda tr: (
+                    _abort_transport(tr) if tr is not None else None
+                ),
             )
         except TimeoutError as exc:
             await self.aclose()
@@ -517,12 +528,24 @@ class _AsyncIONetworkBackend(httpcore.AsyncNetworkBackend):
         local_addr: tuple[str, int] | None = None
         happy_eyeballs_delay: float | None = 0.25
         if local_address is not None:
-            try:
-                parsed_ip = ipaddress.ip_address(local_address)
-            except ValueError:
-                pass
+            if local_address.startswith("[") and local_address.endswith("]"):
+                candidate = local_address[1:-1]
+                try:
+                    ipaddress.IPv6Address(candidate)
+                except ValueError:
+                    pass
+                else:
+                    local_address = candidate
+                    family = socket.AF_INET6
             else:
-                family = socket.AF_INET6 if parsed_ip.version == 6 else socket.AF_INET
+                try:
+                    parsed_ip = ipaddress.ip_address(local_address)
+                except ValueError:
+                    pass
+                else:
+                    family = (
+                        socket.AF_INET6 if parsed_ip.version == 6 else socket.AF_INET
+                    )
             local_addr = (local_address, 0)
             happy_eyeballs_delay = None
 

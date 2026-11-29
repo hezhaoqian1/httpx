@@ -298,7 +298,13 @@ class BaseClient:
                 }
             return {}
         else:
-            proxy = Proxy(url=proxy) if isinstance(proxy, (str, URL)) else proxy
+            if isinstance(proxy, (str, URL)):
+                proxy = Proxy(url=proxy)
+            elif not isinstance(proxy, Proxy):
+                raise TypeError(
+                    "Invalid type for 'proxy'. "
+                    f"Expected str, URL, or Proxy, got {type(proxy).__name__}."
+                )
             return {"all://": proxy}
 
     @property

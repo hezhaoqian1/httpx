@@ -1066,17 +1066,22 @@ class Client(BaseClient):
         history: list[Response],
     ) -> Response:
         while True:
-            if self.max_redirects < 0 or (
-                history
-                and sum(1 for r in history if r.has_redirect_location)
-                > self.max_redirects
-            ):
-                raise TooManyRedirects(
-                    "Exceeded maximum allowed redirects.", request=request
-                )
+            try:
+                if self.max_redirects < 0 or (
+                    history
+                    and sum(1 for r in history if r.has_redirect_location)
+                    > self.max_redirects
+                ):
+                    raise TooManyRedirects(
+                        "Exceeded maximum allowed redirects.", request=request
+                    )
 
-            for hook in self._event_hooks["request"]:
-                hook(request)
+                for hook in self._event_hooks["request"]:
+                    hook(request)
+            except BaseException:
+                if isinstance(request.stream, SyncByteStream):
+                    _close_request_stream_on_error(request.stream)
+                raise
 
             response = self._send_single_request(request)
             try:
@@ -1855,17 +1860,22 @@ class AsyncClient(BaseClient):
         history: list[Response],
     ) -> Response:
         while True:
-            if self.max_redirects < 0 or (
-                history
-                and sum(1 for r in history if r.has_redirect_location)
-                > self.max_redirects
-            ):
-                raise TooManyRedirects(
-                    "Exceeded maximum allowed redirects.", request=request
-                )
+            try:
+                if self.max_redirects < 0 or (
+                    history
+                    and sum(1 for r in history if r.has_redirect_location)
+                    > self.max_redirects
+                ):
+                    raise TooManyRedirects(
+                        "Exceeded maximum allowed redirects.", request=request
+                    )
 
-            for hook in self._event_hooks["request"]:
-                await hook(request)
+                for hook in self._event_hooks["request"]:
+                    await hook(request)
+            except BaseException:
+                if isinstance(request.stream, AsyncByteStream):
+                    await _aclose_request_stream_on_error(request.stream)
+                raise
 
             response = await self._send_single_request(request)
             try:

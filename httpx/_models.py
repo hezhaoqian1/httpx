@@ -108,6 +108,22 @@ async def _aclosing_iter(
                 await aclose()
 
 
+async def _aclose_stream_iter(
+    iterable: typing.AsyncIterable[typing.Any],
+    iterator: typing.AsyncIterator[typing.Any],
+) -> None:
+    if (
+        iterator is not iterable
+        and not isinstance(iterator, AsyncByteStream)
+        and getattr(iterator, "ag_frame", True) is not None
+        and not getattr(iterator, "ag_running", False)
+    ):
+        aclose = getattr(iterator, "aclose", None)
+        if aclose is not None:
+            with _shield_cancellation():
+                await aclose()
+
+
 _DISALLOWED_TEXT_ENCODINGS = frozenset({"idna", "punycode", "undefined"})
 
 
@@ -841,7 +857,11 @@ class Request:
             assert isinstance(self.stream, typing.AsyncIterable)
             stream = self.stream
             try:
-                self._content = b"".join([part async for part in stream])
+                stream_iter = aiter(stream)
+                try:
+                    self._content = b"".join([part async for part in stream_iter])
+                finally:
+                    await _aclose_stream_iter(stream, stream_iter)
             finally:
                 if isinstance(stream, AsyncByteStream) and not isinstance(
                     stream, ByteStream
@@ -929,6 +949,7 @@ class Response:
             self.stream = stream
 
         self._num_bytes_downloaded = 0
+        self._active_stream_aiter: typing.AsyncIterator[bytes] | None = None
 
     def _prepare(self, default_headers: dict[str, str]) -> None:
         for key, value in default_headers.items():
@@ -1253,7 +1274,14 @@ class Response:
         return {
             name: value
             for name, value in self.__dict__.items()
-            if name not in ["extensions", "stream", "is_closed", "_decoder"]
+            if name
+            not in [
+                "extensions",
+                "stream",
+                "is_closed",
+                "_decoder",
+                "_active_stream_aiter",
+            ]
         }
 
     def __setstate__(self, state: dict[str, typing.Any]) -> None:
@@ -1262,6 +1290,7 @@ class Response:
         self.is_closed = True
         self.extensions = {}
         self.stream = UnattachedStream()
+        self._active_stream_aiter = None
 
     def read(self) -> bytes:
         """
@@ -1475,21 +1504,25 @@ class Response:
                 chunks: list[bytes] = []
                 try:
                     with request_context(request=self._request):
-                        if type(decoder) is IdentityDecoder:
-                            async for raw_stream_bytes in self.stream:
-                                self._num_bytes_downloaded += len(raw_stream_bytes)
-                                if raw_stream_bytes:
-                                    chunks.append(raw_stream_bytes)
-                        else:
-                            async for raw_stream_bytes in self.stream:
-                                self._num_bytes_downloaded += len(raw_stream_bytes)
-                                if raw_stream_bytes:
-                                    decoded = decoder.decode(raw_stream_bytes)
-                                    if decoded:
-                                        chunks.append(decoded)
-                            flushed = decoder.flush()
-                            if flushed:
-                                chunks.append(flushed)  # pragma: no cover
+                        stream_iter = aiter(self.stream)
+                        try:
+                            if type(decoder) is IdentityDecoder:
+                                async for raw_stream_bytes in stream_iter:
+                                    self._num_bytes_downloaded += len(raw_stream_bytes)
+                                    if raw_stream_bytes:
+                                        chunks.append(raw_stream_bytes)
+                            else:
+                                async for raw_stream_bytes in stream_iter:
+                                    self._num_bytes_downloaded += len(raw_stream_bytes)
+                                    if raw_stream_bytes:
+                                        decoded = decoder.decode(raw_stream_bytes)
+                                        if decoded:
+                                            chunks.append(decoded)
+                                flushed = decoder.flush()
+                                if flushed:
+                                    chunks.append(flushed)  # pragma: no cover
+                        finally:
+                            await _aclose_stream_iter(self.stream, stream_iter)
                 finally:
                     await self.aclose()
                 self._content = (
@@ -1530,10 +1563,17 @@ class Response:
                 self._num_bytes_downloaded = 0
                 try:
                     with request_context(request=self._request):
-                        async for raw_stream_bytes in self.stream:
-                            self._num_bytes_downloaded += len(raw_stream_bytes)
-                            if raw_stream_bytes:
-                                yield raw_stream_bytes
+                        stream_iter = aiter(self.stream)
+                        self._active_stream_aiter = stream_iter
+                        try:
+                            async for raw_stream_bytes in stream_iter:
+                                self._num_bytes_downloaded += len(raw_stream_bytes)
+                                if raw_stream_bytes:
+                                    yield raw_stream_bytes
+                        finally:
+                            if self._active_stream_aiter is stream_iter:
+                                self._active_stream_aiter = None
+                                await _aclose_stream_iter(self.stream, stream_iter)
                 finally:
                     await self.aclose()
                 return
@@ -1623,16 +1663,23 @@ class Response:
 
         try:
             with request_context(request=self._request):
-                if chunker is None:
-                    async for raw_stream_bytes in self.stream:
-                        self._num_bytes_downloaded += len(raw_stream_bytes)
-                        if raw_stream_bytes:
-                            yield raw_stream_bytes
-                else:
-                    async for raw_stream_bytes in self.stream:
-                        self._num_bytes_downloaded += len(raw_stream_bytes)
-                        for chunk in chunker.decode(raw_stream_bytes):
-                            yield chunk
+                stream_iter = aiter(self.stream)
+                self._active_stream_aiter = stream_iter
+                try:
+                    if chunker is None:
+                        async for raw_stream_bytes in stream_iter:
+                            self._num_bytes_downloaded += len(raw_stream_bytes)
+                            if raw_stream_bytes:
+                                yield raw_stream_bytes
+                    else:
+                        async for raw_stream_bytes in stream_iter:
+                            self._num_bytes_downloaded += len(raw_stream_bytes)
+                            for chunk in chunker.decode(raw_stream_bytes):
+                                yield chunk
+                finally:
+                    if self._active_stream_aiter is stream_iter:
+                        self._active_stream_aiter = None
+                        await _aclose_stream_iter(self.stream, stream_iter)
 
             if chunker is not None:
                 for chunk in chunker.flush():
@@ -1650,9 +1697,20 @@ class Response:
 
         if not self.is_closed:
             self.is_closed = True
+            active_iter = self._active_stream_aiter
+            if active_iter is not None and not getattr(
+                active_iter, "ag_running", False
+            ):
+                self._active_stream_aiter = None
+            else:
+                active_iter = None
             with request_context(request=self._request):
-                with _shield_cancellation():
-                    await self.stream.aclose()
+                try:
+                    if active_iter is not None:
+                        await _aclose_stream_iter(self.stream, active_iter)
+                finally:
+                    with _shield_cancellation():
+                        await self.stream.aclose()
 
 
 def _normalize_cookie_host(host: str) -> str:

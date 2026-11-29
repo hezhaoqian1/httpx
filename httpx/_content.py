@@ -53,7 +53,7 @@ class IteratorByteStream(SyncByteStream):
 
     def __iter__(self) -> Iterator[bytes]:
         gen = self._iter()
-        if self._is_generator and not self._is_stream_consumed:
+        if not (self._is_generator and self._is_stream_consumed):
             self._iter_gen = gen
         return gen
 
@@ -64,29 +64,42 @@ class IteratorByteStream(SyncByteStream):
         self._is_stream_consumed = True
         if hasattr(self._stream, "read"):
             # File-like interfaces should use 'read' directly.
-            chunk = self._stream.read(self.CHUNK_SIZE)
-            while chunk:
-                yield chunk
+            try:
                 chunk = self._stream.read(self.CHUNK_SIZE)
+                while chunk:
+                    yield chunk
+                    chunk = self._stream.read(self.CHUNK_SIZE)
+            finally:
+                self._iter_gen = None
         else:
             # Otherwise iterate.
+            stream_iter = iter(self._stream)
             try:
-                for part in self._stream:
+                for part in stream_iter:
                     yield part
             finally:
                 self._iter_gen = None
                 if self._is_generator:
                     self.close()
+                elif stream_iter is not self._stream and not isinstance(
+                    stream_iter, SyncByteStream
+                ):
+                    close = getattr(stream_iter, "close", None)
+                    if close is not None:
+                        close()
 
     def close(self) -> None:
-        if self._is_generator:
-            iter_gen = self._iter_gen
+        iter_gen = self._iter_gen
+        if iter_gen is not None and not getattr(iter_gen, "gi_running", False):
+            self._iter_gen = None
+        else:
+            iter_gen = None
+        try:
             if iter_gen is not None:
-                self._iter_gen = None
                 iter_gen.close()
-            close = getattr(self._stream, "close", None)
-            if close is not None:
-                close()
+        finally:
+            if inspect.isgenerator(self._stream) and not self._stream.gi_running:
+                self._stream.close()
 
 
 class AsyncIteratorByteStream(AsyncByteStream):
@@ -100,7 +113,7 @@ class AsyncIteratorByteStream(AsyncByteStream):
 
     def __aiter__(self) -> AsyncIterator[bytes]:
         gen = self._aiter()
-        if self._is_generator and not self._is_stream_consumed:
+        if not (self._is_generator and self._is_stream_consumed):
             self._aiter_gen = gen
         return gen
 
@@ -111,32 +124,45 @@ class AsyncIteratorByteStream(AsyncByteStream):
         self._is_stream_consumed = True
         if hasattr(self._stream, "aread"):
             # File-like interfaces should use 'aread' directly.
-            chunk = await self._stream.aread(self.CHUNK_SIZE)
-            while chunk:
-                yield chunk
+            try:
                 chunk = await self._stream.aread(self.CHUNK_SIZE)
+                while chunk:
+                    yield chunk
+                    chunk = await self._stream.aread(self.CHUNK_SIZE)
+            finally:
+                self._aiter_gen = None
         else:
             # Otherwise iterate.
+            from ._models import _aclose_stream_iter, _shield_cancellation
+
+            stream_iter = aiter(self._stream)
             try:
-                async for part in self._stream:
+                async for part in stream_iter:
                     yield part
             finally:
                 self._aiter_gen = None
                 if self._is_generator:
-                    from ._models import _shield_cancellation
-
                     with _shield_cancellation():
                         await self.aclose()
+                else:
+                    await _aclose_stream_iter(self._stream, stream_iter)
 
     async def aclose(self) -> None:
-        if self._is_generator:
-            aiter_gen = self._aiter_gen
+        from ._models import _shield_cancellation
+
+        aiter_gen = self._aiter_gen
+        if aiter_gen is not None and not getattr(aiter_gen, "ag_running", False):
+            self._aiter_gen = None
+        else:
+            aiter_gen = None
+        try:
             if aiter_gen is not None:
-                self._aiter_gen = None
-                await aiter_gen.aclose()
-            aclose = getattr(self._stream, "aclose", None)
-            if aclose is not None:
-                await aclose()
+                with _shield_cancellation():
+                    await aiter_gen.aclose()
+        finally:
+            if inspect.isasyncgen(self._stream) and not self._stream.ag_running:
+                with _shield_cancellation():
+                    await self._stream.aclose()
 
 
 class UnattachedStream(AsyncByteStream, SyncByteStream):

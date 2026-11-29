@@ -60,7 +60,7 @@ from .._exceptions import (
     WriteError,
     WriteTimeout,
 )
-from .._models import Request, Response, _shield_cancellation
+from .._models import Request, Response, _aclose_stream_iter, _shield_cancellation
 from .._types import AsyncByteStream, CertTypes, ProxyTypes, SyncByteStream
 from .._urls import URL
 from .base import AsyncBaseTransport, BaseTransport
@@ -326,16 +326,38 @@ class HTTPTransport(BaseTransport):
 class AsyncResponseStream(AsyncByteStream):
     def __init__(self, httpcore_stream: typing.AsyncIterable[bytes]) -> None:
         self._httpcore_stream = httpcore_stream
+        self._aiter_gen: typing.AsyncGenerator[bytes, None] | None = None
 
-    async def __aiter__(self) -> typing.AsyncIterator[bytes]:
+    def __aiter__(self) -> typing.AsyncIterator[bytes]:
+        gen = self._aiter()
+        self._aiter_gen = gen
+        return gen
+
+    async def _aiter(self) -> typing.AsyncGenerator[bytes, None]:
         with _MAP_HTTPCORE_EXCEPTIONS:
-            async for part in self._httpcore_stream:
-                yield part
+            stream_iter = aiter(self._httpcore_stream)
+            try:
+                async for part in stream_iter:
+                    yield part
+            finally:
+                self._aiter_gen = None
+                await _aclose_stream_iter(self._httpcore_stream, stream_iter)
 
     async def aclose(self) -> None:
-        if hasattr(self._httpcore_stream, "aclose"):
-            with _MAP_HTTPCORE_EXCEPTIONS:
-                await self._httpcore_stream.aclose()
+        aiter_gen = self._aiter_gen
+        if aiter_gen is not None and not getattr(aiter_gen, "ag_running", False):
+            self._aiter_gen = None
+        else:
+            aiter_gen = None
+        try:
+            if aiter_gen is not None:
+                with _shield_cancellation():
+                    await aiter_gen.aclose()
+        finally:
+            if hasattr(self._httpcore_stream, "aclose"):
+                with _MAP_HTTPCORE_EXCEPTIONS:
+                    with _shield_cancellation():
+                        await self._httpcore_stream.aclose()
 
 
 class AsyncHTTPTransport(AsyncBaseTransport):

@@ -1068,7 +1068,10 @@ class Request:
             try:
                 stream_iter = iter(stream)
                 try:
-                    self._content = b"".join(stream_iter)
+                    self._content = b"".join(
+                        chunk if type(chunk) is bytes else _snapshot_bytes(chunk)
+                        for chunk in stream_iter
+                    )
                 finally:
                     _close_stream_iter(stream, stream_iter)
             finally:
@@ -1091,7 +1094,12 @@ class Request:
             try:
                 stream_iter = aiter(stream)
                 try:
-                    self._content = b"".join([part async for part in stream_iter])
+                    self._content = b"".join(
+                        [
+                            part if type(part) is bytes else _snapshot_bytes(part)
+                            async for part in stream_iter
+                        ]
+                    )
                 finally:
                     await _aclose_stream_iter(stream, stream_iter)
             finally:
@@ -1122,6 +1130,14 @@ class Request:
             setattr(self, name, value)
         self.extensions = {}
         self.stream = UnattachedStream()
+
+
+def _snapshot_bytes(chunk: typing.Any) -> bytes:
+    if isinstance(chunk, (bytes, bytearray, memoryview)):
+        return bytes(chunk)
+    raise TypeError(
+        f"Expected bytes, bytearray, or memoryview chunk, got {type(chunk).__name__}"
+    )
 
 
 class Response:
@@ -1657,14 +1673,22 @@ class Response:
                                 for raw_stream_bytes in stream_iter:
                                     self._num_bytes_downloaded += len(raw_stream_bytes)
                                     if raw_stream_bytes:
-                                        chunks.append(raw_stream_bytes)
+                                        chunks.append(
+                                            raw_stream_bytes
+                                            if type(raw_stream_bytes) is bytes
+                                            else _snapshot_bytes(raw_stream_bytes)
+                                        )
                             else:
                                 for raw_stream_bytes in stream_iter:
                                     self._num_bytes_downloaded += len(raw_stream_bytes)
                                     if raw_stream_bytes:
                                         decoded = decoder.decode(raw_stream_bytes)
                                         if decoded:
-                                            chunks.append(decoded)
+                                            chunks.append(
+                                                decoded
+                                                if type(decoded) is bytes
+                                                else _snapshot_bytes(decoded)
+                                            )
                                 flushed = decoder.flush()
                                 if flushed:
                                     chunks.append(flushed)  # pragma: no cover
@@ -1714,7 +1738,11 @@ class Response:
                             for raw_stream_bytes in stream_iter:
                                 self._num_bytes_downloaded += len(raw_stream_bytes)
                                 if raw_stream_bytes:
-                                    yield raw_stream_bytes
+                                    yield (
+                                        raw_stream_bytes
+                                        if type(raw_stream_bytes) is bytes
+                                        else _snapshot_bytes(raw_stream_bytes)
+                                    )
                         finally:
                             if self._active_stream_iter is stream_iter:
                                 self._active_stream_iter = None
@@ -1858,7 +1886,11 @@ class Response:
                         for raw_stream_bytes in stream_iter:
                             self._num_bytes_downloaded += len(raw_stream_bytes)
                             if raw_stream_bytes:
-                                yield raw_stream_bytes
+                                yield (
+                                    raw_stream_bytes
+                                    if type(raw_stream_bytes) is bytes
+                                    else _snapshot_bytes(raw_stream_bytes)
+                                )
                     else:
                         for raw_stream_bytes in stream_iter:
                             self._num_bytes_downloaded += len(raw_stream_bytes)
@@ -1925,14 +1957,22 @@ class Response:
                                 async for raw_stream_bytes in stream_iter:
                                     self._num_bytes_downloaded += len(raw_stream_bytes)
                                     if raw_stream_bytes:
-                                        chunks.append(raw_stream_bytes)
+                                        chunks.append(
+                                            raw_stream_bytes
+                                            if type(raw_stream_bytes) is bytes
+                                            else _snapshot_bytes(raw_stream_bytes)
+                                        )
                             else:
                                 async for raw_stream_bytes in stream_iter:
                                     self._num_bytes_downloaded += len(raw_stream_bytes)
                                     if raw_stream_bytes:
                                         decoded = decoder.decode(raw_stream_bytes)
                                         if decoded:
-                                            chunks.append(decoded)
+                                            chunks.append(
+                                                decoded
+                                                if type(decoded) is bytes
+                                                else _snapshot_bytes(decoded)
+                                            )
                                 flushed = decoder.flush()
                                 if flushed:
                                     chunks.append(flushed)  # pragma: no cover
@@ -1984,7 +2024,11 @@ class Response:
                             async for raw_stream_bytes in stream_iter:
                                 self._num_bytes_downloaded += len(raw_stream_bytes)
                                 if raw_stream_bytes:
-                                    yield raw_stream_bytes
+                                    yield (
+                                        raw_stream_bytes
+                                        if type(raw_stream_bytes) is bytes
+                                        else _snapshot_bytes(raw_stream_bytes)
+                                    )
                         finally:
                             if self._active_stream_aiter is stream_iter:
                                 self._active_stream_aiter = None
@@ -2120,7 +2164,11 @@ class Response:
                         async for raw_stream_bytes in stream_iter:
                             self._num_bytes_downloaded += len(raw_stream_bytes)
                             if raw_stream_bytes:
-                                yield raw_stream_bytes
+                                yield (
+                                    raw_stream_bytes
+                                    if type(raw_stream_bytes) is bytes
+                                    else _snapshot_bytes(raw_stream_bytes)
+                                )
                     else:
                         async for raw_stream_bytes in stream_iter:
                             self._num_bytes_downloaded += len(raw_stream_bytes)

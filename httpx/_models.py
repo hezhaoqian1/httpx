@@ -783,7 +783,7 @@ class Request:
             self.stream = stream
 
     def _prepare(self, default_headers: dict[str, str]) -> None:
-        if (
+        if type(self.headers) is Headers and (
             not self.headers._explicit_encoding
             or self.headers._encoding in _ASCII_COMPATIBLE_ENCODINGS
         ):
@@ -792,10 +792,15 @@ class Request:
             if default_headers:
                 for key, value in default_headers.items():
                     lower_key = key.lower().encode("ascii")
-                    # Ignore Transfer-Encoding if Content-Length is set explicitly.
+                    # Ignore Transfer-Encoding if Content-Length is set explicitly,
+                    # and ignore Content-Length if Transfer-Encoding is set explicitly
+                    # (RFC 9112 §6.3).
                     if (
                         lower_key == b"transfer-encoding"
                         and b"content-length" in existing_keys
+                    ) or (
+                        lower_key == b"content-length"
+                        and b"transfer-encoding" in existing_keys
                     ):
                         continue
                     if lower_key not in existing_keys:
@@ -819,9 +824,13 @@ class Request:
                 self.headers._list[:0] = auto_headers
         else:
             for key, value in default_headers.items():
+                lower_key_str = key.lower()
                 if (
-                    key.lower() == "transfer-encoding"
+                    lower_key_str == "transfer-encoding"
                     and "content-length" in self.headers
+                ) or (
+                    lower_key_str == "content-length"
+                    and "transfer-encoding" in self.headers
                 ):
                     continue
                 self.headers.setdefault(key, value)
@@ -975,8 +984,15 @@ class Response:
 
     def _prepare(self, default_headers: dict[str, str]) -> None:
         for key, value in default_headers.items():
-            # Ignore Transfer-Encoding if the Content-Length has been set explicitly.
-            if key.lower() == "transfer-encoding" and "content-length" in self.headers:
+            # Ignore Transfer-Encoding if Content-Length is set explicitly, and
+            # ignore Content-Length if Transfer-Encoding is set explicitly
+            # (RFC 9112 §6.3).
+            lower_key = key.lower()
+            if (
+                lower_key == "transfer-encoding" and "content-length" in self.headers
+            ) or (
+                lower_key == "content-length" and "transfer-encoding" in self.headers
+            ):
                 continue
             self.headers.setdefault(key, value)
 

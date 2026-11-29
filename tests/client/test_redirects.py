@@ -445,3 +445,195 @@ async def test_async_invalid_redirect():
             await client.get(
                 "http://example.org/invalid_redirect", follow_redirects=True
             )
+
+
+class _RetryOnStatusAuth(httpx.Auth):
+    def __init__(self, retry_statuses: set[int]) -> None:
+        self._retry_statuses = retry_statuses
+
+    def auth_flow(
+        self, request: httpx.Request
+    ) -> typing.Generator[httpx.Request, httpx.Response, None]:
+        attempt = 0
+        while True:
+            response = yield request
+            if response.status_code not in self._retry_statuses:
+                return
+            attempt += 1
+            request = httpx.Request(
+                response.request.method,
+                response.request.url,
+                headers={"X-Auth-Attempt": str(attempt)},
+            )
+
+
+def _auth_redirect_handler(request: httpx.Request) -> httpx.Response:
+    attempt = int(request.headers.get("X-Auth-Attempt", "0"))
+    path = request.url.path
+
+    if path == "/auth_401_then_200":
+        if attempt < 1:
+            return httpx.Response(401)
+        return httpx.Response(200, text="authed")
+
+    if path == "/auth_302_then_200":
+        if attempt < 1:
+            return httpx.Response(302, headers={"Location": "/login"})
+        return httpx.Response(200, text="authed-after-302")
+
+    if path == "/always_302":
+        return httpx.Response(302, headers={"Location": "/step2"})
+
+    if path == "/hop1_then_401_then_hop2":
+        return httpx.Response(302, headers={"Location": "/protected_hop"})
+
+    if path == "/protected_hop":
+        if attempt < 1:
+            return httpx.Response(401)
+        return httpx.Response(302, headers={"Location": "/final"})
+
+    if path == "/two_401_then_302":
+        if attempt < 2:
+            return httpx.Response(401)
+        return httpx.Response(302, headers={"Location": "/final"})
+
+    return httpx.Response(200, text="final")
+
+
+def test_sync_redirect_count_with_auth() -> None:
+    transport = httpx.MockTransport(_auth_redirect_handler)
+
+    # 1. max_redirects=0 + auth 401 -> 200 succeeds (0 redirects followed).
+    with httpx.Client(transport=transport, max_redirects=0) as client:
+        response = client.get(
+            "https://example.org/auth_401_then_200",
+            auth=_RetryOnStatusAuth({401}),
+            follow_redirects=True,
+        )
+    assert response.status_code == 200
+    assert response.text == "authed"
+
+    # 2. follow_redirects=False, max_redirects=0 + auth retrying on 302 -> 200 succeeds.
+    with httpx.Client(transport=transport, max_redirects=0) as client:
+        response = client.get(
+            "https://example.org/auth_302_then_200",
+            auth=_RetryOnStatusAuth({302}),
+            follow_redirects=False,
+        )
+    assert response.status_code == 200
+    assert response.text == "authed-after-302"
+
+    # 3. follow_redirects=True, max_redirects=0 + 302 raises TooManyRedirects.
+    with httpx.Client(transport=transport, max_redirects=0) as client:
+        with pytest.raises(httpx.TooManyRedirects):
+            client.get("https://example.org/always_302", follow_redirects=True)
+
+    # 4. follow_redirects=True, max_redirects=1 + 302 -> 401 -> retry -> 302
+    #    reaches 2 followed redirects > 1 and raises TooManyRedirects.
+    with httpx.Client(transport=transport, max_redirects=1) as client:
+        with pytest.raises(httpx.TooManyRedirects):
+            client.get(
+                "https://example.org/hop1_then_401_then_hop2",
+                auth=_RetryOnStatusAuth({401}),
+                follow_redirects=True,
+            )
+
+    # 5. follow_redirects=True, max_redirects=1 + 401 -> 401 -> 302 -> 200 succeeds.
+    with httpx.Client(transport=transport, max_redirects=1) as client:
+        response = client.get(
+            "https://example.org/two_401_then_302",
+            auth=_RetryOnStatusAuth({401}),
+            follow_redirects=True,
+        )
+    assert response.status_code == 200
+    assert response.text == "final"
+
+    # 6. Negative max_redirects immediately raises TooManyRedirects.
+    with httpx.Client(transport=transport, max_redirects=-1) as client:
+        with pytest.raises(httpx.TooManyRedirects):
+            client.get("https://example.org/final", follow_redirects=True)
+
+    # 7. Direct _send_handling_redirects(..., redirects_followed=None) fallback.
+    with httpx.Client(transport=transport, max_redirects=0) as client:
+        req = client.build_request("GET", "https://example.org/final")
+        prev_401 = httpx.Response(401, request=req)
+        ok = client._send_handling_redirects(
+            req, follow_redirects=True, history=[prev_401]
+        )
+        assert ok.status_code == 200
+
+        prev_302 = httpx.Response(302, headers={"Location": "/final"}, request=req)
+        with pytest.raises(httpx.TooManyRedirects):
+            client._send_handling_redirects(
+                req, follow_redirects=True, history=[prev_401, prev_302]
+            )
+
+
+@pytest.mark.anyio
+async def test_async_redirect_count_with_auth() -> None:
+    transport = httpx.MockTransport(_auth_redirect_handler)
+
+    # 1. max_redirects=0 + auth 401 -> 200 succeeds (0 redirects followed).
+    async with httpx.AsyncClient(transport=transport, max_redirects=0) as client:
+        response = await client.get(
+            "https://example.org/auth_401_then_200",
+            auth=_RetryOnStatusAuth({401}),
+            follow_redirects=True,
+        )
+    assert response.status_code == 200
+    assert response.text == "authed"
+
+    # 2. follow_redirects=False, max_redirects=0 + auth retrying on 302 -> 200 succeeds.
+    async with httpx.AsyncClient(transport=transport, max_redirects=0) as client:
+        response = await client.get(
+            "https://example.org/auth_302_then_200",
+            auth=_RetryOnStatusAuth({302}),
+            follow_redirects=False,
+        )
+    assert response.status_code == 200
+    assert response.text == "authed-after-302"
+
+    # 3. follow_redirects=True, max_redirects=0 + 302 raises TooManyRedirects.
+    async with httpx.AsyncClient(transport=transport, max_redirects=0) as client:
+        with pytest.raises(httpx.TooManyRedirects):
+            await client.get("https://example.org/always_302", follow_redirects=True)
+
+    # 4. follow_redirects=True, max_redirects=1 + 302 -> 401 -> retry -> 302
+    #    reaches 2 followed redirects > 1 and raises TooManyRedirects.
+    async with httpx.AsyncClient(transport=transport, max_redirects=1) as client:
+        with pytest.raises(httpx.TooManyRedirects):
+            await client.get(
+                "https://example.org/hop1_then_401_then_hop2",
+                auth=_RetryOnStatusAuth({401}),
+                follow_redirects=True,
+            )
+
+    # 5. follow_redirects=True, max_redirects=1 + 401 -> 401 -> 302 -> 200 succeeds.
+    async with httpx.AsyncClient(transport=transport, max_redirects=1) as client:
+        response = await client.get(
+            "https://example.org/two_401_then_302",
+            auth=_RetryOnStatusAuth({401}),
+            follow_redirects=True,
+        )
+    assert response.status_code == 200
+    assert response.text == "final"
+
+    # 6. Negative max_redirects immediately raises TooManyRedirects.
+    async with httpx.AsyncClient(transport=transport, max_redirects=-1) as client:
+        with pytest.raises(httpx.TooManyRedirects):
+            await client.get("https://example.org/final", follow_redirects=True)
+
+    # 7. Direct _send_handling_redirects(..., redirects_followed=None) fallback.
+    async with httpx.AsyncClient(transport=transport, max_redirects=0) as client:
+        req = client.build_request("GET", "https://example.org/final")
+        prev_401 = httpx.Response(401, request=req)
+        ok = await client._send_handling_redirects(
+            req, follow_redirects=True, history=[prev_401]
+        )
+        assert ok.status_code == 200
+
+        prev_302 = httpx.Response(302, headers={"Location": "/final"}, request=req)
+        with pytest.raises(httpx.TooManyRedirects):
+            await client._send_handling_redirects(
+                req, follow_redirects=True, history=[prev_401, prev_302]
+            )

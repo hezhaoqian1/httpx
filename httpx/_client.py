@@ -935,6 +935,7 @@ class Client(BaseClient):
         history: list[Response],
     ) -> Response:
         auth_flow = auth.sync_auth_flow(request)
+        redirects_followed = [0]
         try:
             request = next(auth_flow)
 
@@ -943,6 +944,7 @@ class Client(BaseClient):
                     request,
                     follow_redirects=follow_redirects,
                     history=history,
+                    redirects_followed=redirects_followed,
                 )
                 try:
                     try:
@@ -966,9 +968,13 @@ class Client(BaseClient):
         request: Request,
         follow_redirects: bool,
         history: list[Response],
+        *,
+        redirects_followed: list[int] | None = None,
     ) -> Response:
+        if redirects_followed is None:
+            redirects_followed = [sum(1 for r in history if r.has_redirect_location)]
         while True:
-            if len(history) > self.max_redirects:
+            if redirects_followed[0] > self.max_redirects:
                 raise TooManyRedirects(
                     "Exceeded maximum allowed redirects.", request=request
                 )
@@ -990,6 +996,7 @@ class Client(BaseClient):
 
                 if follow_redirects:
                     response.read()
+                    redirects_followed[0] += 1
                 else:
                     response.next_request = request
                     return response
@@ -1650,6 +1657,7 @@ class AsyncClient(BaseClient):
         history: list[Response],
     ) -> Response:
         auth_flow = auth.async_auth_flow(request)
+        redirects_followed = [0]
         try:
             request = await auth_flow.__anext__()
 
@@ -1658,6 +1666,7 @@ class AsyncClient(BaseClient):
                     request,
                     follow_redirects=follow_redirects,
                     history=history,
+                    redirects_followed=redirects_followed,
                 )
                 try:
                     try:
@@ -1681,9 +1690,13 @@ class AsyncClient(BaseClient):
         request: Request,
         follow_redirects: bool,
         history: list[Response],
+        *,
+        redirects_followed: list[int] | None = None,
     ) -> Response:
+        if redirects_followed is None:
+            redirects_followed = [sum(1 for r in history if r.has_redirect_location)]
         while True:
-            if len(history) > self.max_redirects:
+            if redirects_followed[0] > self.max_redirects:
                 raise TooManyRedirects(
                     "Exceeded maximum allowed redirects.", request=request
                 )
@@ -1706,6 +1719,7 @@ class AsyncClient(BaseClient):
 
                 if follow_redirects:
                     await response.aread()
+                    redirects_followed[0] += 1
                 else:
                     response.next_request = request
                     return response

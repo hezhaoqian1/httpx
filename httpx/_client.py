@@ -66,6 +66,21 @@ __all__ = ["USE_CLIENT_DEFAULT", "AsyncClient", "Client"]
 # https://www.python.org/dev/peps/pep-0484/#annotating-instance-and-class-methods
 T = typing.TypeVar("T", bound="Client")
 U = typing.TypeVar("U", bound="AsyncClient")
+_TransportT = typing.TypeVar("_TransportT", BaseTransport, AsyncBaseTransport)
+
+
+def _unique_transports(
+    transports: typing.Iterable[_TransportT | None],
+) -> list[_TransportT]:
+    seen: set[int] = set()
+    unique: list[_TransportT] = []
+    for transport in transports:
+        if transport is not None:
+            transport_id = id(transport)
+            if transport_id not in seen:
+                seen.add(transport_id)
+                unique.append(transport)
+    return unique
 
 
 def _is_https_redirect(url: URL, location: URL) -> bool:
@@ -1413,13 +1428,14 @@ class Client(BaseClient):
             self._state = ClientState.CLOSED
 
             first_exc: BaseException | None = None
-            for transport in (self._transport, *self._mounts.values()):
-                if transport is not None:
-                    try:
-                        transport.close()
-                    except BaseException as exc:
-                        if first_exc is None:
-                            first_exc = exc
+            for transport in _unique_transports(
+                (self._transport, *self._mounts.values())
+            ):
+                try:
+                    transport.close()
+                except BaseException as exc:
+                    if first_exc is None:
+                        first_exc = exc
             if first_exc is not None:
                 raise first_exc
 
@@ -1437,10 +1453,11 @@ class Client(BaseClient):
 
         entered: list[BaseTransport] = []
         try:
-            for transport in (self._transport, *self._mounts.values()):
-                if transport is not None:
-                    transport.__enter__()
-                    entered.append(transport)
+            for transport in _unique_transports(
+                (self._transport, *self._mounts.values())
+            ):
+                transport.__enter__()
+                entered.append(transport)
         except BaseException as exc:
             self._state = ClientState.CLOSED
             for transport in reversed(entered):
@@ -1460,13 +1477,12 @@ class Client(BaseClient):
         self._state = ClientState.CLOSED
 
         first_exc: BaseException | None = None
-        for transport in (self._transport, *self._mounts.values()):
-            if transport is not None:
-                try:
-                    transport.__exit__(exc_type, exc_value, traceback)
-                except BaseException as exc:
-                    if first_exc is None:
-                        first_exc = exc
+        for transport in _unique_transports((self._transport, *self._mounts.values())):
+            try:
+                transport.__exit__(exc_type, exc_value, traceback)
+            except BaseException as exc:
+                if first_exc is None:
+                    first_exc = exc
         if first_exc is not None:
             raise first_exc
 
@@ -1764,7 +1780,8 @@ class AsyncClient(BaseClient):
         try:
             yield response
         finally:
-            await response.aclose()
+            with _shield_cancellation():
+                await response.aclose()
 
     async def send(
         self,
@@ -1814,7 +1831,8 @@ class AsyncClient(BaseClient):
             return response
 
         except BaseException as exc:
-            await response.aclose()
+            with _shield_cancellation():
+                await response.aclose()
             raise exc
 
     async def _send_handling_auth(
@@ -1869,7 +1887,8 @@ class AsyncClient(BaseClient):
                     history.append(response)
 
                 except BaseException as exc:
-                    await response.aclose()
+                    with _shield_cancellation():
+                        await response.aclose()
                     raise exc
 
                 response = None
@@ -1880,7 +1899,8 @@ class AsyncClient(BaseClient):
                         await auth_flow.aclose()
                 except BaseException:
                     if response is not None:
-                        await response.aclose()
+                        with _shield_cancellation():
+                            await response.aclose()
                     raise
 
     async def _send_handling_redirects(
@@ -1927,7 +1947,8 @@ class AsyncClient(BaseClient):
                     return response
 
             except BaseException as exc:
-                await response.aclose()
+                with _shield_cancellation():
+                    await response.aclose()
                 raise exc
 
     async def _send_single_request(self, request: Request) -> Response:
@@ -1979,7 +2000,8 @@ class AsyncClient(BaseClient):
                     response.reason_phrase,
                 )
         except BaseException:
-            await response.aclose()
+            with _shield_cancellation():
+                await response.aclose()
             raise
 
         return response
@@ -2219,14 +2241,13 @@ class AsyncClient(BaseClient):
             self._state = ClientState.CLOSED
 
             first_exc: BaseException | None = None
-            for proxy in (self._transport, *self._mounts.values()):
-                if proxy is not None:
-                    try:
-                        with _shield_cancellation():
-                            await proxy.aclose()
-                    except BaseException as exc:
-                        if first_exc is None:
-                            first_exc = exc
+            for proxy in _unique_transports((self._transport, *self._mounts.values())):
+                try:
+                    with _shield_cancellation():
+                        await proxy.aclose()
+                except BaseException as exc:
+                    if first_exc is None:
+                        first_exc = exc
             if first_exc is not None:
                 raise first_exc
 
@@ -2244,10 +2265,9 @@ class AsyncClient(BaseClient):
 
         entered: list[AsyncBaseTransport] = []
         try:
-            for proxy in (self._transport, *self._mounts.values()):
-                if proxy is not None:
-                    await proxy.__aenter__()
-                    entered.append(proxy)
+            for proxy in _unique_transports((self._transport, *self._mounts.values())):
+                await proxy.__aenter__()
+                entered.append(proxy)
         except BaseException as exc:
             self._state = ClientState.CLOSED
             for proxy in reversed(entered):
@@ -2268,13 +2288,12 @@ class AsyncClient(BaseClient):
         self._state = ClientState.CLOSED
 
         first_exc: BaseException | None = None
-        for proxy in (self._transport, *self._mounts.values()):
-            if proxy is not None:
-                try:
-                    with _shield_cancellation():
-                        await proxy.__aexit__(exc_type, exc_value, traceback)
-                except BaseException as exc:
-                    if first_exc is None:
-                        first_exc = exc
+        for proxy in _unique_transports((self._transport, *self._mounts.values())):
+            try:
+                with _shield_cancellation():
+                    await proxy.__aexit__(exc_type, exc_value, traceback)
+            except BaseException as exc:
+                if first_exc is None:
+                    first_exc = exc
         if first_exc is not None:
             raise first_exc

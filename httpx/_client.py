@@ -1276,7 +1276,11 @@ class Client(BaseClient):
                 _close_request_stream_on_error(request.stream)
             raise
 
-        assert isinstance(response.stream, SyncByteStream)
+        if not isinstance(response.stream, SyncByteStream):
+            _close_request_stream_on_error(request.stream)
+            raise RuntimeError(
+                "Attempted to return an async response stream from a sync transport."
+            )
 
         response.request = request
         response.stream = BoundSyncStream(
@@ -2091,7 +2095,11 @@ class AsyncClient(BaseClient):
                 await _aclose_request_stream_on_error(request.stream)
             raise
 
-        assert isinstance(response.stream, AsyncByteStream)
+        if not isinstance(response.stream, AsyncByteStream):
+            await _aclose_request_stream_on_error(request.stream)
+            raise RuntimeError(
+                "Attempted to return a sync response stream from an async transport."
+            )
         response.request = request
         response.stream = BoundAsyncStream(
             response.stream, response=response, start=start

@@ -22,6 +22,8 @@ from ._status_codes import codes
 if typing.TYPE_CHECKING:
     import httpcore  # pragma: no cover
 
+_UNSET = object()
+
 
 def print_help() -> None:
     console = rich.console.Console()
@@ -113,6 +115,13 @@ def get_lexer_for_response(response: Response) -> str:
     return ""  # pragma: no cover
 
 
+def _decode_header_bytes(value: bytes) -> str:
+    try:
+        return value.decode("utf-8")
+    except UnicodeDecodeError:
+        return value.decode("iso-8859-1")
+
+
 def format_request_headers(request: httpcore.Request, http2: bool = False) -> str:
     version = "HTTP/2" if http2 else "HTTP/1.1"
     headers = [
@@ -121,7 +130,8 @@ def format_request_headers(request: httpcore.Request, http2: bool = False) -> st
     method = request.method.decode("ascii")
     target = request.url.target.decode("ascii")
     lines = [f"{method} {target} {version}"] + [
-        f"{name.decode('ascii')}: {value.decode('ascii')}" for name, value in headers
+        f"{_decode_header_bytes(name)}: {_decode_header_bytes(value)}"
+        for name, value in headers
     ]
     return "\n".join(lines)
 
@@ -136,10 +146,11 @@ def format_response_headers(
     reason = (
         codes.get_reason_phrase(status)
         if reason_phrase is None
-        else reason_phrase.decode("ascii")
+        else _decode_header_bytes(reason_phrase)
     )
     lines = [f"{version} {status} {reason}"] + [
-        f"{name.decode('ascii')}: {value.decode('ascii')}" for name, value in headers
+        f"{_decode_header_bytes(name)}: {_decode_header_bytes(value)}"
+        for name, value in headers
     ]
     return "\n".join(lines)
 
@@ -215,23 +226,29 @@ def trace(
     console = rich.console.Console()
     if name == "connection.connect_tcp.started" and verbose:
         host = info["host"]
-        console.print(f"* Connecting to {host!r}")
+        console.print(f"* Connecting to {rich.markup.escape(repr(host))}")
     elif name == "connection.connect_tcp.complete" and verbose:
         stream = info["return_value"]
         server_addr = stream.get_extra_info("server_addr")
-        console.print(f"* Connected to {server_addr[0]!r} on port {server_addr[1]}")
-    elif name == "connection.start_tls.complete" and verbose:  # pragma: no cover
+        console.print(
+            f"* Connected to {rich.markup.escape(repr(server_addr[0]))}"
+            f" on port {server_addr[1]}"
+        )
+    elif name == "connection.start_tls.complete" and verbose:
         stream = info["return_value"]
         ssl_object = stream.get_extra_info("ssl_object")
         version = ssl_object.version()
         cipher = ssl_object.cipher()
         server_cert = ssl_object.getpeercert()
         alpn = ssl_object.selected_alpn_protocol()
-        console.print(f"* SSL established using {version!r} / {cipher[0]!r}")
-        console.print(f"* Selected ALPN protocol: {alpn!r}")
+        console.print(
+            f"* SSL established using {rich.markup.escape(repr(version))}"
+            f" / {rich.markup.escape(repr(cipher[0]))}"
+        )
+        console.print(f"* Selected ALPN protocol: {rich.markup.escape(repr(alpn))}")
         if server_cert:
             console.print("* Server certificate:")
-            console.print(format_certificate(server_cert))
+            console.print(rich.markup.escape(format_certificate(server_cert)))
     elif name == "http11.send_request_headers.started" and verbose:
         request = info["request"]
         print_request_headers(request, http2=False)
@@ -248,10 +265,24 @@ def trace(
         print_response_headers(http_version, status, reason_phrase, headers)
 
 
+def _parse_content_length(content_length: str | None) -> int | None:
+    if content_length is None:
+        return None
+    stripped = content_length.strip()
+    if stripped.isascii() and stripped.isdigit():
+        try:
+            value = int(stripped)
+        except ValueError:
+            return None
+        if value <= (1 << 63) - 1:
+            return value
+    return None
+
+
 def download_response(response: Response, download: typing.BinaryIO) -> None:
     console = rich.console.Console()
     console.print()
-    content_length = response.headers.get("Content-Length")
+    total = _parse_content_length(response.headers.get("Content-Length"))
     with rich.progress.Progress(
         "[progress.description]{task.description}",
         "[progress.percentage]{task.percentage:>3.0f}%",
@@ -262,8 +293,8 @@ def download_response(response: Response, download: typing.BinaryIO) -> None:
         description = f"Downloading [bold]{rich.markup.escape(download.name)}"
         download_task = progress.add_task(
             description,
-            total=int(content_length or 0),
-            start=content_length is not None,
+            total=total,
+            start=total is not None,
         )
         for chunk in response.iter_bytes():
             download.write(chunk)
@@ -276,12 +307,29 @@ def validate_json(
     value: typing.Any,
 ) -> typing.Any:
     if value is None:
-        return None
+        return _UNSET
 
     try:
         return json.loads(value)
     except json.JSONDecodeError:  # pragma: no cover
         raise click.BadParameter("Not valid JSON")
+
+
+def _group_form_data(
+    data: typing.Sequence[tuple[str, str]],
+) -> dict[str, str | list[str]] | None:
+    if not data:
+        return None
+    grouped: dict[str, str | list[str]] = {}
+    for key, value in data:
+        existing = grouped.get(key)
+        if existing is None:
+            grouped[key] = value
+        elif isinstance(existing, list):
+            existing.append(value)
+        else:
+            grouped[key] = [existing, value]
+    return grouped
 
 
 def validate_auth(
@@ -456,7 +504,7 @@ def main(
     content: str,
     data: list[tuple[str, str]],
     files: list[tuple[str, typing.IO[bytes]]],
-    json: str,
+    json: typing.Any,
     headers: list[tuple[str, str]],
     cookies: list[tuple[str, str]],
     auth: tuple[str, str] | None,
@@ -472,8 +520,22 @@ def main(
     An HTTP command line client.
     Sends a request and displays the response.
     """
+    grouped_data = _group_form_data(data)
+    has_json = json is not _UNSET
     if not method:
-        method = "POST" if content or data or files or json else "GET"
+        method = "POST" if content or data or files or has_json else "GET"
+
+    request_headers = list(headers)
+    request_content: str | bytes | None = content
+    request_json: typing.Any = None
+    if has_json:
+        if json is None:
+            if request_content is None and not (grouped_data or files):
+                request_content = b"null"
+                if not any(k.lower() == "content-type" for k, _ in request_headers):
+                    request_headers.append(("Content-Type", "application/json"))
+        else:
+            request_json = json
 
     try:
         with Client(
@@ -487,11 +549,11 @@ def main(
                 method,
                 url,
                 params=list(params),
-                content=content,
-                data=dict(data),
+                content=request_content,
+                data=grouped_data,
                 files=files,
-                json=json,
-                headers=headers,
+                json=request_json,
+                headers=request_headers,
                 auth=auth,
                 follow_redirects=follow_redirects,
                 extensions={"trace": functools.partial(trace, verbose=verbose)},
@@ -505,7 +567,9 @@ def main(
 
     except RequestError as exc:
         console = rich.console.Console()
-        console.print(f"[red]{type(exc).__name__}[/red]: {exc}")
+        console.print(
+            f"[red]{type(exc).__name__}[/red]: {rich.markup.escape(str(exc))}"
+        )
         sys.exit(1)
 
     sys.exit(0 if response.is_success else 1)

@@ -775,7 +775,7 @@ def encode_host(host: str) -> str:
         return (
             lower_host
             if _HOST_UNSAFE_SEARCH(lower_host) is None
-            else quote(lower_host, safe=HOST_SAFE)
+            else quote(lower_host, safe=HOST_SAFE).lower()
         )
 
     # IDNA hostnames

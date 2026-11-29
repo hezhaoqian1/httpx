@@ -149,7 +149,7 @@ def test_pr25b_encode_host_normalize_path_and_quote_edges() -> None:
     # Direct helper calls covering empty/no-dot/non-IP/punycode edge branches
     assert encode_host("") == ""
     assert encode_host("123example.com") == "123example.com"
-    assert encode_host("[invalid") == "%5Binvalid"
+    assert encode_host("[invalid") == "%5binvalid"
     assert encode_host("myxn--host.com") == "myxn--host.com"
     assert encode_host("xn--fiqs8s.icom.museum") == "xn--fiqs8s.icom.museum"
     assert encode_host("sub.xn--fiqs8s.icom.museum") == "sub.xn--fiqs8s.icom.museum"

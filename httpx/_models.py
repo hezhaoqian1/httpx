@@ -471,7 +471,10 @@ class Request:
         """
         if not hasattr(self, "_content"):
             assert isinstance(self.stream, typing.Iterable)
-            self._content = b"".join(self.stream)
+            self._content = b"".join(
+                chunk if type(chunk) is bytes else _snapshot_bytes(chunk)
+                for chunk in self.stream
+            )
             if not isinstance(self.stream, ByteStream):
                 # If a streaming request has been read entirely into memory, then
                 # we can replace the stream with a raw bytes implementation,
@@ -485,7 +488,12 @@ class Request:
         """
         if not hasattr(self, "_content"):
             assert isinstance(self.stream, typing.AsyncIterable)
-            self._content = b"".join([part async for part in self.stream])
+            self._content = b"".join(
+                [
+                    part if type(part) is bytes else _snapshot_bytes(part)
+                    async for part in self.stream
+                ]
+            )
             if not isinstance(self.stream, ByteStream):
                 # If a streaming request has been read entirely into memory, then
                 # we can replace the stream with a raw bytes implementation,
@@ -510,6 +518,14 @@ class Request:
             setattr(self, name, value)
         self.extensions = {}
         self.stream = UnattachedStream()
+
+
+def _snapshot_bytes(chunk: typing.Any) -> bytes:
+    if isinstance(chunk, (bytes, bytearray, memoryview)):
+        return bytes(chunk)
+    raise TypeError(
+        f"Expected bytes, bytearray, or memoryview chunk, got {type(chunk).__name__}"
+    )
 
 
 class Response:
@@ -896,11 +912,17 @@ class Response:
             with request_context(request=self._request):
                 for raw_bytes in self.iter_raw():
                     decoded = decoder.decode(raw_bytes)
-                    for chunk in chunker.decode(decoded):
+                    decoded_chunk = (
+                        decoded if type(decoded) is bytes else _snapshot_bytes(decoded)
+                    )
+                    for chunk in chunker.decode(decoded_chunk):
                         yield chunk
                 decoded = decoder.flush()
-                for chunk in chunker.decode(decoded):
-                    yield chunk  # pragma: no cover
+                decoded_chunk = (
+                    decoded if type(decoded) is bytes else _snapshot_bytes(decoded)
+                )
+                for chunk in chunker.decode(decoded_chunk):
+                    yield chunk
                 for chunk in chunker.flush():
                     yield chunk
 
@@ -949,8 +971,13 @@ class Response:
 
         with request_context(request=self._request):
             for raw_stream_bytes in self.stream:
-                self._num_bytes_downloaded += len(raw_stream_bytes)
-                for chunk in chunker.decode(raw_stream_bytes):
+                raw_chunk = (
+                    raw_stream_bytes
+                    if type(raw_stream_bytes) is bytes
+                    else _snapshot_bytes(raw_stream_bytes)
+                )
+                self._num_bytes_downloaded += len(raw_chunk)
+                for chunk in chunker.decode(raw_chunk):
                     yield chunk
 
         for chunk in chunker.flush():
@@ -996,11 +1023,17 @@ class Response:
             with request_context(request=self._request):
                 async for raw_bytes in self.aiter_raw():
                     decoded = decoder.decode(raw_bytes)
-                    for chunk in chunker.decode(decoded):
+                    decoded_chunk = (
+                        decoded if type(decoded) is bytes else _snapshot_bytes(decoded)
+                    )
+                    for chunk in chunker.decode(decoded_chunk):
                         yield chunk
                 decoded = decoder.flush()
-                for chunk in chunker.decode(decoded):
-                    yield chunk  # pragma: no cover
+                decoded_chunk = (
+                    decoded if type(decoded) is bytes else _snapshot_bytes(decoded)
+                )
+                for chunk in chunker.decode(decoded_chunk):
+                    yield chunk
                 for chunk in chunker.flush():
                     yield chunk
 
@@ -1053,8 +1086,13 @@ class Response:
 
         with request_context(request=self._request):
             async for raw_stream_bytes in self.stream:
-                self._num_bytes_downloaded += len(raw_stream_bytes)
-                for chunk in chunker.decode(raw_stream_bytes):
+                raw_chunk = (
+                    raw_stream_bytes
+                    if type(raw_stream_bytes) is bytes
+                    else _snapshot_bytes(raw_stream_bytes)
+                )
+                self._num_bytes_downloaded += len(raw_chunk)
+                for chunk in chunker.decode(raw_chunk):
                     yield chunk
 
         for chunk in chunker.flush():

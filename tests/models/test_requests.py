@@ -239,3 +239,108 @@ def test_request_params():
 
     request = httpx.Request("GET", "http://example.com?a=1", params={})
     assert str(request.url) == "http://example.com"
+
+
+class _BytesSubclass(bytes):
+    pass
+
+
+class _ReusedBufferSyncStream(httpx.SyncByteStream):
+    def __init__(self, mode: str) -> None:
+        self._mode = mode
+
+    def __iter__(self) -> typing.Iterator[typing.Any]:
+        if self._mode == "bytearray":
+            buf = bytearray(b"AAAA")
+            yield buf
+            buf[:] = b"BBBB"
+            yield buf
+        elif self._mode == "memoryview":
+            buf = bytearray(b"AAAA")
+            mv = memoryview(buf)
+            yield mv
+            buf[:] = b"BBBB"
+            yield mv
+        elif self._mode == "subclass":
+            yield _BytesSubclass(b"sub")
+        elif self._mode == "bytes":
+            yield b"plain"
+        elif self._mode == "int":
+            yield 5
+        else:
+            yield "not-bytes"
+
+
+class _ReusedBufferAsyncStream(httpx.AsyncByteStream):
+    def __init__(self, mode: str) -> None:
+        self._mode = mode
+
+    async def __aiter__(self) -> typing.AsyncIterator[typing.Any]:
+        if self._mode == "bytearray":
+            buf = bytearray(b"AAAA")
+            yield buf
+            buf[:] = b"BBBB"
+            yield buf
+        elif self._mode == "memoryview":
+            buf = bytearray(b"AAAA")
+            mv = memoryview(buf)
+            yield mv
+            buf[:] = b"BBBB"
+            yield mv
+        elif self._mode == "subclass":
+            yield _BytesSubclass(b"sub")
+        elif self._mode == "bytes":
+            yield b"plain"
+        elif self._mode == "int":
+            yield 5
+        else:
+            yield "not-bytes"
+
+
+def test_request_read_snapshots_mutable_and_subclass_chunks() -> None:
+    for mode, expected in (
+        ("bytearray", b"AAAABBBB"),
+        ("memoryview", b"AAAABBBB"),
+        ("subclass", b"sub"),
+        ("bytes", b"plain"),
+    ):
+        request = httpx.Request(
+            "POST", "https://example.org", stream=_ReusedBufferSyncStream(mode)
+        )
+        data = request.read()
+        assert data == expected
+        assert type(data) is bytes
+        assert request.content == expected
+        assert type(request.content) is bytes
+
+    for bad_mode in ("invalid", "int"):
+        bad_request = httpx.Request(
+            "POST", "https://example.org", stream=_ReusedBufferSyncStream(bad_mode)
+        )
+        with pytest.raises(TypeError, match="Expected bytes, bytearray, or memoryview"):
+            bad_request.read()
+
+
+@pytest.mark.anyio
+async def test_request_aread_snapshots_mutable_and_subclass_chunks() -> None:
+    for mode, expected in (
+        ("bytearray", b"AAAABBBB"),
+        ("memoryview", b"AAAABBBB"),
+        ("subclass", b"sub"),
+        ("bytes", b"plain"),
+    ):
+        request = httpx.Request(
+            "POST", "https://example.org", stream=_ReusedBufferAsyncStream(mode)
+        )
+        data = await request.aread()
+        assert data == expected
+        assert type(data) is bytes
+        assert request.content == expected
+        assert type(request.content) is bytes
+
+    for bad_mode in ("invalid", "int"):
+        bad_request = httpx.Request(
+            "POST", "https://example.org", stream=_ReusedBufferAsyncStream(bad_mode)
+        )
+        with pytest.raises(TypeError, match="Expected bytes, bytearray, or memoryview"):
+            await bad_request.aread()

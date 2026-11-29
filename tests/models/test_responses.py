@@ -1,3 +1,4 @@
+import array
 import json
 import pickle
 import typing
@@ -1038,3 +1039,183 @@ def test_response_decode_text_using_explicit_encoding():
     assert response.reason_phrase == "OK"
     assert response.encoding == "cp1252"
     assert response.text == text
+
+
+class _BytesSubclass(bytes):
+    pass
+
+
+class _ReusedBufferSyncStream(httpx.SyncByteStream):
+    def __init__(self, mode: str) -> None:
+        self._mode = mode
+
+    def __iter__(self) -> typing.Iterator[typing.Any]:
+        if self._mode == "bytearray":
+            buf = bytearray(b"AAAA")
+            yield buf
+            buf[:] = b"BBBB"
+            yield buf
+        elif self._mode == "memoryview":
+            buf = bytearray(b"AAAA")
+            mv = memoryview(buf)
+            yield mv
+            buf[:] = b"BBBB"
+            yield mv
+        elif self._mode == "multibyte_memoryview":
+            arr = array.array("I", [0x41424344, 0x45464748])
+            mv = memoryview(arr)
+            assert len(mv) == 2
+            yield mv
+            arr[0] = 0
+            arr[1] = 0
+        elif self._mode == "subclass":
+            yield _BytesSubclass(b"sub")
+        elif self._mode == "bytes":
+            yield b"AAAA"
+            yield b"BBBB"
+        elif self._mode == "int":
+            yield 5
+        else:
+            yield "not-bytes"
+
+
+class _ReusedBufferAsyncStream(httpx.AsyncByteStream):
+    def __init__(self, mode: str) -> None:
+        self._mode = mode
+
+    async def __aiter__(self) -> typing.AsyncIterator[typing.Any]:
+        if self._mode == "bytearray":
+            buf = bytearray(b"AAAA")
+            yield buf
+            buf[:] = b"BBBB"
+            yield buf
+        elif self._mode == "memoryview":
+            buf = bytearray(b"AAAA")
+            mv = memoryview(buf)
+            yield mv
+            buf[:] = b"BBBB"
+            yield mv
+        elif self._mode == "multibyte_memoryview":
+            arr = array.array("I", [0x41424344, 0x45464748])
+            mv = memoryview(arr)
+            assert len(mv) == 2
+            yield mv
+            arr[0] = 0
+            arr[1] = 0
+        elif self._mode == "subclass":
+            yield _BytesSubclass(b"sub")
+        elif self._mode == "bytes":
+            yield b"AAAA"
+            yield b"BBBB"
+        elif self._mode == "int":
+            yield 5
+        else:
+            yield "not-bytes"
+
+
+class _MutableOutputDecoder(httpx._decoders.IdentityDecoder):
+    def __init__(self) -> None:
+        self._buf = bytearray(4)
+        self.flush_buf = bytearray(b"TAIL")
+
+    def decode(self, data: bytes) -> typing.Any:
+        self._buf[:] = data
+        return self._buf
+
+    def flush(self) -> typing.Any:
+        return self.flush_buf
+
+
+class _MutableDecoderResponse(httpx.Response):
+    def __init__(self, *args: typing.Any, **kwargs: typing.Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.mutable_decoder = _MutableOutputDecoder()
+
+    def _get_content_decoder(self) -> httpx._decoders.ContentDecoder:
+        return self.mutable_decoder
+
+
+def test_response_sync_snapshots_mutable_and_subclass_chunks() -> None:
+    multibyte_expected = array.array("I", [0x41424344, 0x45464748]).tobytes()
+    assert len(multibyte_expected) == 8
+
+    for mode, expected_chunks in (
+        ("bytearray", [b"AAAA", b"BBBB"]),
+        ("memoryview", [b"AAAA", b"BBBB"]),
+        ("multibyte_memoryview", [multibyte_expected]),
+        ("subclass", [b"sub"]),
+        ("bytes", [b"AAAA", b"BBBB"]),
+    ):
+        expected_body = b"".join(expected_chunks)
+
+        r_read = httpx.Response(200, stream=_ReusedBufferSyncStream(mode))
+        data = r_read.read()
+        assert data == expected_body
+        assert type(data) is bytes
+        assert r_read.num_bytes_downloaded == len(expected_body)
+
+        r_raw = httpx.Response(200, stream=_ReusedBufferSyncStream(mode))
+        raw_chunks = list(r_raw.iter_raw())
+        assert raw_chunks == expected_chunks
+        assert all(type(chunk) is bytes for chunk in raw_chunks)
+        assert r_raw.num_bytes_downloaded == len(expected_body)
+
+        r_bytes = httpx.Response(200, stream=_ReusedBufferSyncStream(mode))
+        byte_chunks = list(r_bytes.iter_bytes())
+        assert byte_chunks == expected_chunks
+        assert all(type(chunk) is bytes for chunk in byte_chunks)
+
+    # Custom decoder returning reused bytearrays in both decode() and flush().
+    r_dec = _MutableDecoderResponse(200, stream=_ReusedBufferSyncStream("bytes"))
+    dec_chunks = list(r_dec.iter_bytes())
+    r_dec.mutable_decoder.flush_buf[:] = b"XXXX"
+    assert dec_chunks == [b"AAAA", b"BBBB", b"TAIL"]
+    assert all(type(chunk) is bytes for chunk in dec_chunks)
+
+    for bad_mode in ("invalid", "int"):
+        r_bad = httpx.Response(200, stream=_ReusedBufferSyncStream(bad_mode))
+        with pytest.raises(TypeError, match="Expected bytes, bytearray, or memoryview"):
+            r_bad.read()
+
+
+@pytest.mark.anyio
+async def test_response_async_snapshots_mutable_and_subclass_chunks() -> None:
+    multibyte_expected = array.array("I", [0x41424344, 0x45464748]).tobytes()
+    assert len(multibyte_expected) == 8
+
+    for mode, expected_chunks in (
+        ("bytearray", [b"AAAA", b"BBBB"]),
+        ("memoryview", [b"AAAA", b"BBBB"]),
+        ("multibyte_memoryview", [multibyte_expected]),
+        ("subclass", [b"sub"]),
+        ("bytes", [b"AAAA", b"BBBB"]),
+    ):
+        expected_body = b"".join(expected_chunks)
+
+        r_read = httpx.Response(200, stream=_ReusedBufferAsyncStream(mode))
+        data = await r_read.aread()
+        assert data == expected_body
+        assert type(data) is bytes
+        assert r_read.num_bytes_downloaded == len(expected_body)
+
+        r_raw = httpx.Response(200, stream=_ReusedBufferAsyncStream(mode))
+        raw_chunks = [chunk async for chunk in r_raw.aiter_raw()]
+        assert raw_chunks == expected_chunks
+        assert all(type(chunk) is bytes for chunk in raw_chunks)
+        assert r_raw.num_bytes_downloaded == len(expected_body)
+
+        r_bytes = httpx.Response(200, stream=_ReusedBufferAsyncStream(mode))
+        byte_chunks = [chunk async for chunk in r_bytes.aiter_bytes()]
+        assert byte_chunks == expected_chunks
+        assert all(type(chunk) is bytes for chunk in byte_chunks)
+
+    r_dec = _MutableDecoderResponse(200, stream=_ReusedBufferAsyncStream("bytes"))
+    dec_chunks = [chunk async for chunk in r_dec.aiter_bytes()]
+    r_dec.mutable_decoder.flush_buf[:] = b"XXXX"
+    assert dec_chunks == [b"AAAA", b"BBBB", b"TAIL"]
+    assert all(type(chunk) is bytes for chunk in dec_chunks)
+
+    for bad_mode in ("invalid", "int"):
+        r_bad = httpx.Response(200, stream=_ReusedBufferAsyncStream(bad_mode))
+        with pytest.raises(TypeError, match="Expected bytes, bytearray, or memoryview"):
+            await r_bad.aread()

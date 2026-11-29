@@ -2304,16 +2304,24 @@ def _raw_request_cookie_host(request: urllib.request.Request) -> str:
     return (hostname or request.host or "").lower().strip("[]")
 
 
+def _cookie_jar_lock(jar: CookieJar) -> contextlib.AbstractContextManager[typing.Any]:
+    lock: contextlib.AbstractContextManager[typing.Any] | None = getattr(
+        jar, "_cookies_lock", None
+    )
+    return lock if lock is not None else contextlib.nullcontext()
+
+
 def _cookie_jar_is_empty(jar: CookieJar) -> bool:
     cookies_by_domain: dict[str, dict[str, dict[str, Cookie]]] = jar.__dict__[
         "_cookies"
     ]
     if not cookies_by_domain:
         return True
-    for paths in cookies_by_domain.values():
-        for cookies_by_name in paths.values():
-            if cookies_by_name:
-                return False
+    with _cookie_jar_lock(jar):
+        for paths in cookies_by_domain.values():
+            for cookies_by_name in paths.values():
+                if cookies_by_name:
+                    return False
     return True
 
 
@@ -2539,38 +2547,41 @@ class _StrictCookieJar(CookieJar):
             self._extracting_host.is_secure = prev_secure
 
     def set_cookie(self, cookie: Cookie) -> None:
-        if getattr(self._extracting_host, "is_secure", None) is False:
-            cookies_by_domain: dict[str, dict[str, dict[str, Cookie]]] = self.__dict__[
-                "_cookies"
-            ]
-            new_host = _normalize_cookie_host(cookie.domain)
-            for existing_domain, paths in cookies_by_domain.items():
-                existing_host = _normalize_cookie_host(existing_domain)
-                new_matches_existing = _cookie_domain_matches(new_host, existing_domain)
-                existing_matches_new = (
-                    cookie.domain_specified
-                    and _cookie_domain_matches(existing_host, cookie.domain)
+        with _cookie_jar_lock(self):
+            if getattr(self._extracting_host, "is_secure", None) is False:
+                cookies_by_domain: dict[str, dict[str, dict[str, Cookie]]] = (
+                    self.__dict__["_cookies"]
                 )
-                if not (new_matches_existing or existing_matches_new):
-                    continue
-                for existing_path, by_name in paths.items():
-                    existing = by_name.get(cookie.name)
-                    if (
-                        existing is not None
-                        and existing.secure
-                        and not existing.is_expired()
-                        and (
-                            new_host == existing_host
-                            or (existing.domain_specified and new_matches_existing)
-                            or existing_matches_new
-                        )
-                        and (
-                            _cookie_path_matches(cookie.path, existing_path)
-                            or _cookie_path_matches(existing_path, cookie.path)
-                        )
-                    ):
-                        return
-        super().set_cookie(cookie)
+                new_host = _normalize_cookie_host(cookie.domain)
+                for existing_domain, paths in cookies_by_domain.items():
+                    existing_host = _normalize_cookie_host(existing_domain)
+                    new_matches_existing = _cookie_domain_matches(
+                        new_host, existing_domain
+                    )
+                    existing_matches_new = (
+                        cookie.domain_specified
+                        and _cookie_domain_matches(existing_host, cookie.domain)
+                    )
+                    if not (new_matches_existing or existing_matches_new):
+                        continue
+                    for existing_path, by_name in paths.items():
+                        existing = by_name.get(cookie.name)
+                        if (
+                            existing is not None
+                            and existing.secure
+                            and not existing.is_expired()
+                            and (
+                                new_host == existing_host
+                                or (existing.domain_specified and new_matches_existing)
+                                or existing_matches_new
+                            )
+                            and (
+                                _cookie_path_matches(cookie.path, existing_path)
+                                or _cookie_path_matches(existing_path, cookie.path)
+                            )
+                        ):
+                            return
+            super().set_cookie(cookie)
 
     def clear(
         self,
@@ -2578,28 +2589,29 @@ class _StrictCookieJar(CookieJar):
         path: str | None = None,
         name: str | None = None,
     ) -> None:
-        extracting_host: str | None = getattr(self._extracting_host, "host", None)
-        if extracting_host is not None and domain is not None:
-            if "." not in extracting_host and domain == f"{extracting_host}.local":
-                domain = extracting_host
-            elif domain.startswith(".") and not _is_valid_cookie_domain(
-                extracting_host, domain
-            ):
-                return
-            if (
-                getattr(self._extracting_host, "is_secure", None) is False
-                and path is not None
-                and name is not None
-            ):
-                if name.lower().startswith(("__host-", "__secure-")):
+        with _cookie_jar_lock(self):
+            extracting_host: str | None = getattr(self._extracting_host, "host", None)
+            if extracting_host is not None and domain is not None:
+                if "." not in extracting_host and domain == f"{extracting_host}.local":
+                    domain = extracting_host
+                elif domain.startswith(".") and not _is_valid_cookie_domain(
+                    extracting_host, domain
+                ):
                     return
-                cookies_by_domain: dict[str, dict[str, dict[str, Cookie]]] = (
-                    self.__dict__["_cookies"]
-                )
-                existing = cookies_by_domain.get(domain, {}).get(path, {}).get(name)
-                if existing is not None and existing.secure:
-                    return
-        super().clear(domain, path, name)
+                if (
+                    getattr(self._extracting_host, "is_secure", None) is False
+                    and path is not None
+                    and name is not None
+                ):
+                    if name.lower().startswith(("__host-", "__secure-")):
+                        return
+                    cookies_by_domain: dict[str, dict[str, dict[str, Cookie]]] = (
+                        self.__dict__["_cookies"]
+                    )
+                    existing = cookies_by_domain.get(domain, {}).get(path, {}).get(name)
+                    if existing is not None and existing.secure:
+                        return
+            super().clear(domain, path, name)
 
 
 def _cookie_scope_for_url(url: URL | str) -> tuple[str, str, bool]:
@@ -2621,7 +2633,9 @@ def _scope_cookies_for_url(
         return cookies
     if isinstance(cookies, (Cookies, CookieJar)):
         source_jar = cookies.jar if isinstance(cookies, Cookies) else cookies
-        if not any(cookie.domain == "" for cookie in source_jar):
+        with _cookie_jar_lock(source_jar):
+            source_cookies = list(source_jar)
+        if not any(cookie.domain == "" for cookie in source_cookies):
             return cookies
         raw_host, domain, secure = _cookie_scope_for_url(url)
         policy = getattr(source_jar, "_policy", None)
@@ -2637,7 +2651,7 @@ def _scope_cookies_for_url(
             scoped = Cookies(jar_cls(policy=policy))
         if not use_strict_policy and domain and "." not in domain:
             domain = f"{domain}.local"
-        for cookie in source_jar:
+        for cookie in source_cookies:
             if cookie.domain == "":
                 rest = dict(getattr(cookie, "_rest", {}))
                 if raw_host:
@@ -2722,7 +2736,9 @@ class Cookies(typing.MutableMapping[str, str]):
                 else CookieJar
             )
             self.jar = jar_cls(policy=effective_policy)
-            for cookie in cookies.jar:
+            with _cookie_jar_lock(cookies.jar):
+                copied_cookies = list(cookies.jar)
+            for cookie in copied_cookies:
                 self.jar.set_cookie(cookie)
         else:
             self.jar = cookies
@@ -2803,14 +2819,15 @@ class Cookies(typing.MutableMapping[str, str]):
         """
         normalized_domain = None if domain is None else _normalize_cookie_domain(domain)
         value: str | None = None
-        for cookie in self.jar:
-            if cookie.name == name:
-                if normalized_domain is None or cookie.domain == normalized_domain:
-                    if path is None or cookie.path == path:
-                        if value is not None:
-                            message = f"Multiple cookies exist with name={name}"
-                            raise CookieConflict(message)
-                        value = "" if cookie.value is None else cookie.value
+        with _cookie_jar_lock(self.jar):
+            for cookie in self.jar:
+                if cookie.name == name:
+                    if normalized_domain is None or cookie.domain == normalized_domain:
+                        if path is None or cookie.path == path:
+                            if value is not None:
+                                message = f"Multiple cookies exist with name={name}"
+                                raise CookieConflict(message)
+                            value = "" if cookie.value is None else cookie.value
 
         if value is None:
             return default
@@ -2827,23 +2844,27 @@ class Cookies(typing.MutableMapping[str, str]):
         in order to specify exactly which cookie to delete.
         """
         normalized_domain = None if domain is None else _normalize_cookie_domain(domain)
-        if normalized_domain is not None and path is not None:
-            try:
-                self.jar.clear(normalized_domain, path, name)
-            except KeyError:
-                pass
-            return
+        with _cookie_jar_lock(self.jar):
+            if normalized_domain is not None and path is not None:
+                try:
+                    self.jar.clear(normalized_domain, path, name)
+                except KeyError:
+                    pass
+                return
 
-        remove = [
-            cookie
-            for cookie in self.jar
-            if cookie.name == name
-            and (normalized_domain is None or cookie.domain == normalized_domain)
-            and (path is None or cookie.path == path)
-        ]
+            remove = [
+                cookie
+                for cookie in self.jar
+                if cookie.name == name
+                and (normalized_domain is None or cookie.domain == normalized_domain)
+                and (path is None or cookie.path == path)
+            ]
 
-        for cookie in remove:
-            self.jar.clear(cookie.domain, cookie.path, cookie.name)
+            for cookie in remove:
+                try:
+                    self.jar.clear(cookie.domain, cookie.path, cookie.name)
+                except KeyError:
+                    pass
 
     def clear(self, domain: str | None = None, path: str | None = None) -> None:
         """
@@ -2857,14 +2878,17 @@ class Cookies(typing.MutableMapping[str, str]):
             if domain is None:
                 raise ValueError("Cannot specify 'path' without 'domain'.")
             args.append(path)
-        try:
-            self.jar.clear(*args)
-        except KeyError:
-            pass
+        with _cookie_jar_lock(self.jar):
+            try:
+                self.jar.clear(*args)
+            except KeyError:
+                pass
 
     def update(self, cookies: CookieTypes | None = None) -> None:  # type: ignore[override]
         cookies = Cookies(cookies)
-        for cookie in cookies.jar:
+        with _cookie_jar_lock(cookies.jar):
+            incoming = list(cookies.jar)
+        for cookie in incoming:
             self.jar.set_cookie(cookie)
 
     def __setitem__(self, name: str, value: str) -> None:
@@ -2880,25 +2904,30 @@ class Cookies(typing.MutableMapping[str, str]):
         return self.delete(name)
 
     def __len__(self) -> int:
-        return len(self.jar)
+        with _cookie_jar_lock(self.jar):
+            return len(self.jar)
 
     def __iter__(self) -> typing.Iterator[str]:
-        return (cookie.name for cookie in self.jar)
+        with _cookie_jar_lock(self.jar):
+            names = [cookie.name for cookie in self.jar]
+        return iter(names)
 
     def __bool__(self) -> bool:
         if type(self.jar) in (CookieJar, _StrictCookieJar):
             return not _cookie_jar_is_empty(self.jar)
-        for _ in self.jar:
-            return True
+        with _cookie_jar_lock(self.jar):
+            for _ in self.jar:
+                return True
         return False
 
     def __repr__(self) -> str:
-        cookies_repr = ", ".join(
-            [
-                f"<Cookie {cookie.name}={cookie.value} for {cookie.domain} />"
-                for cookie in self.jar
-            ]
-        )
+        with _cookie_jar_lock(self.jar):
+            cookies_repr = ", ".join(
+                [
+                    f"<Cookie {cookie.name}={cookie.value} for {cookie.domain} />"
+                    for cookie in self.jar
+                ]
+            )
 
         return f"<Cookies[{cookies_repr}]>"
 

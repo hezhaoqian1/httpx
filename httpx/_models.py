@@ -255,7 +255,10 @@ class Headers(typing.MutableMapping[str, str]):
         If `split_commas=True` is passed, then any comma separated header
         values are split into multiple return strings.
         """
-        get_header_key = key.lower().encode(self.encoding)
+        try:
+            get_header_key = key.lower().encode(self.encoding)
+        except UnicodeEncodeError:
+            return []
 
         values = [
             item_value.decode(self.encoding)
@@ -288,7 +291,10 @@ class Headers(typing.MutableMapping[str, str]):
         If there are multiple headers with the same key, then we concatenate
         them with commas. See: https://tools.ietf.org/html/rfc7230#section-3.2.2
         """
-        normalized_key = key.lower().encode(self.encoding)
+        try:
+            normalized_key = key.lower().encode(self.encoding)
+        except UnicodeEncodeError:
+            raise KeyError(key) from None
 
         items = [
             header_value.decode(self.encoding)
@@ -329,7 +335,10 @@ class Headers(typing.MutableMapping[str, str]):
         """
         Remove the header `key`.
         """
-        del_key = key.lower().encode(self.encoding)
+        try:
+            del_key = key.lower().encode(self.encoding)
+        except UnicodeEncodeError:
+            raise KeyError(key) from None
 
         pop_indexes = [
             idx
@@ -344,7 +353,12 @@ class Headers(typing.MutableMapping[str, str]):
             del self._list[idx]
 
     def __contains__(self, key: typing.Any) -> bool:
-        header_key = key.lower().encode(self.encoding)
+        if not isinstance(key, str):
+            return False
+        try:
+            header_key = key.lower().encode(self.encoding)
+        except UnicodeEncodeError:
+            return False
         return header_key in [key for _, key, _ in self._list]
 
     def __iter__(self) -> typing.Iterator[typing.Any]:

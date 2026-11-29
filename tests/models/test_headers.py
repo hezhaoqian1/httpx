@@ -217,3 +217,72 @@ def test_parse_header_links(value, expected):
 def test_parse_header_links_no_link():
     all_links = httpx.Response(200).links
     assert all_links == {}
+
+
+@pytest.mark.parametrize(
+    ("encoding", "bad_key"),
+    [
+        (None, "caf\u00e9"),
+        (None, "\ud800"),
+        ("ascii", "caf\u00e9"),
+        ("latin-1", "\u4e2d\u6587"),
+        ("utf-8", "\ud800"),
+    ],
+)
+def test_headers_non_encodable_lookup_keys(
+    encoding: str | None,
+    bad_key: str,
+) -> None:
+    h = httpx.Headers({"a": "1"}, encoding=encoding)
+
+    assert bad_key not in h
+    non_str_key: object = 123
+    assert non_str_key not in h
+    assert h.get(bad_key) is None
+    assert h.get(bad_key, "fallback") == "fallback"
+    assert h.get_list(bad_key) == []
+    assert h.get_list(bad_key, split_commas=True) == []
+    assert h.pop(bad_key, None) is None
+    assert h.pop(bad_key, "fallback") == "fallback"
+
+    with pytest.raises(KeyError) as exc_pop:
+        h.pop(bad_key)
+    assert exc_pop.value.args == (bad_key,)
+    assert exc_pop.value.__cause__ is None
+    assert exc_pop.value.__suppress_context__ is True
+
+    with pytest.raises(KeyError) as exc_get:
+        _ = h[bad_key]
+    assert exc_get.value.args == (bad_key,)
+    assert exc_get.value.__cause__ is None
+    assert exc_get.value.__suppress_context__ is True
+
+    with pytest.raises(KeyError) as exc_del:
+        del h[bad_key]
+    assert exc_del.value.args == (bad_key,)
+    assert exc_del.value.__cause__ is None
+    assert exc_del.value.__suppress_context__ is True
+
+    # Setting a non-encodable key must still raise UnicodeEncodeError.
+    with pytest.raises(UnicodeEncodeError):
+        h[bad_key] = "v"
+
+    with pytest.raises(UnicodeEncodeError):
+        h.setdefault(bad_key, "v")
+
+    assert dict(h) == {"a": "1"}
+
+
+def test_headers_valid_utf8_and_latin1_lookup_and_delete() -> None:
+    h_utf8 = httpx.Headers({"caf\u00e9": "ok", "x-keep": "1"}, encoding="utf-8")
+    assert "caf\u00e9" in h_utf8
+    assert "CAF\u00e9" in h_utf8
+    assert h_utf8["CAF\u00e9"] == "ok"
+    assert h_utf8.get("CAF\u00e9") == "ok"
+    assert h_utf8.get_list("CAF\u00e9") == ["ok"]
+    assert h_utf8.pop("CAF\u00e9") == "ok"
+    assert "caf\u00e9" not in h_utf8
+
+    h_del = httpx.Headers({"caf\u00e9": "ok"}, encoding="latin-1")
+    del h_del["CAF\u00e9"]
+    assert len(h_del) == 0

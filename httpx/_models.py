@@ -916,7 +916,8 @@ class Request:
         Read and return the request content.
         """
         if not hasattr(self, "_content"):
-            assert isinstance(self.stream, typing.Iterable)
+            if not isinstance(self.stream, SyncByteStream):
+                raise RuntimeError("Attempted to call a sync read on an async stream.")
             stream = self.stream
             try:
                 stream_iter = iter(stream)
@@ -925,8 +926,7 @@ class Request:
                 finally:
                     _close_stream_iter(stream, stream_iter)
             finally:
-                if isinstance(stream, SyncByteStream):
-                    stream.close()
+                stream.close()
             if not isinstance(stream, ByteStream):
                 # If a streaming request has been read entirely into memory, then
                 # we can replace the stream with a raw bytes implementation,
@@ -939,7 +939,8 @@ class Request:
         Read and return the request content.
         """
         if not hasattr(self, "_content"):
-            assert isinstance(self.stream, typing.AsyncIterable)
+            if not isinstance(self.stream, AsyncByteStream):
+                raise RuntimeError("Attempted to call an async read on a sync stream.")
             stream = self.stream
             try:
                 stream_iter = aiter(stream)
@@ -948,9 +949,7 @@ class Request:
                 finally:
                     await _aclose_stream_iter(stream, stream_iter)
             finally:
-                if isinstance(stream, AsyncByteStream) and not isinstance(
-                    stream, ByteStream
-                ):
+                if not isinstance(stream, ByteStream):
                     with _shield_cancellation():
                         await stream.aclose()
             if not isinstance(stream, ByteStream):
@@ -2341,7 +2340,8 @@ class Cookies(typing.MutableMapping[str, str]):
         if domain is not None:
             args.append(_normalize_cookie_domain(domain))
         if path is not None:
-            assert domain is not None
+            if domain is None:
+                raise ValueError("Cannot specify 'path' without 'domain'.")
             args.append(path)
         self.jar.clear(*args)
 

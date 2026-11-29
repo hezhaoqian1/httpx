@@ -274,20 +274,20 @@ class _AsyncIOStream(httpcore.AsyncNetworkStream):
             if proto.closed_locally:
                 raise httpcore.ReadError("Stream is closed.")
 
-            if proto.chunks:
-                return self._drain_buffer(max_bytes)
-
-            if proto.error is not None:
-                raise httpcore.ReadError(str(proto.error)) from proto.error
-
-            if proto.eof:
-                return b""
-
-            if proto.closed:
-                raise httpcore.ReadError("Stream is closed.")
+            if not proto.chunks:
+                if proto.error is not None:
+                    raise httpcore.ReadError(str(proto.error)) from proto.error
+                if not proto.eof and proto.closed:
+                    raise httpcore.ReadError("Stream is closed.")
 
             if timeout is not None and timeout <= 0:
                 raise httpcore.ReadTimeout("Read timed out.")
+
+            if proto.chunks:
+                return self._drain_buffer(max_bytes)
+
+            if proto.eof:
+                return b""
 
             waiter: asyncio.Future[bool] = self._loop.create_future()
             proto.read_waiter = waiter

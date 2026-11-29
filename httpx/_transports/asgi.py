@@ -201,6 +201,7 @@ class ASGITransport(AsyncBaseTransport):
                     response_complete.set()
 
         failed = False
+        request_stream_exc: Exception | None = None
         try:
             try:
                 body_chunks = request.stream.__aiter__()
@@ -210,7 +211,7 @@ class ASGITransport(AsyncBaseTransport):
                 raise
 
             async def receive() -> dict[str, typing.Any]:
-                nonlocal request_complete, body_read
+                nonlocal request_complete, body_read, request_stream_exc
 
                 if response_complete.is_set():
                     return {"type": "http.disconnect"}
@@ -225,6 +226,9 @@ class ASGITransport(AsyncBaseTransport):
                 except StopAsyncIteration:
                     request_complete = True
                     return {"type": "http.request", "body": b"", "more_body": False}
+                except Exception as exc:
+                    request_stream_exc = exc
+                    raise
                 return {"type": "http.request", "body": body, "more_body": True}
 
             try:
@@ -237,9 +241,9 @@ class ASGITransport(AsyncBaseTransport):
                     raise RuntimeError(
                         "ASGI application returned without completing the response."
                     )
-            except Exception:
+            except Exception as exc:
                 failed = True
-                if self.raise_app_exceptions:
+                if self.raise_app_exceptions or exc is request_stream_exc:
                     raise
 
                 response_complete.set()
@@ -270,7 +274,11 @@ class ASGITransport(AsyncBaseTransport):
                 )
             )
             closed_custom_stream = False
-            if failed or (not body_read and not preserve_unconsumed):
+            if (
+                failed
+                or request_stream_exc is not None
+                or (not body_read and not preserve_unconsumed)
+            ):
                 close_calls.append(
                     functools.partial(_aclose_request_stream_on_error, request.stream)
                 )

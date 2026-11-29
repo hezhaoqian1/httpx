@@ -61,7 +61,13 @@ from .._exceptions import (
     WriteError,
     WriteTimeout,
 )
-from .._models import Request, Response, _aclose_stream_iter, _shield_cancellation
+from .._models import (
+    Request,
+    Response,
+    _aclose_stream_iter,
+    _close_stream_iter,
+    _shield_cancellation,
+)
 from .._types import AsyncByteStream, CertTypes, ProxyTypes, SyncByteStream
 from .._urls import URL
 from .base import AsyncBaseTransport, BaseTransport
@@ -170,16 +176,36 @@ async def _aclose_request_stream_on_error(stream: AsyncByteStream) -> None:
 class ResponseStream(SyncByteStream):
     def __init__(self, httpcore_stream: typing.Iterable[bytes]) -> None:
         self._httpcore_stream = httpcore_stream
+        self._iter_gen: typing.Generator[bytes, None, None] | None = None
 
     def __iter__(self) -> typing.Iterator[bytes]:
+        gen = self._iter()
+        self._iter_gen = gen
+        return gen
+
+    def _iter(self) -> typing.Generator[bytes, None, None]:
         with _MAP_HTTPCORE_EXCEPTIONS:
-            for part in self._httpcore_stream:
-                yield part
+            stream_iter = iter(self._httpcore_stream)
+            try:
+                for part in stream_iter:
+                    yield part
+            finally:
+                self._iter_gen = None
+                _close_stream_iter(self._httpcore_stream, stream_iter)
 
     def close(self) -> None:
-        if hasattr(self._httpcore_stream, "close"):
-            with _MAP_HTTPCORE_EXCEPTIONS:
-                self._httpcore_stream.close()
+        iter_gen = self._iter_gen
+        if iter_gen is not None and not getattr(iter_gen, "gi_running", False):
+            self._iter_gen = None
+        else:
+            iter_gen = None
+        try:
+            if iter_gen is not None:
+                iter_gen.close()
+        finally:
+            if hasattr(self._httpcore_stream, "close"):
+                with _MAP_HTTPCORE_EXCEPTIONS:
+                    self._httpcore_stream.close()
 
 
 class HTTPTransport(BaseTransport):

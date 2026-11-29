@@ -1,6 +1,6 @@
 # HTTPX Hardening Lab — Executive Overview & Hourly Brief
 
-- **Updated**: `2026-11-30 05:48 +08:00` | **Branch**: `ai-lab/httpx-hardening` (base `encode/httpx@e347fb5`, HTTPX `0.29.0`; **139 commits** total; fork remote `github` pending local GCM re-auth for commits #31–#139 and standalone branches #4–#24)
+- **Updated**: `2026-11-30 06:32 +08:00` | **Branch**: `ai-lab/httpx-hardening` (base `encode/httpx@e347fb5`, HTTPX `0.29.0`; **143 commits** total; fork remote `github` pending local GCM re-auth for commits #31–#143 and standalone branches #4–#24)
 - **Quality Gate**: Every commit passes `ruff format --diff`, `ruff check`, `mypy --strict` (**5 typed / 0 bare `# type: ignore`** in `httpx/`), single-process `pytest` + **100% stmt+branch coverage** on modified/lab lines, AND explicit independent read-only reviewer `VERDICT: APPROVE`.
 
 > ## Executive Summary (Relative to Upstream `encode/httpx@e347fb5`)
@@ -188,7 +188,12 @@ Local `trustme` TLS 1.3 (`OpenSSL 3.5.7`, ALPN `h2, http/1.1`, `127.0.0.1:0`, al
       pass
   ```
 - **Adversarial Verification**: Live probes across `Deflate`/`GZip`/`Brotli`/`Zstd`/`MultiDecoder`/`TextDecoder`/`Response.read()` (same-chunk & next-chunk 1-byte trailing `0x00`/`0x06`/`0xff`, multi-member truncation, corrupt CRC32/ISIZE/Adler-32/xxhash, Zstd skippable+garbage, split-chunk BOM-less UTF-16/32) confirmed every error raises `DecodingError`/`LookupError` and closes underlying streams deterministically (`2,577 passed, 0 failed, 1 skipped`).
-- **Status**: Working tree clean at `811d7c4` (**`3,735 passed, 0 failed, 1 skipped`**, `5` typed / `0` bare `# type: ignore`s, `9` pure mypy-narrowing `ast.Assert`s in `httpx/`); awaiting next user track or local Windows GCM re-auth to fast-forward push commits `#31–#139` and standalone branches `#4–#24` to `github` fork.
+- **Status**: Working tree clean at `4dc9a6c` (**`3,783 passed, 0 failed, 1 skipped`**, `5` typed / `0` bare `# type: ignore`s, `9` pure mypy-narrowing `ast.Assert`s in `httpx/`); awaiting next user track or local Windows GCM re-auth to fast-forward push commits `#31–#143` and standalone branches `#4–#24` to `github` fork.
+
+## 5F. Wave 15 Cross-Feature Audit Remediation (Commits #140–#142 — 3/3 Closed, `3,783 passed`)
+- `1310db6` (**PR-39A**, `_models.py`): snapshotted `decoder.decode()` & `decoder.flush()` outputs before truthiness checks and `ByteChunker.decode()` across `Response.read`/`aread`/`iter_bytes`/`aiter_bytes` (preventing `int` NUL-byte coercion & mutable `bytearray` leaks), and snapshotted `raw_stream_bytes` before `_num_bytes_downloaded += len(raw_chunk)` across all 6 sync/async read & raw-iter paths for true multi-byte `memoryview` byte counts (`3,744 passed`, `1ea899e7` `APPROVE`).
+- `a8bcf5c` (**PR-39B**, `_models.py`): coerced `cookie.value is None` to `""` in `Cookies.get()` without mutating `self.jar`, fixing `MutableMapping` `KeyError`s (`dict(resp.cookies)`/`items()`/`values()`/`__getitem__`/`__contains__`) and missed `CookieConflict` on valueless `Set-Cookie: flagonly` headers while preserving exact `Cookie: flagonly` wire serialization (`3,748 passed`, `bb29579c` `APPROVE`).
+- `4dc9a6c` (**PR-39C**, `_decoders.py`, `_models.py`): added single-source-of-truth `_validate_chunk_size()` (non-`bool` positive `int` or `None`) across `ByteChunker`, `TextChunker`, and all 6 `Response.(a)iter_{raw,bytes,text}` methods before touching live streams, blocking stream-destroying `1.5`/`NaN` crashes and `float("inf")` unbounded buffering (`3,783 passed`, `bb29579c` `APPROVE`).
 
 ## 5E. Wave 14 Two-Track Red-Team Audit Remediation (Commits #128–#138 — 11/11 Closed, `3,735 passed`)
 - `fba7d58` (**PR-38E**, `_urlparse.py`): lowercased percent escapes emitted by `quote()` in `encode_host()`, restoring `URL(str(u)) == u`, `hash` parity, and `URL.__eq__` transitivity (`3,659 passed`, `1ea899e7` `APPROVE`).

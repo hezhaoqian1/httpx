@@ -7,6 +7,7 @@ import time
 import typing
 import warnings
 from contextlib import asynccontextmanager, contextmanager
+from http.cookiejar import CookieJar
 from types import TracebackType
 
 from .__version__ import __version__
@@ -27,7 +28,16 @@ from ._exceptions import (
     TooManyRedirects,
     request_context,
 )
-from ._models import Cookies, Headers, Request, Response, _shield_cancellation
+from ._models import (
+    _ASCII_COMPATIBLE_ENCODINGS,
+    Cookies,
+    Headers,
+    Request,
+    Response,
+    _cookie_jar_is_empty,
+    _shield_cancellation,
+    _StrictCookieJar,
+)
 from ._status_codes import codes
 from ._transports.asgi import ASGITransport
 from ._transports.base import AsyncBaseTransport, BaseTransport
@@ -408,14 +418,25 @@ class BaseClient:
         headers = self._merge_headers(headers)
         cookies = self._merge_cookies(cookies)
         params = self._merge_queryparams(params)
-        extensions = {} if extensions is None else extensions
-        if "timeout" not in extensions:
-            timeout = (
+        if params is not None and type(url) is URL:
+            url = url.copy_with(params=params)
+            params = None
+        if extensions is None:
+            resolved_timeout = (
                 self.timeout
-                if isinstance(timeout, UseClientDefault)
+                if timeout is USE_CLIENT_DEFAULT
+                or isinstance(timeout, UseClientDefault)
                 else Timeout(timeout)
             )
-            extensions = dict(**extensions, timeout=timeout.as_dict())
+            extensions = {"timeout": resolved_timeout.as_dict()}
+        elif "timeout" not in extensions:
+            resolved_timeout = (
+                self.timeout
+                if timeout is USE_CLIENT_DEFAULT
+                or isinstance(timeout, UseClientDefault)
+                else Timeout(timeout)
+            )
+            extensions = {**extensions, "timeout": resolved_timeout.as_dict()}
         return Request(
             method,
             url,
@@ -434,13 +455,37 @@ class BaseClient:
         Merge a URL argument together with any 'base_url' on the client,
         to create the URL used for the outgoing request.
         """
+        if (
+            type(url) is str
+            and url.startswith("/")
+            and not url.startswith("//")
+            and "#" not in url
+            and "/." not in url
+        ):
+            base_url = self.base_url
+            if type(base_url) is URL:
+                base_ref = base_url._uri_reference
+                if base_ref.scheme and base_ref.host and base_ref.fragment is None:
+                    base_path = base_ref.path or "/"
+                    rel_path, rel_sep, rel_query = url.partition("?")
+                    merge_raw_path = base_path + rel_path.lstrip("/")
+                    if rel_sep:
+                        merge_raw_path = f"{merge_raw_path}?{rel_query}"
+                    elif base_ref.query:
+                        merge_raw_path = f"{merge_raw_path}?{base_ref.query}"
+                    result = URL.__new__(URL)
+                    result._uri_reference = base_ref._copy_with_raw_path(merge_raw_path)
+                    return result
+
         merge_url = url if isinstance(url, URL) else URL(url)
-        if merge_url.is_relative_url:
-            if merge_url.scheme:
+        ref = merge_url._uri_reference
+        if not (ref.scheme and ref.host):
+            if ref.scheme:
                 return merge_url
-            if merge_url.raw_host:
-                return merge_url.copy_with(scheme=self.base_url.scheme)
-            if merge_url.port is not None or merge_url.userinfo:
+            base_url = self.base_url
+            if ref.host:
+                return merge_url.copy_with(scheme=base_url.scheme)
+            if ref.port is not None or ref.userinfo:
                 return merge_url
             # To merge URLs we always append to the base URL. To get this
             # behaviour correct we always ensure the base URL ends in a '/'
@@ -453,17 +498,17 @@ class BaseClient:
             # URL('https://www.example.com/subpath/')
             # >>> client.build_request("GET", "/path").url
             # URL('https://www.example.com/subpath/path')
-            base_path, _, base_query = self.base_url.raw_path.partition(b"?")
-            rel_path, rel_sep, rel_query = merge_url.raw_path.partition(b"?")
-            merge_raw_path = base_path + rel_path.lstrip(b"/")
-            if rel_sep:
-                merge_raw_path = merge_raw_path + b"?" + rel_query
-            elif base_query:
-                merge_raw_path = merge_raw_path + b"?" + base_query
-            fragment = merge_url._uri_reference.fragment
-            if fragment is None and self.base_url._uri_reference.fragment is None:
-                return self.base_url.copy_with(raw_path=merge_raw_path)
-            return self.base_url.copy_with(raw_path=merge_raw_path, fragment=fragment)
+            base_path_b, _, base_query_b = base_url.raw_path.partition(b"?")
+            rel_path_b, rel_sep_b, rel_query_b = merge_url.raw_path.partition(b"?")
+            merge_raw_path_b = base_path_b + rel_path_b.lstrip(b"/")
+            if rel_sep_b:
+                merge_raw_path_b = merge_raw_path_b + b"?" + rel_query_b
+            elif base_query_b:
+                merge_raw_path_b = merge_raw_path_b + b"?" + base_query_b
+            fragment = ref.fragment
+            if fragment is None and base_url._uri_reference.fragment is None:
+                return base_url.copy_with(raw_path=merge_raw_path_b)
+            return base_url.copy_with(raw_path=merge_raw_path_b, fragment=fragment)
         return merge_url
 
     def _merge_cookies(self, cookies: CookieTypes | None = None) -> CookieTypes | None:
@@ -475,8 +520,16 @@ class BaseClient:
             merged_cookies = Cookies(self.cookies)
             merged_cookies.update(cookies)
             return merged_cookies
-        if self.cookies:
-            return self.cookies
+        client_cookies = self.cookies
+        if type(client_cookies) is Cookies and type(client_cookies.jar) in (
+            CookieJar,
+            _StrictCookieJar,
+        ):
+            if not _cookie_jar_is_empty(client_cookies.jar):
+                return client_cookies
+            return cookies
+        if client_cookies:
+            return client_cookies
         return cookies
 
     def _merge_headers(self, headers: HeaderTypes | None = None) -> HeaderTypes | None:
@@ -484,9 +537,52 @@ class BaseClient:
         Merge a headers argument together with any headers on the client,
         to create the headers used for the outgoing request.
         """
-        merged_headers = Headers(self.headers)
-        if headers is not None:
-            merged_headers.update(headers)
+        client_headers = self.headers
+        if type(client_headers) is Headers:
+            merged_headers = Headers.__new__(Headers)
+            merged_headers._list = list(client_headers._list)
+            merged_headers._encoding = client_headers._encoding
+            merged_headers._explicit_encoding = client_headers._explicit_encoding
+        else:
+            merged_headers = Headers(client_headers)
+        if headers is None:
+            return merged_headers
+        if type(headers) is dict and (
+            not merged_headers._explicit_encoding
+            or merged_headers._encoding in _ASCII_COMPATIBLE_ENCODINGS
+        ):
+            if not headers:
+                return merged_headers
+            incoming: list[tuple[bytes, bytes, bytes]] = []
+            update_keys: set[bytes] = set()
+            all_ascii_str = True
+            for k, v in headers.items():
+                if type(k) is str and type(v) is str and k.isascii() and v.isascii():
+                    raw_k = k.encode("ascii")
+                    lower_k = raw_k.lower()
+                    incoming.append((raw_k, lower_k, v.encode("ascii")))
+                    update_keys.add(lower_k)
+                else:
+                    all_ascii_str = False
+                    break
+            if all_ascii_str:
+                header_list = merged_headers._list
+                has_collision = False
+                for _, existing_key, _ in header_list:
+                    if existing_key in update_keys:
+                        has_collision = True
+                        break
+                if has_collision:
+                    merged_headers._list = [
+                        item for item in header_list if item[1] not in update_keys
+                    ]
+                    merged_headers._list.extend(incoming)
+                    if not merged_headers._explicit_encoding:
+                        merged_headers._encoding = None
+                else:
+                    header_list.extend(incoming)
+                return merged_headers
+        merged_headers.update(headers)
         return merged_headers
 
     def _merge_queryparams(
@@ -496,10 +592,21 @@ class BaseClient:
         Merge a queryparams argument together with any queryparams on the client,
         to create the queryparams used for the outgoing request.
         """
-        if params or self.params:
-            merged_queryparams = QueryParams(self.params)
-            return merged_queryparams.merge(params)
-        return params
+        client_params = self.params
+        if not client_params:
+            if not params:
+                return params
+            if type(params) is QueryParams:
+                return params
+            return QueryParams(params)
+        base_params = (
+            client_params
+            if type(client_params) is QueryParams
+            else QueryParams(client_params)
+        )
+        if not params:
+            return base_params
+        return base_params.merge(params)
 
     def _build_auth(self, auth: AuthTypes | None) -> Auth | None:
         if auth is None:
@@ -522,12 +629,14 @@ class BaseClient:
         request: Request,
         auth: AuthTypes | UseClientDefault | None = USE_CLIENT_DEFAULT,
     ) -> Auth:
-        auth = (
-            self._auth if isinstance(auth, UseClientDefault) else self._build_auth(auth)
+        resolved_auth = (
+            self._auth
+            if auth is USE_CLIENT_DEFAULT or isinstance(auth, UseClientDefault)
+            else self._build_auth(auth)
         )
 
-        if auth is not None:
-            return auth
+        if resolved_auth is not None:
+            return resolved_auth
 
         if request.url._uri_reference.userinfo:
             username, password = request.url.username, request.url.password
@@ -676,12 +785,10 @@ class BaseClient:
 
     def _set_timeout(self, request: Request) -> None:
         if "timeout" not in request.extensions:
-            timeout = (
-                self.timeout
-                if isinstance(self.timeout, UseClientDefault)
-                else Timeout(self.timeout)
-            )
-            request.extensions = dict(**request.extensions, timeout=timeout.as_dict())
+            timeout = self.timeout
+            if type(timeout) is not Timeout:
+                timeout = Timeout(timeout)
+            request.extensions = {**request.extensions, "timeout": timeout.as_dict()}
 
 
 class Client(BaseClient):
@@ -855,6 +962,8 @@ class Client(BaseClient):
         Returns the transport instance that should be used for a given URL.
         This will either be the standard connection pool, or a proxy.
         """
+        if not self._mounts:
+            return self._transport
         for pattern, transport in self._mounts.items():
             if pattern.matches(url):
                 return self._transport if transport is None else transport
@@ -1004,7 +1113,8 @@ class Client(BaseClient):
         self._state = ClientState.OPENED
         follow_redirects = (
             self.follow_redirects
-            if isinstance(follow_redirects, UseClientDefault)
+            if follow_redirects is USE_CLIENT_DEFAULT
+            or isinstance(follow_redirects, UseClientDefault)
             else follow_redirects
         )
 
@@ -1659,6 +1769,8 @@ class AsyncClient(BaseClient):
         Returns the transport instance that should be used for a given URL.
         This will either be the standard connection pool, or a proxy.
         """
+        if not self._mounts:
+            return self._transport
         for pattern, transport in self._mounts.items():
             if pattern.matches(url):
                 return self._transport if transport is None else transport
@@ -1810,7 +1922,8 @@ class AsyncClient(BaseClient):
         self._state = ClientState.OPENED
         follow_redirects = (
             self.follow_redirects
-            if isinstance(follow_redirects, UseClientDefault)
+            if follow_redirects is USE_CLIENT_DEFAULT
+            or isinstance(follow_redirects, UseClientDefault)
             else follow_redirects
         )
 

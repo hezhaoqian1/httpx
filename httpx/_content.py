@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import collections.abc
 import inspect
 import io
 import warnings
@@ -64,26 +65,23 @@ class IteratorByteStream(SyncByteStream):
                         self._rewind = (seek, tell())
                 except (OSError, ValueError):
                     pass
+        self._is_one_shot = (
+            self._rewind is None
+            if hasattr(stream, "read")
+            else isinstance(stream, collections.abc.Iterator)
+        )
 
     def __iter__(self) -> Iterator[bytes]:
         gen = self._iter()
-        if not (
-            self._is_stream_consumed
-            and (
-                self._is_generator
-                or (hasattr(self._stream, "read") and self._rewind is None)
-            )
-        ):
+        if not (self._is_stream_consumed and self._is_one_shot):
             self._iter_gen = gen
         return gen
 
     def _iter(self) -> Generator[bytes, None, None]:
         if self._is_stream_consumed:
-            if self._is_generator:
+            if self._is_one_shot:
                 raise StreamConsumed()
-            if hasattr(self._stream, "read"):
-                if self._rewind is None:
-                    raise StreamConsumed()
+            if self._rewind is not None:
                 seek, offset = self._rewind
                 seek(offset)
 
@@ -138,22 +136,20 @@ class AsyncIteratorByteStream(AsyncByteStream):
         self._stream = stream
         self._is_stream_consumed = False
         self._is_generator = inspect.isasyncgen(stream)
+        self._is_one_shot = hasattr(stream, "aread") or isinstance(
+            stream, collections.abc.AsyncIterator
+        )
         self._aiter_gen: AsyncGenerator[bytes, None] | None = None
         self._closed = False
 
     def __aiter__(self) -> AsyncIterator[bytes]:
         gen = self._aiter()
-        if not (
-            self._is_stream_consumed
-            and (self._is_generator or hasattr(self._stream, "aread"))
-        ):
+        if not (self._is_stream_consumed and self._is_one_shot):
             self._aiter_gen = gen
         return gen
 
     async def _aiter(self) -> AsyncGenerator[bytes, None]:
-        if self._is_stream_consumed and (
-            self._is_generator or hasattr(self._stream, "aread")
-        ):
+        if self._is_stream_consumed and self._is_one_shot:
             raise StreamConsumed()
 
         self._is_stream_consumed = True
@@ -210,12 +206,16 @@ class _DualIteratorByteStream(SyncByteStream, AsyncByteStream):
         self._async_stream = AsyncIteratorByteStream(cast(AsyncIterable[bytes], stream))
 
     def __iter__(self) -> Iterator[bytes]:
+        if self._sync_stream._is_one_shot and self._async_stream._is_stream_consumed:
+            self._sync_stream._is_stream_consumed = True
         return iter(self._sync_stream)
 
     def close(self) -> None:
         self._sync_stream.close()
 
     def __aiter__(self) -> AsyncIterator[bytes]:
+        if self._async_stream._is_one_shot and self._sync_stream._is_stream_consumed:
+            self._async_stream._is_stream_consumed = True
         return aiter(self._async_stream)
 
     async def aclose(self) -> None:

@@ -199,15 +199,46 @@ class ParseResult(typing.NamedTuple):
 
     def __str__(self) -> str:
         authority = self.authority
+        path = self.path
+        if not authority and path.startswith("//"):
+            # WHATWG URL Standard §4.5: prevent authority smuggling when
+            # serializing a URL with an empty authority and a '//' path.
+            path = f"/.{path}"
         return "".join(
             [
                 f"{self.scheme}:" if self.scheme else "",
                 f"//{authority}" if authority else "",
-                self.path,
+                path,
                 f"?{self.query}" if self.query is not None else "",
                 f"#{self.fragment}" if self.fragment is not None else "",
             ]
         )
+
+
+def _validate_component_text(key: str, value: str) -> None:
+    if len(value) > MAX_URL_LENGTH:
+        raise InvalidURL(f"URL component '{key}' too long")
+
+    # If a component includes any ASCII control characters including \t, \r, \n,
+    # then treat it as invalid.
+    if any(char.isascii() and not char.isprintable() for char in value):
+        char = next(char for char in value if char.isascii() and not char.isprintable())
+        idx = value.find(char)
+        error = (
+            f"Invalid non-printable ASCII character in URL {key} component, "
+            f"{char!r} at position {idx}."
+        )
+        raise InvalidURL(error)
+
+
+def _replace_percent_encoded(match: typing.Match[str]) -> str:
+    return "%25" + match.group(0)[1:]
+
+
+def _escape_percent_encoded(value: str) -> str:
+    if "%" in value:
+        return PERCENT_ENCODED_REGEX.sub(_replace_percent_encoded, value)
+    return value
 
 
 def urlparse(url: str = "", **kwargs: str | None) -> ParseResult:
@@ -241,11 +272,13 @@ def urlparse(url: str = "", **kwargs: str | None) -> ParseResult:
         netloc = kwargs.pop("netloc") or ""
         kwargs["host"], _, kwargs["port"] = netloc.partition(":")
 
-    # Replace "username" and/or "password" with "userinfo".
-    if "username" in kwargs or "password" in kwargs:
-        username = quote(kwargs.pop("username", "") or "", safe=USERNAME_SAFE)
-        password = quote(kwargs.pop("password", "") or "", safe=PASSWORD_SAFE)
-        kwargs["userinfo"] = f"{username}:{password}" if password else username
+    # Extract "username" and/or "password" so they can be merged with existing
+    # userinfo after parsing authority, escaping literal '%XX' sequences only
+    # in caller-supplied credentials.
+    has_username = "username" in kwargs
+    raw_username = kwargs.pop("username", None)
+    has_password = "password" in kwargs
+    raw_password = kwargs.pop("password", None)
 
     # Replace "raw_path" with "path" and "query".
     if "raw_path" in kwargs:
@@ -265,21 +298,7 @@ def urlparse(url: str = "", **kwargs: str | None) -> ParseResult:
 
     for key, value in kwargs.items():
         if value is not None:
-            if len(value) > MAX_URL_LENGTH:
-                raise InvalidURL(f"URL component '{key}' too long")
-
-            # If a component includes any ASCII control characters including \t, \r, \n,
-            # then treat it as invalid.
-            if any(char.isascii() and not char.isprintable() for char in value):
-                char = next(
-                    char for char in value if char.isascii() and not char.isprintable()
-                )
-                idx = value.find(char)
-                error = (
-                    f"Invalid non-printable ASCII character in URL {key} component, "
-                    f"{char!r} at position {idx}."
-                )
-                raise InvalidURL(error)
+            _validate_component_text(key, value)
 
             # Ensure that keyword arguments match as a valid regex.
             if not COMPONENT_REGEX[key].fullmatch(value):
@@ -309,6 +328,32 @@ def urlparse(url: str = "", **kwargs: str | None) -> ParseResult:
     # * 'userinfo' and 'host' may be empty strings.
     # * 'port' may be 'None'.
     userinfo = kwargs.get("userinfo", authority_dict["userinfo"]) or ""
+    if has_username or has_password:
+        existing_user, _, existing_pass = userinfo.partition(":")
+        if has_username:
+            if raw_username is not None:
+                _validate_component_text("username", raw_username)
+                username = quote(
+                    _escape_percent_encoded(raw_username), safe=USERNAME_SAFE
+                )
+            else:
+                username = ""
+        else:
+            username = quote(existing_user, safe=USERNAME_SAFE)
+
+        if has_password:
+            if raw_password is not None:
+                _validate_component_text("password", raw_password)
+                password = quote(
+                    _escape_percent_encoded(raw_password), safe=PASSWORD_SAFE
+                )
+            else:
+                password = ""
+        else:
+            password = quote(existing_pass, safe=USERINFO_SAFE)
+
+        userinfo = f"{username}:{password}" if password else username
+        _validate_component_text("userinfo", userinfo)
     host = kwargs.get("host", authority_dict["host"]) or ""
     port = kwargs.get("port", authority_dict["port"])
 

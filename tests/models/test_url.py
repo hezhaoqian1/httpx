@@ -1,3 +1,5 @@
+import base64
+
 import pytest
 
 import httpx
@@ -861,3 +863,203 @@ def test_ipv6_url_copy_with_host(url_str, new_host):
     assert url.host == "::ffff:192.168.0.1"
     assert url.netloc == b"[::ffff:192.168.0.1]:1234"
     assert str(url) == "http://[::ffff:192.168.0.1]:1234"
+
+
+# Tests for WHATWG §4.5 serialization, RFC 3986 §4.2 join, and %XX credential escaping.
+
+
+@pytest.mark.parametrize(
+    "raw_url, expected_scheme, expected_path, expected_str",
+    [
+        ("https:/a/..//evil.com", "https", "//evil.com", "https:/.//evil.com"),
+        ("http:/a/..//evil.com", "http", "//evil.com", "http:/.//evil.com"),
+        ("https:/..//evil.com", "https", "//evil.com", "https:/.//evil.com"),
+        ("https:/.//evil.com", "https", "//evil.com", "https:/.//evil.com"),
+        ("file:///a/..//evil.com", "file", "//evil.com", "file:/.//evil.com"),
+        ("file:///..//evil.com", "file", "//evil.com", "file:/.//evil.com"),
+        ("non-spec:/a/..//path", "non-spec", "//path", "non-spec:/.//path"),
+        ("non-spec:/.//path", "non-spec", "//path", "non-spec:/.//path"),
+    ],
+)
+def test_url_hostless_double_slash_serialization_roundtrip(
+    raw_url: str, expected_scheme: str, expected_path: str, expected_str: str
+) -> None:
+    url = httpx.URL(raw_url)
+    assert url.scheme == expected_scheme
+    assert url.host == ""
+    assert url.path == expected_path
+    assert str(url) == expected_str
+    assert repr(url) == f"URL({expected_str!r})"
+
+    reparsed = httpx.URL(str(url))
+    assert reparsed == url
+    assert reparsed.host == ""
+    assert hash(reparsed) == hash(url)
+    assert url != httpx.URL(f"{expected_scheme}://evil.com")
+
+
+def test_url_kwarg_hostless_double_slash_and_authority_serialization() -> None:
+    kw_url = httpx.URL(scheme="http", path="//evil.com/a")
+    assert kw_url.host == ""
+    assert str(kw_url) == "http:/.//evil.com/a"
+    assert repr(kw_url) == "URL('http:/.//evil.com/a')"
+    assert httpx.URL(str(kw_url)) == kw_url
+    assert kw_url != httpx.URL("http://evil.com/a")
+
+    with_auth = httpx.URL("https://trusted.example/a/..//evil.com")
+    assert with_auth.host == "trusted.example"
+    assert with_auth.path == "//evil.com"
+    assert str(with_auth) == "https://trusted.example//evil.com"
+    assert httpx.URL(str(with_auth)) == with_auth
+
+
+@pytest.mark.parametrize(
+    "base, rel, expected_scheme, expected_path, expected_str",
+    [
+        ("file:///a", "/..//evil.com", "file", "//evil.com", "file:/.//evil.com"),
+        ("file:///a/b", "..//evil.com", "file", "//evil.com", "file:/.//evil.com"),
+        ("https:/a", "/..//evil.com", "https", "//evil.com", "https:/.//evil.com"),
+        ("https:/a/b", "..//evil.com", "https", "//evil.com", "https:/.//evil.com"),
+        ("non-spec:/p", "/..//path", "non-spec", "//path", "non-spec:/.//path"),
+        ("non-spec:/.//p", "../path", "non-spec", "/path", "non-spec:/path"),
+    ],
+)
+def test_url_join_hostless_dot_collapse_roundtrip(
+    base: str, rel: str, expected_scheme: str, expected_path: str, expected_str: str
+) -> None:
+    joined = httpx.URL(base).join(rel)
+    assert joined.scheme == expected_scheme
+    assert joined.host == ""
+    assert joined.path == expected_path
+    assert str(joined) == expected_str
+    assert httpx.URL(str(joined)) == joined
+    assert httpx.URL(str(joined)).host == ""
+
+
+@pytest.mark.parametrize(
+    "base, rel, expected_path",
+    [
+        ("", "./https://evil.com/steal", "./https://evil.com/steal"),
+        ("", "../https://evil.com/steal", "./https://evil.com/steal"),
+        ("foo", "./bar:baz", "./bar:baz"),
+        ("foo", "../https://evil.com/steal", "./https://evil.com/steal"),
+        ("a/", "../https://evil.com/steal", "/https://evil.com/steal"),
+        ("a/", "../foo:bar", "/foo:bar"),
+    ],
+)
+def test_url_join_prevents_colon_scheme_smuggling(
+    base: str, rel: str, expected_path: str
+) -> None:
+    joined = httpx.URL(base).join(rel)
+    assert joined.scheme == ""
+    assert joined.host == ""
+    assert joined.path == expected_path
+    assert str(joined) == expected_path
+
+    reparsed = httpx.URL(str(joined))
+    assert reparsed == joined
+    assert reparsed.scheme == ""
+    assert reparsed.host == ""
+
+    anchored = httpx.URL("https://trusted.example/dir/page").join(joined)
+    assert anchored.scheme == "https"
+    assert anchored.host == "trusted.example"
+
+
+def test_url_join_component_edges() -> None:
+    # Relative URL object with colon in first segment stays relative on join.
+    base = httpx.URL("https://trusted.example/dir/page")
+    joined_colon = base.join(httpx.URL(path="http://evil.example/steal"))
+    assert joined_colon.scheme == "https"
+    assert joined_colon.host == "trusted.example"
+    assert joined_colon.path == "/dir/http://evil.example/steal"
+
+    # Authority base with empty path, scheme target, authority target, dot edges.
+    assert str(httpx.URL("https://trusted.example").join("sub")) == (
+        "https://trusted.example/sub"
+    )
+    assert str(base.join("https://other.example/x")) == "https://other.example/x"
+    assert str(base.join("//other.example:443/x")) == "https://other.example/x"
+    assert str(httpx.URL("page").join(".")) == ""
+    assert str(httpx.URL("page").join("..")) == ""
+    assert str(httpx.URL("page").join("./")) == ""
+    assert str(httpx.URL("page").join("../")) == ""
+    assert str(httpx.URL("page").join("other")) == "other"
+    assert str(httpx.URL("https://trusted.example/").join("/.")) == (
+        "https://trusted.example/"
+    )
+    assert str(httpx.URL("https://trusted.example/").join("/..")) == (
+        "https://trusted.example/"
+    )
+
+    with pytest.raises(TypeError, match="Invalid type for url"):
+        base.join(123)  # type: ignore[arg-type]
+
+    with pytest.raises(httpx.InvalidURL, match="URL too long"):
+        httpx.URL("https://example.com/" + "a" * 40_000 + "/").join("b" * 40_000)
+
+
+def test_url_copy_with_escapes_literal_percent_hex_credentials() -> None:
+    cases = [
+        ("a%40b", "p%20w", b"a%2540b:p%2520w"),
+        ("100%25user", "100%25ok", b"100%2525user:100%2525ok"),
+        ("u%2f1%3A2", "p%ab%CD%00", b"u%252f1%253A2:p%25ab%25CD%2500"),
+        ("%%40", "%25%40", b"%%2540:%2525%2540"),
+        ("abc123@ %", "p@ss %", b"abc123%40%20%:p%40ss%20%"),
+        ("café%40x", "naïve%20%", b"caf%C3%A9%2540x:na%C3%AFve%2520%"),
+    ]
+
+    base = httpx.URL("https://example.com/v1")
+    for username, password, expected_userinfo in cases:
+        updated = base.copy_with(username=username, password=password)
+        assert updated.userinfo == expected_userinfo
+        assert updated.username == username
+        assert updated.password == password
+        assert httpx.URL(str(updated)) == updated
+
+        direct = httpx.URL(
+            "https://example.com/v1", username=username, password=password
+        )
+        assert direct == updated
+        assert direct.username == username
+        assert direct.password == password
+
+    # Updating only one sibling credential must NOT double-escape or wipe the other.
+    u1 = base.copy_with(username="a%40b", password="p%20w")
+    u2 = u1.copy_with(username="new%2Fuser")
+    assert u2.username == "new%2Fuser"
+    assert u2.password == "p%20w"
+    assert u2.userinfo == b"new%252Fuser:p%2520w"
+
+    u3 = u1.copy_with(password="new%3Apw")
+    assert u3.username == "a%40b"
+    assert u3.password == "new%3Apw"
+    assert u3.userinfo == b"a%2540b:new%253Apw"
+
+    assert u1.copy_with(username=None).userinfo == b":p%2520w"
+    assert u1.copy_with(password=None).userinfo == b"a%2540b"
+
+    # BasicAuth derived from URL userinfo preserves literal %XX sequences.
+    seen_auth: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_auth.append(request.headers["Authorization"])
+        return httpx.Response(200)
+
+    target = httpx.URL("https://auth.example/secret").copy_with(
+        username="a%40b", password="p%20w%25"
+    )
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        client.get(target)
+    expected_token = base64.b64encode(b"a%40b:p%20w%25").decode("ascii")
+    assert seen_auth == [f"Basic {expected_token}"]
+
+    # Control characters and MAX_URL_LENGTH expansion overflow remain rejected.
+    for bad_kwargs in (
+        {"username": "a%40\nb"},
+        {"password": "p%20\r\nw"},
+        {"username": "%20" * 20_000},
+        {"password": "%20" * 20_000},
+    ):
+        with pytest.raises(httpx.InvalidURL):
+            base.copy_with(**bad_kwargs)

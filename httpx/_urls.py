@@ -5,11 +5,60 @@ from urllib.parse import parse_qs, unquote, urlencode
 
 import idna
 
+from ._exceptions import InvalidURL
 from ._types import QueryParamTypes
-from ._urlparse import urlparse
+from ._urlparse import (
+    MAX_URL_LENGTH,
+    ParseResult,
+    normalize_port,
+    urlparse,
+    validate_path,
+)
 from ._utils import primitive_value_to_str
 
 __all__ = ["URL", "QueryParams"]
+
+
+def _remove_dot_segments(path: str) -> str:
+    """
+    Remove '.' and '..' segments from a URL path per RFC 3986 Section 5.2.4.
+    """
+    if "." not in path:
+        return path
+
+    output: list[str] = []
+    i = 0
+    n = len(path)
+    while i < n:
+        if path.startswith("../", i):
+            i += 3
+        elif path.startswith("./", i):
+            i += 2
+        elif path.startswith("/./", i):
+            i += 2
+        elif path[i:] == "/.":
+            output.append("/")
+            break
+        elif path.startswith("/../", i):
+            i += 3
+            if output:
+                output.pop()
+        elif path[i:] == "/..":
+            if output:
+                output.pop()
+            output.append("/")
+            break
+        elif path[i:] in (".", ".."):
+            break
+        else:
+            next_slash = path.find("/", i + 1)
+            if next_slash == -1:
+                output.append(path[i:])
+                break
+            output.append(path[i:next_slash])
+            i = next_slash
+
+    return "".join(output)
 
 
 class URL:
@@ -361,9 +410,87 @@ class URL:
         url = url.join("/new/path")
         assert url == "https://www.example.com/new/path"
         """
-        from urllib.parse import urljoin
+        if isinstance(url, str):
+            ref = urlparse(url)
+        elif isinstance(url, URL):
+            ref = url._uri_reference
+        else:
+            raise TypeError(
+                "Invalid type for url.  Expected str or httpx.URL,"
+                f" got {type(url)}: {url!r}"
+            )
+        base_ref = self._uri_reference
 
-        return URL(urljoin(str(self), str(URL(url))))
+        # RFC 3986 Section 5.2.2 reference resolution directly on ParseResult
+        # components to prevent authority/scheme smuggling via string round-trips.
+        if ref.scheme:
+            scheme = ref.scheme
+            userinfo = ref.userinfo
+            host = ref.host
+            port = ref.port
+            raw_path = ref.path
+            path = _remove_dot_segments(raw_path)
+            query = ref.query
+        elif ref.userinfo or ref.host or ref.port is not None:
+            scheme = base_ref.scheme
+            userinfo = ref.userinfo
+            host = ref.host
+            port = normalize_port(ref.port, scheme)
+            raw_path = ref.path
+            path = _remove_dot_segments(raw_path)
+            query = ref.query
+        else:
+            scheme = base_ref.scheme
+            userinfo = base_ref.userinfo
+            host = base_ref.host
+            port = base_ref.port
+            if ref.path == "":
+                raw_path = base_ref.path
+                path = base_ref.path
+                query = ref.query if ref.query is not None else base_ref.query
+            else:
+                if ref.path.startswith("/"):
+                    raw_path = ref.path
+                else:
+                    if base_ref.path == "" and (
+                        base_ref.userinfo or base_ref.host or base_ref.port is not None
+                    ):
+                        raw_path = "/" + ref.path
+                    elif "/" in base_ref.path:
+                        raw_path = base_ref.path.rsplit("/", 1)[0] + "/" + ref.path
+                    else:
+                        raw_path = ref.path
+                path = _remove_dot_segments(raw_path)
+                query = ref.query
+
+        has_scheme = bool(scheme)
+        has_authority = bool(userinfo or host or port is not None)
+        validate_path(path, has_scheme=has_scheme, has_authority=has_authority)
+        if (
+            not has_scheme
+            and not has_authority
+            and ":" in path.partition("/")[0]
+            and ":" not in raw_path.partition("/")[0]
+        ):
+            # RFC 3986 §4.2: a relative-path reference whose first segment
+            # contains ':' must be preceded by './' to avoid scheme smuggling.
+            path = "./" + path
+
+        parsed = ParseResult(
+            scheme,
+            userinfo,
+            host,
+            port,
+            path,
+            query,
+            ref.fragment,
+        )
+        if len(str(parsed)) > MAX_URL_LENGTH:
+            raise InvalidURL("URL too long")
+
+        result = URL.__new__(URL)
+        result._uri_reference = parsed
+        return result
 
     def __hash__(self) -> int:
         return hash(str(self))
@@ -377,13 +504,14 @@ class URL:
     def __repr__(self) -> str:
         scheme, userinfo, host, port, path, query, fragment = self._uri_reference
 
-        if ":" in userinfo:
-            # Mask any password component.
-            userinfo = f"{userinfo.split(':')[0]}:[secure]"
+        if ":" not in userinfo:
+            return f"{self.__class__.__name__}({str(self._uri_reference)!r})"
 
+        # Mask any password component.
+        userinfo = f"{userinfo.split(':', 1)[0]}:[secure]"
         authority = "".join(
             [
-                f"{userinfo}@" if userinfo else "",
+                f"{userinfo}@",
                 f"[{host}]" if ":" in host else host,
                 f":{port}" if port is not None else "",
             ]
@@ -391,7 +519,7 @@ class URL:
         url = "".join(
             [
                 f"{self.scheme}:" if scheme else "",
-                f"//{authority}" if authority else "",
+                f"//{authority}",
                 path,
                 f"?{query}" if query is not None else "",
                 f"#{fragment}" if fragment is not None else "",

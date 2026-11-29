@@ -29,6 +29,23 @@ def _skip_leading_empty_chunks(body: typing.Iterable[_T]) -> typing.Iterable[_T]
     return []
 
 
+def _parse_wsgi_status(status: object) -> int:
+    if not isinstance(status, str):
+        raise RuntimeError(
+            "WSGI application passed a non-str 'status' to 'start_response'."
+        )
+    parts = status.split()
+    if (
+        not parts
+        or len(parts[0]) != 3
+        or not parts[0].isascii()
+        or not parts[0].isdigit()
+        or parts[0][0] == "0"
+    ):
+        raise ValueError(f"Invalid WSGI status line: {status!r}")
+    return int(parts[0])
+
+
 class WSGIByteStream(SyncByteStream):
     def __init__(
         self,
@@ -168,10 +185,11 @@ class WSGITransport(BaseTransport):
                     value = f"{environ[key]}{separator}{value}"
             environ[key] = value
 
-        seen_status = None
-        seen_response_headers = None
-        seen_exc_info = None
+        seen_status: str | None = None
+        seen_response_headers: list[tuple[str, str]] | None = None
+        seen_exc_info: OptExcInfo | None = None
         written_chunks: collections.deque[bytes] = collections.deque()
+        start_response_called = False
         headers_sent = False
 
         def write(data: bytes) -> None:
@@ -186,11 +204,19 @@ class WSGITransport(BaseTransport):
             exc_info: OptExcInfo | None = None,
         ) -> typing.Callable[[bytes], typing.Any]:
             nonlocal seen_status, seen_response_headers, seen_exc_info
-            if headers_sent and exc_info and exc_info[1] is not None:
-                raise exc_info[1].with_traceback(exc_info[2])
+            nonlocal start_response_called
+            if exc_info is not None and exc_info[1] is not None:
+                if headers_sent:
+                    raise exc_info[1].with_traceback(exc_info[2])
+            elif start_response_called:
+                raise RuntimeError(
+                    "WSGI application called 'start_response' more than once"
+                    " without 'exc_info'."
+                )
             seen_status = status
             seen_response_headers = response_headers
             seen_exc_info = exc_info
+            start_response_called = True
             return write
 
         try:
@@ -206,12 +232,23 @@ class WSGITransport(BaseTransport):
             return Response(500)
 
         try:
-            assert seen_status is not None
-            assert seen_response_headers is not None
-            if seen_exc_info and seen_exc_info[0] and self.raise_app_exceptions:
-                raise seen_exc_info[1]
+            if not start_response_called:
+                raise RuntimeError(
+                    "WSGI application returned without calling 'start_response'."
+                )
+            if (
+                seen_exc_info
+                and seen_exc_info[1] is not None
+                and self.raise_app_exceptions
+            ):
+                raise seen_exc_info[1].with_traceback(seen_exc_info[2])
 
-            status_code = int(seen_status.split()[0])
+            status_code = _parse_wsgi_status(seen_status)
+            if seen_response_headers is None:
+                raise RuntimeError(
+                    "WSGI application passed invalid 'response_headers' to"
+                    " 'start_response'."
+                )
             headers = [
                 (key.encode("latin-1"), value.encode("latin-1"))
                 for key, value in seen_response_headers
@@ -223,6 +260,8 @@ class WSGITransport(BaseTransport):
 
             headers_sent = True
             return Response(status_code, headers=headers, stream=stream)
-        except BaseException:
+        except BaseException as exc:
             stream.close()
+            if isinstance(exc, Exception) and not self.raise_app_exceptions:
+                return Response(500)
             raise

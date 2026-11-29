@@ -156,7 +156,7 @@ def _close_request_stream_on_error(stream: SyncByteStream) -> None:
             and inspect.getgeneratorstate(stream._stream) == inspect.GEN_SUSPENDED
         ):
             stream.close()
-    elif not isinstance(stream, (ByteStream, UnattachedStream)):
+    elif type(stream) not in (ByteStream, UnattachedStream):
         stream.close()
 
 
@@ -168,7 +168,7 @@ async def _aclose_request_stream_on_error(stream: AsyncByteStream) -> None:
         ):
             with _shield_cancellation():
                 await stream.aclose()
-    elif not isinstance(stream, (ByteStream, UnattachedStream)):
+    elif type(stream) not in (ByteStream, UnattachedStream):
         with _shield_cancellation():
             await stream.aclose()
 

@@ -1,7 +1,7 @@
 # HTTPX Hardening Lab — Executive Overview & Hourly Brief
 
-- **Updated**: `2026-11-29 22:09 +08:00` | **Branch**: `ai-lab/httpx-hardening` (base `encode/httpx@e347fb5`, HTTPX `0.29.0`; fork remote `github` pending local GCM re-auth for commits #31–#101)
-- **Quality Gate**: Every commit passes `ruff format --diff`, `ruff check`, `mypy --strict` (**0 bare `# type: ignore`** in `httpx/`), single-process `pytest` + **100% coverage** on modified/lab lines, AND explicit read-only reviewer `VERDICT: APPROVE`.
+- **Updated**: `2026-11-30 00:25 +08:00` | **Branch**: `ai-lab/httpx-hardening` (base `encode/httpx@e347fb5`, HTTPX `0.29.0`; **110 commits** total; fork remote `github` pending local GCM re-auth for commits #31–#111 and standalone branches #4–#10)
+- **Quality Gate**: Every commit passes `ruff format --diff`, `ruff check`, `mypy --strict` (**5 typed / 0 bare `# type: ignore`** in `httpx/`), single-process `pytest` + **100% stmt+branch coverage** on modified/lab lines, AND explicit independent read-only reviewer `VERDICT: APPROVE`.
 
 > ## Executive Summary (Relative to Upstream `encode/httpx@e347fb5`)
 > - **Protocol Security & Reliability Hardening (`PR-1..PR-8`, `PR-12..PR-14`)**: Eliminated P0/P1 vulnerabilities across `DigestAuth` (cross-origin leak/redirect hijack/injection/poisoning), `MultipartStream` (body-level MIME CRLF & boundary smuggling), cross-origin/upgrade `Proxy-Authorization` & `301/302/303 -> GET` body-metadata leaks, cookie origin/prefix/IP/redirect isolation (`_StrictCookiePolicy`, top-level `_api`/CLI scoping), direct+proxy port `>65535` wraparound (`ConnectError` 5-way parity), IPv6/IDNA/authority parsing & `NO_PROXY`/CIDR/`all://**` spoofing, URL password log scrubbing, Sync/Async stream/mount/ASGI/WSGI/upload-generator/pipe leaks (bounded cancellation shielding + 6,000-req loopback soak), RFC 8288 quote/bracket-aware `Link` parsing, and `gzip`/`deflate`/`zstd`/`brotli` integrity.
@@ -13,17 +13,24 @@
 > - **Static Typing & Complexity (`PR-11`)**: Eliminated 5 of 10 `# type: ignore`s (**0 bare ignores** in `httpx/`), fixed CLI empty-`cookies` `DeprecationWarning` (`tests/test_main.py` 10/10 green), slashed `urlparse` cyclomatic complexity **`50 → 16 (-68%)`**.
 > - **Decoder Exception-Swallowing Audit — Final Conclusion (CLOSED, 0 Remaining Paths)**: Exhaustive audit of `httpx/_decoders.py`, `httpx/_models.py`, and all 155 `except`/`errors=` sites across `httpx/` plus adversarial live probes (1-byte same/next-chunk trailing `0x00`/`0x06`/`0xff`, multi-member truncation, corrupt CRC/ISIZE/Adler-32/xxhash, Zstd skippable+garbage, split-chunk BOM-less UTF-16/32, non-text/disallowed codecs) confirmed **all discovered swallowing/silent-degradation paths are fixed and closed** across PR-15A (`86bba3a`), PR-15B (`131339b`), and PR-17B (`5e39b75`); every corrupt/truncated stream raises `DecodingError`/`LookupError` and closes the underlying stream deterministically.
 > - **Ready to Submit Upstream Right Now**:
->   - **3 standalone, zero-conflict `encode/httpx` PR branches pushed to `github` fork**: `upstream/harden-digest-auth` (`7d2405a`), `upstream/harden-multipart-headers` (`c9a1e27`), `upstream/harden-redirect-and-url-parsing` (`a06eb70`).
+>   - **10 standalone `encode/httpx` PR branches cut cleanly from `origin/master@e347fb5`** (3 already pushed to `github` fork + 7 locally verified & ready to push once GCM re-auth completes): see Section 1 below and [UPSTREAM_CANDIDATES.md](file:///D:/oss-labs/httpx/UPSTREAM_CANDIDATES.md).
 >   - **Full upstream candidate catalogue + `encode/httpcore` unified patch (`D3`) & `agronholm/anyio` proposal (`D2`)**: documented with reproducers, risk matrices, and benchmarks in [UPSTREAM_CANDIDATES.md](file:///D:/oss-labs/httpx/UPSTREAM_CANDIDATES.md).
 
-## 1. Standalone Upstream PR Branches Pushed to `github` Fork (Ready for `encode/httpx` PRs)
-All 3 branches are cut directly from latest upstream `origin/master` (`e347fb5`), have **zero file overlap** with each other, contain zero lab docs, passed `ruff`, `mypy`, 100% modified-line coverage, full upstream offline pytest, and `reviewer-agent` `VERDICT: APPROVE` (pushed strictly to `github` remote, never `origin`):
+## 1. Standalone Upstream PR Branches Cut on `origin/master@e347fb5` (Ready for `encode/httpx` PRs)
+All **10** branches are cut directly from latest upstream `origin/master` (`e347fb5`), contain zero lab docs, passed `ruff`, `mypy --strict`, 100% modified-line coverage, upstream offline pytest, and independent read-only reviewer `VERDICT: APPROVE` (never pushed to `origin`):
 
-| Branch (`github`) | Commit | Scope | Upstream Offline Pytest |
-|---|---|---|---|
-| `upstream/harden-digest-auth` | `7d2405a` | `httpx/_auth.py` (`310/310 = 100%`), `httpx/_utils.py`, `tests/client/test_auth.py` | **1,425 passed** |
-| `upstream/harden-multipart-headers` | `c9a1e27` | `httpx/_multipart.py`, `tests/test_multipart.py` | **1,421 passed** |
-| `upstream/harden-redirect-and-url-parsing` | `a06eb70` | `httpx/_client.py`, `httpx/_urlparse.py` (`216/216 = 100%`), `httpx/_urls.py`, `tests/client/test_redirects.py`, `tests/models/test_url.py` | **1,435 passed** |
+| # | Branch | Commit | Scope | Upstream Offline Pytest | Push Status (`github`) |
+|---:|---|---|---|---|---|
+| 1 | `upstream/harden-digest-auth` | `7d2405a` | `httpx/_auth.py` (`310/310 = 100%`), `httpx/_utils.py`, `tests/client/test_auth.py` | **1,425 passed** | Pushed |
+| 2 | `upstream/harden-multipart-headers` | `c9a1e27` | `httpx/_multipart.py`, `tests/test_multipart.py` | **1,421 passed** | Pushed |
+| 3 | `upstream/harden-redirect-and-url-parsing` | `a06eb70` | `httpx/_client.py`, `httpx/_urlparse.py` (`216/216 = 100%`), `httpx/_urls.py`, `tests/client/test_redirects.py`, `tests/models/test_url.py` | **1,435 passed** | Pushed |
+| 4 | `upstream/fix-mtls-cert-and-ssl-verify` | `5f6f2e1` | `httpx/_config.py`, `tests/test_config.py` | **1,412 passed** | Local ready |
+| 5 | `upstream/fix-exception-pickling` | `1e68daa` | `httpx/_exceptions.py`, `tests/test_exceptions.py` | **1,613 passed** | Local ready |
+| 6 | `upstream/fix-wsgi-write-and-protocol` | `a408f9e` | `httpx/_transports/wsgi.py`, `tests/test_wsgi.py` | **1,424 passed** | Local ready |
+| 7 | `upstream/fix-asgi-protocol-validation` | `f179956` | `httpx/_transports/asgi.py`, `tests/test_asgi.py` | **1,417 passed** | Local ready |
+| 8 | `upstream/fix-custom-bytestream-cleanup` | `07dfd95` | `httpx/_content.py`, `tests/test_content.py` | **1,412 passed** | Local ready |
+| 9 | `upstream/fix-cli-query-and-no-verify` | `cbeb1d9` | `httpx/_main.py`, `tests/test_main.py` | **1,410 passed** | Local ready |
+| 10 | `upstream/fix-cookies-delete-clear-idempotency` | `c8363ee` | `httpx/_models.py`, `tests/models/test_cookies.py` | **1,411 passed** | Local ready |
 
 ## 2. Formal 5-Round `httpcore` O(1) `AsyncConnectionPool` Prototype Proof (`proto_httpcore_pool.py --rounds 5 --profile`)
 Rotating paired same-process rounds against `127.0.0.1:0` `h11` loopback (`httpcore 1.0.9`, `aiohttp 3.14.5`, `trust_env=False`, zero edits to `venv/` or `httpx/`):
@@ -167,7 +174,26 @@ Local `trustme` TLS 1.3 (`OpenSSL 3.5.7`, ALPN `h2, http/1.1`, `127.0.0.1:0`, al
       pass
   ```
 - **Adversarial Verification**: Live probes across `Deflate`/`GZip`/`Brotli`/`Zstd`/`MultiDecoder`/`TextDecoder`/`Response.read()` (same-chunk & next-chunk 1-byte trailing `0x00`/`0x06`/`0xff`, multi-member truncation, corrupt CRC32/ISIZE/Adler-32/xxhash, Zstd skippable+garbage, split-chunk BOM-less UTF-16/32) confirmed every error raises `DecodingError`/`LookupError` and closes underlying streams deterministically (`2,577 passed, 0 failed, 1 skipped`).
-- **Status**: Working tree clean at `10099c9` (**`3,371 passed, 0 failed, 1 skipped`**, all 19 `httpx/` modules audited with 0 remaining high-value P0/P1/P2 gaps); awaiting next user track or local Windows GCM re-auth to fast-forward push commits `#31–#93` to `github` fork.
+- **Status**: Working tree clean at `2d70fc3` (**`3,524 passed, 0 failed, 1 skipped`**, `5` typed / `0` bare `# type: ignore`s in `httpx/`); awaiting next user track or local Windows GCM re-auth to fast-forward push commits `#31–#111` and standalone branches `#4–#10` to `github` fork.
+
+## 5B. Wave 10, PR-34 & Wave 11 Red-Team Audit Remediation (Commits #94–#110)
+- **Wave 10 (`PR-33A..F` — Cross-Module P1s & Perf Micro-Regression Elimination)**:
+  - `1939749` (**PR-33A**, `_client.py`): populated `response.elapsed` on already-closed transport responses (`MockTransport` / `WSGITransport(raise_app_exceptions=False)` 500s).
+  - `8fe81b8` (**PR-33B**, `_models.py`): excluded `_cookies` in `Response.__getstate__()` fixing `RLock` pickle crashes after `.cookies` access.
+  - `eda28d0` (**PR-33C**, `_client.py`): eager `_validate_transport_and_mounts()` before allocating transports/proxies (zero leaked transports on polarity/type `TypeError`).
+  - `fcf785f` (**PR-33F / PERF-11**, `_models.py`), `042eae0` (**PR-33E / PERF-10**, `_urls.py`), `0bfda5e` (**PR-33D / PERF-9**, `_multipart.py`): eliminated remaining microbenchmark regressions (`27/28` core microbenchmarks faster than `e347fb5`; `MultipartStream` `2.51×`, `QueryParams` `2.90×–4.20×`, `Headers.__setitem__` `-30.6%`, `_multipart.py` `429/429 + 232/232 = 100%`).
+- **PR-34 (`4a42fa9` & `946373f`)**:
+  - `4a42fa9` (**PR-34A**, `_main.py`): fixed CLI wiping URL query strings when `-p` omitted & no-op `--no-verify` (`_main.py` `222/222 + 48/48 = 100%`).
+  - `946373f` (**PR-34B**, `_auth.py`): guarded `DigestAuth` cached challenge / `nonce_count` updates with a tiny in-memory `threading.Lock` (never held across `yield`/I/O).
+- **Wave 11 (`PR-35A..I` — Fresh 4-Category Red-Team Audit Remediation, 9/9 Findings Closed)**:
+  - `626a672` (**PR-35A**, `_models.py`): blocked trailing-dot TLD & ccSLD (`co.uk`, `com.au`, `co.uk.`) supercookies in `set_ok_domain`+`return_ok_domain` and plain-HTTP eviction/overwriting/parent-path shadowing of non-expired `Secure`/`__Secure-`/`__Host-` cookies.
+  - `22fc17d` (**PR-35F**, `_transports/wsgi.py`): eager `isinstance(request.stream, SyncByteStream)` guard at top of `WSGITransport.handle_request()` (1:1 parity with `ASGITransport`/`HTTPTransport`).
+  - `c1500a6` (**PR-35C**, `_urlparse.py`, `_urls.py`): WHATWG §4.5 `/.` serialization in `ParseResult.__str__()` preventing hostless `//` authority smuggling + RFC 3986 §4.2 `./` prefix in `URL.join()` preventing colon scheme smuggling (563/563 `test_whatwg.py` green).
+  - `47fa537` (**PR-35H**, `_urlparse.py`): escaped literal `%XX` triplets in `_merge_userinfo_credentials()` for lossless `username=`/`password=` & `BasicAuth` round-tripping while preserving WHATWG lone `%`.
+  - `80b47e8` (**PR-35G**, `_transports/_asyncio_backend.py`): rejected negative durations in `_AsyncIONetworkBackend.sleep()` with `ValueError` matching `AnyIOBackend`/`TrioBackend`.
+  - `b7d4bc5` (**PR-35E**, `_models.py`) & `7a25357` (**PR-35I**, `_transports/default.py`): switched `isinstance(..., ByteStream)` to exact base-class checks in `Request.aread()` and `_[a]close_request_stream_on_error()` so `ByteStream` subclasses get deterministic sync/shielded-async cleanup.
+  - `2482f53` (**PR-35D**, `_transports/asgi.py`): closed & detached (`UnattachedStream()`) unconsumed custom streams on non-retry skip-receive while preserving `MultipartStream`, `_DualIteratorByteStream`, and non-`POST` `301` / `307` / `308` / `401` / `407` replay (`asgi.py` `144/144 + 54/54 = 100%`).
+  - `2d70fc3` (**PR-35B**, `_client.py`): closed abandoned request streams across `POST -> GET` redirects, auth retries (with post-redirect `request` sync), and post-transport hook/redirect/`read`/`aread`/cancellation errors with isolated non-masking cleanup (**`3,524 passed, 1 skipped`**).
 
 ## 6. Cumulative Upstream vs Hardened Benchmark Verification (`encode/httpx@e347fb5 -> 10099c9`)
 Verified via isolated `git archive` checkouts with in-process `httpx.__file__` assertion, `PYTHONPATH` + `cwd` isolation, 5 rounds + 1 warmup (`Python 3.12.14`, quiet CPU):

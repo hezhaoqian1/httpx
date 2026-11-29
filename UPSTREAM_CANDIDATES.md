@@ -23,6 +23,25 @@ All candidates are **ordered strictly by severity** (`CRITICAL` → `HIGH` → `
 | D4 | **HIGH** | Perf + HoL (`encode/httpcore`) | HTTP/2 O(N²) upload slicing fix (`11.9x` faster 4 MiB POST), `_read_lock` FIFO HoL fix (`-80%` tail), empty-write storm (`99.2%`), `SETTINGS` window/frame tuning & mux coalescing | *(Verified Prototype)* | `httpcore/_async/http2.py`, `httpcore/_sync/http2.py`, `httpcore/_synchronization.py` | Verified (Paired Loopback) | Downstream Proposal |
 | D5 | **HIGH** | Perf (`python-hyper/h2`, `hyperframe`) | Eliminate eager `repr(frame)` in `H2Connection._receive_frame` (`connection.py:1543`) & O(N) `binascii.hexlify` in `_raw_data_repr` (`frame.py:913-919`) (`-12.0%` to `-13.9%` H2 stream) | `h2_lazy_trace_logging.patch`, `hyperframe_bounded_dataframe_repr.patch` | `h2/connection.py`, `hyperframe/frame.py` | 100.0% (`test_h2_and_hyperframe_patches.py`) | Downstream Proposal + Patches |
 
+## Standalone `origin/master@e347fb5` PR Branches Ready for Upstream Submission (10 Branches)
+
+All 10 branches below are cut directly on `encode/httpx@e347fb5` with zero lab docs, 100% modified-line coverage, `ruff` + `mypy --strict` green, upstream offline pytest green, and independent read-only `VERDICT: APPROVE`:
+
+| # | Branch | Commit | Scope | Upstream Pytest | `github` Fork Status |
+|---:|---|---|---|---|---|
+| 1 | `upstream/harden-digest-auth` | `7d2405a` | `httpx/_auth.py`, `httpx/_utils.py`, `tests/client/test_auth.py` | 1,425 passed | Pushed |
+| 2 | `upstream/harden-multipart-headers` | `c9a1e27` | `httpx/_multipart.py`, `tests/test_multipart.py` | 1,421 passed | Pushed |
+| 3 | `upstream/harden-redirect-and-url-parsing` | `a06eb70` | `httpx/_client.py`, `httpx/_urlparse.py`, `httpx/_urls.py`, `tests/client/test_redirects.py`, `tests/models/test_url.py` | 1,435 passed | Pushed |
+| 4 | `upstream/fix-mtls-cert-and-ssl-verify` | `5f6f2e1` | `httpx/_config.py`, `tests/test_config.py` | 1,412 passed | Local (pending GCM auth) |
+| 5 | `upstream/fix-exception-pickling` | `1e68daa` | `httpx/_exceptions.py`, `tests/test_exceptions.py` | 1,613 passed | Local (pending GCM auth) |
+| 6 | `upstream/fix-wsgi-write-and-protocol` | `a408f9e` | `httpx/_transports/wsgi.py`, `tests/test_wsgi.py` | 1,424 passed | Local (pending GCM auth) |
+| 7 | `upstream/fix-asgi-protocol-validation` | `f179956` | `httpx/_transports/asgi.py`, `tests/test_asgi.py` | 1,417 passed | Local (pending GCM auth) |
+| 8 | `upstream/fix-custom-bytestream-cleanup` | `07dfd95` | `httpx/_content.py`, `tests/test_content.py` | 1,412 passed | Local (pending GCM auth) |
+| 9 | `upstream/fix-cli-query-and-no-verify` | `cbeb1d9` | `httpx/_main.py`, `tests/test_main.py` | 1,410 passed | Local (pending GCM auth) |
+| 10 | `upstream/fix-cookies-delete-clear-idempotency` | `c8363ee` | `httpx/_models.py`, `tests/models/test_cookies.py` | 1,411 passed | Local (pending GCM auth) |
+
+*(Additional high-value Wave 10/11 candidates verified on `ai-lab/httpx-hardening` ready to split into standalone `upstream/*` branches on demand: PR-35A cookie supercookie & Secure eviction `626a672`, PR-35B/D/E/I request stream cleanup `2d70fc3`/`2482f53`/`b7d4bc5`/`7a25357`, PR-35C/H URL smuggling & credential escaping `c1500a6`/`47fa537`, PR-35F WSGI stream polarity `22fc17d`, PR-33A/B/C elapsed/pickle/mount validation `1939749`/`8fe81b8`/`eda28d0`, PR-34B `DigestAuth` thread safety `946373f`.)*
+
 ---
 
 ## 1. [CRITICAL · Security] Harden `DigestAuth` Against Cross-Origin Leaks, Redirect Hijacking, Header Injection & State Poisoning

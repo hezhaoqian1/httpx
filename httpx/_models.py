@@ -2805,7 +2805,7 @@ class Cookies(typing.MutableMapping[str, str]):
         in order to specify exactly which cookie to retrieve.
         """
         normalized_domain = None if domain is None else _normalize_cookie_domain(domain)
-        value = None
+        value: str | None = None
         for cookie in self.jar:
             if cookie.name == name:
                 if normalized_domain is None or cookie.domain == normalized_domain:
@@ -2813,7 +2813,7 @@ class Cookies(typing.MutableMapping[str, str]):
                         if value is not None:
                             message = f"Multiple cookies exist with name={name}"
                             raise CookieConflict(message)
-                        value = cookie.value
+                        value = "" if cookie.value is None else cookie.value
 
         if value is None:
             return default

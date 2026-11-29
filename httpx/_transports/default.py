@@ -315,7 +315,10 @@ class HTTPTransport(BaseTransport):
         self,
         request: Request,
     ) -> Response:
-        assert isinstance(request.stream, SyncByteStream)
+        if not isinstance(request.stream, SyncByteStream):
+            raise RuntimeError(
+                "Attempted to send an async request with an HTTPTransport instance."
+            )
 
         try:
             if (
@@ -519,7 +522,10 @@ class AsyncHTTPTransport(AsyncBaseTransport):
         self,
         request: Request,
     ) -> Response:
-        assert isinstance(request.stream, AsyncByteStream)
+        if not isinstance(request.stream, AsyncByteStream):
+            raise RuntimeError(
+                "Attempted to send a sync request with an AsyncHTTPTransport instance."
+            )
 
         try:
             if (

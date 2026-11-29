@@ -1,4 +1,6 @@
+import math
 import ssl
+import sys
 import typing
 from pathlib import Path
 
@@ -182,3 +184,70 @@ def test_proxy_with_auth_from_url():
 def test_invalid_proxy_scheme():
     with pytest.raises(ValueError):
         httpx.Proxy("invalid://example.com")
+
+
+@pytest.mark.parametrize(
+    "bad_retries",
+    [
+        float("nan"),
+        math.inf,
+        -math.inf,
+        1.5,
+        0.0,
+        True,
+        False,
+        "1",
+        None,
+    ],
+)
+def test_http_transport_rejects_non_int_retries(bad_retries: typing.Any) -> None:
+    with pytest.raises(TypeError, match="retries"):
+        httpx.HTTPTransport(retries=bad_retries, trust_env=False)
+    with pytest.raises(TypeError, match="retries"):
+        httpx.AsyncHTTPTransport(retries=bad_retries, trust_env=False)
+
+
+@pytest.mark.parametrize("bad_retries", [-1, -10])
+def test_http_transport_rejects_negative_retries(bad_retries: int) -> None:
+    with pytest.raises(ValueError, match="non-negative"):
+        httpx.HTTPTransport(retries=bad_retries, trust_env=False)
+    with pytest.raises(ValueError, match="non-negative"):
+        httpx.AsyncHTTPTransport(retries=bad_retries, trust_env=False)
+
+
+def test_http_transport_retries_validates_before_httpcore_and_ssl(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(httpx._transports.default, "create_ssl_context", pytest.fail)
+    monkeypatch.delitem(sys.modules, "httpcore", raising=False)
+
+    with pytest.raises(TypeError, match="retries"):
+        httpx.HTTPTransport(
+            proxy="http://127.0.0.1:8080",
+            retries=typing.cast(int, float("nan")),
+            trust_env=False,
+        )
+    assert "httpcore" not in sys.modules
+
+    with pytest.raises(ValueError, match="non-negative"):
+        httpx.AsyncHTTPTransport(
+            proxy="socks5://127.0.0.1:1080",
+            retries=-1,
+            trust_env=False,
+        )
+    assert "httpcore" not in sys.modules
+
+
+@pytest.mark.anyio
+async def test_http_transport_accepts_valid_non_negative_int_retries() -> None:
+    import httpcore
+
+    for valid in (0, 1, 3):
+        with httpx.HTTPTransport(retries=valid, trust_env=False) as sync_transport:
+            assert isinstance(sync_transport._pool, httpcore.ConnectionPool)
+            assert sync_transport._pool._retries == valid
+        async with httpx.AsyncHTTPTransport(
+            retries=valid, trust_env=False
+        ) as async_transport:
+            assert isinstance(async_transport._pool, httpcore.AsyncConnectionPool)
+            assert async_transport._pool._retries == valid

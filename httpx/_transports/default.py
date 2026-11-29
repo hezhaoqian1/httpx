@@ -132,6 +132,16 @@ class ResponseStream(SyncByteStream):
             self._httpcore_stream.close()
 
 
+def _validate_retries(retries: int) -> int:
+    if isinstance(retries, bool) or not isinstance(retries, int):
+        raise TypeError(
+            f"Invalid type for 'retries'. Expected int, got {type(retries).__name__}."
+        )
+    if retries < 0:
+        raise ValueError("'retries' must be non-negative.")
+    return retries
+
+
 class HTTPTransport(BaseTransport):
     def __init__(
         self,
@@ -147,6 +157,8 @@ class HTTPTransport(BaseTransport):
         retries: int = 0,
         socket_options: typing.Iterable[SOCKET_OPTION] | None = None,
     ) -> None:
+        retries = _validate_retries(retries)
+
         import httpcore
 
         proxy = Proxy(url=proxy) if isinstance(proxy, (str, URL)) else proxy
@@ -291,6 +303,8 @@ class AsyncHTTPTransport(AsyncBaseTransport):
         retries: int = 0,
         socket_options: typing.Iterable[SOCKET_OPTION] | None = None,
     ) -> None:
+        retries = _validate_retries(retries)
+
         import httpcore
 
         proxy = Proxy(url=proxy) if isinstance(proxy, (str, URL)) else proxy

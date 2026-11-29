@@ -496,14 +496,16 @@ class URL:
             userinfo = ref.userinfo
             host = ref.host
             port = ref.port
-            path = _remove_dot_segments(ref.path)
+            raw_path = ref.path
+            path = _remove_dot_segments(raw_path)
             query = ref.query
         elif ref.userinfo or ref.host or ref.port is not None:
             scheme = base_ref.scheme
             userinfo = ref.userinfo
             host = ref.host
             port = normalize_port(ref.port, scheme)
-            path = _remove_dot_segments(ref.path)
+            raw_path = ref.path
+            path = _remove_dot_segments(raw_path)
             query = ref.query
         else:
             scheme = base_ref.scheme
@@ -511,25 +513,36 @@ class URL:
             host = base_ref.host
             port = base_ref.port
             if ref.path == "":
+                raw_path = base_ref.path
                 path = base_ref.path
                 query = ref.query if ref.query is not None else base_ref.query
             else:
                 if ref.path.startswith("/"):
-                    path = _remove_dot_segments(ref.path)
+                    raw_path = ref.path
                 else:
                     if base_ref.path == "" and (
                         base_ref.userinfo or base_ref.host or base_ref.port is not None
                     ):
-                        merged_path = "/" + ref.path
+                        raw_path = "/" + ref.path
                     elif "/" in base_ref.path:
-                        merged_path = base_ref.path.rsplit("/", 1)[0] + "/" + ref.path
+                        raw_path = base_ref.path.rsplit("/", 1)[0] + "/" + ref.path
                     else:
-                        merged_path = ref.path
-                    path = _remove_dot_segments(merged_path)
+                        raw_path = ref.path
+                path = _remove_dot_segments(raw_path)
                 query = ref.query
 
+        has_scheme = bool(scheme)
         has_authority = bool(userinfo or host or port is not None)
-        validate_path(path, has_scheme=bool(scheme), has_authority=has_authority)
+        validate_path(path, has_scheme=has_scheme, has_authority=has_authority)
+        if (
+            not has_scheme
+            and not has_authority
+            and ":" in path.partition("/")[0]
+            and ":" not in raw_path.partition("/")[0]
+        ):
+            # RFC 3986 §4.2: a relative-path reference whose first segment
+            # contains ':' must be preceded by './' to avoid scheme smuggling.
+            path = "./" + path
 
         parsed = _check_url_length(
             _tuple_new(

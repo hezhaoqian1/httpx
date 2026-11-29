@@ -251,6 +251,11 @@ class Proxy:
         if url.scheme not in ("http", "https", "socks5", "socks5h"):
             raise ValueError(f"Unknown scheme for proxy URL {url!r}")
 
+        if not url.raw_host:
+            raise ValueError(
+                f"Missing host for proxy URL {url.copy_with(userinfo=None)!r}"
+            )
+
         if auth is not None and (not isinstance(auth, tuple) or len(auth) != 2):
             raise ValueError("Proxy auth must be a 2-tuple of (username, password).")
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import collections
 import io
 import itertools
 import sys
@@ -34,10 +35,16 @@ class WSGIByteStream(SyncByteStream):
         result: typing.Iterable[bytes],
         *,
         raise_app_exceptions: bool = True,
+        written_chunks: typing.Iterable[bytes] = (),
     ) -> None:
         self._raise_app_exceptions = raise_app_exceptions
         self._close = getattr(result, "close", None)
         self._iterator_close: typing.Callable[[], typing.Any] | None = None
+        self._written_chunks: collections.deque[bytes] = (
+            written_chunks
+            if isinstance(written_chunks, collections.deque)
+            else collections.deque(written_chunks)
+        )
         try:
             iterator = iter(result)
             if iterator is not result:
@@ -49,8 +56,14 @@ class WSGIByteStream(SyncByteStream):
 
     def __iter__(self) -> typing.Iterator[bytes]:
         try:
+            while self._written_chunks:
+                yield self._written_chunks.popleft()
             for part in self._result:
+                while self._written_chunks:
+                    yield self._written_chunks.popleft()
                 yield part
+            while self._written_chunks:
+                yield self._written_chunks.popleft()
         except Exception:
             if self._raise_app_exceptions:
                 raise
@@ -158,6 +171,14 @@ class WSGITransport(BaseTransport):
         seen_status = None
         seen_response_headers = None
         seen_exc_info = None
+        written_chunks: collections.deque[bytes] = collections.deque()
+        headers_sent = False
+
+        def write(data: bytes) -> None:
+            nonlocal headers_sent
+            headers_sent = True
+            if data:
+                written_chunks.append(bytes(data))
 
         def start_response(
             status: str,
@@ -165,15 +186,19 @@ class WSGITransport(BaseTransport):
             exc_info: OptExcInfo | None = None,
         ) -> typing.Callable[[bytes], typing.Any]:
             nonlocal seen_status, seen_response_headers, seen_exc_info
+            if headers_sent and exc_info and exc_info[1] is not None:
+                raise exc_info[1].with_traceback(exc_info[2])
             seen_status = status
             seen_response_headers = response_headers
             seen_exc_info = exc_info
-            return lambda _: None
+            return write
 
         try:
             result = self.app(environ, start_response)
             stream = WSGIByteStream(
-                result, raise_app_exceptions=self.raise_app_exceptions
+                result,
+                raise_app_exceptions=self.raise_app_exceptions,
+                written_chunks=written_chunks,
             )
         except Exception:
             if self.raise_app_exceptions:
@@ -196,6 +221,7 @@ class WSGITransport(BaseTransport):
                 stream.close()
                 return Response(status_code, headers=headers, stream=ByteStream(b""))
 
+            headers_sent = True
             return Response(status_code, headers=headers, stream=stream)
         except BaseException:
             stream.close()

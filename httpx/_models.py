@@ -147,21 +147,51 @@ class Headers(typing.MutableMapping[str, str]):
         encoding: str | None = None,
     ) -> None:
         self._list = []  # type: typing.List[typing.Tuple[bytes, bytes, bytes]]
+        has_non_ascii_key = False
 
         if isinstance(headers, Headers):
             self._list = list(headers._list)
+            if encoding is None:
+                self._encoding: str | None = headers._encoding
+            else:
+                self._encoding = encoding
+                if encoding != headers._encoding and any(
+                    not raw_k.isascii() for raw_k, _, _ in self._list
+                ):
+                    self._normalize_non_ascii_keys(encoding)
+            return
         elif isinstance(headers, Mapping):
             for k, v in headers.items():
                 bytes_key = _normalize_header_key(k, encoding)
                 bytes_value = _normalize_header_value(v, encoding)
+                if not bytes_key.isascii():
+                    has_non_ascii_key = True
                 self._list.append((bytes_key, bytes_key.lower(), bytes_value))
         elif headers is not None:
             for k, v in headers:
                 bytes_key = _normalize_header_key(k, encoding)
                 bytes_value = _normalize_header_value(v, encoding)
+                if not bytes_key.isascii():
+                    has_non_ascii_key = True
                 self._list.append((bytes_key, bytes_key.lower(), bytes_value))
 
         self._encoding = encoding
+        if has_non_ascii_key:
+            if encoding is None:
+                _ = self.encoding
+            else:
+                self._normalize_non_ascii_keys(encoding)
+
+    def _normalize_non_ascii_keys(self, encoding: str) -> None:
+        normalized: list[tuple[bytes, bytes, bytes]] = []
+        for raw_k, lower_k, raw_v in self._list:
+            if not raw_k.isascii():
+                try:
+                    lower_k = raw_k.decode(encoding).lower().encode(encoding)
+                except UnicodeError:
+                    lower_k = raw_k.lower()
+            normalized.append((raw_k, lower_k, raw_v))
+        self._list = normalized
 
     @property
     def encoding(self) -> str:
@@ -186,10 +216,16 @@ class Headers(typing.MutableMapping[str, str]):
                 # The ISO-8859-1 encoding covers all 256 code points in a byte,
                 # so will never raise decode errors.
                 self._encoding = "iso-8859-1"
+            if any(not raw_key.isascii() for raw_key, _, _ in self._list):
+                self._normalize_non_ascii_keys(self._encoding)
         return self._encoding
 
     @encoding.setter
     def encoding(self, value: str) -> None:
+        if value != self._encoding and any(
+            not raw_k.isascii() for raw_k, _, _ in self._list
+        ):
+            self._normalize_non_ascii_keys(value)
         self._encoding = value
 
     @property
@@ -306,9 +342,10 @@ class Headers(typing.MutableMapping[str, str]):
         Set the header `key` to `value`, removing any duplicate entries.
         Retains insertion order.
         """
-        set_key = key.encode(self._encoding or "utf-8")
-        set_value = value.encode(self._encoding or "utf-8")
-        lookup_key = set_key.lower()
+        encoding = self._encoding or "utf-8"
+        set_key = key.encode(encoding)
+        set_value = value.encode(encoding)
+        lookup_key = key.lower().encode(encoding)
 
         found_indexes = [
             idx
@@ -358,6 +395,11 @@ class Headers(typing.MutableMapping[str, str]):
             other_headers = Headers(other)
         except ValueError:
             return False
+
+        if self._encoding is None:
+            _ = self.encoding
+        if other_headers._encoding is None:
+            _ = other_headers.encoding
 
         self_list = [(key, value) for _, key, value in self._list]
         other_list = [(key, value) for _, key, value in other_headers._list]

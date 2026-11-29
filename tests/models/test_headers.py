@@ -217,3 +217,77 @@ def test_parse_header_links(value, expected):
 def test_parse_header_links_no_link():
     all_links = httpx.Response(200).links
     assert all_links == {}
+
+
+def test_headers_non_ascii_key_normalization_and_encoding_changes() -> None:
+    # 1. Explicit UTF-8 encoding via list & mapping normalizes non-ASCII uppercase keys.
+    h_list = httpx.Headers([("Host", "example.com"), ("X-CAFÉ", "1")], encoding="utf-8")
+    assert h_list["X-CAFÉ"] == "1"
+    assert h_list["x-café"] == "1"
+    assert "X-CAFÉ" in h_list
+    assert "x-café" in h_list
+    assert h_list.get_list("x-café") == ["1"]
+
+    h_map = httpx.Headers({"Host": "example.com", "X-CAFÉ": "1"}, encoding="utf-8")
+    assert h_map == h_list
+    assert h_map["x-café"] == "1"
+
+    # 2. Copying Headers with a different encoding re-normalizes non-ASCII keys.
+    #    b"X-CAF\xc3\x89" in latin-1 is "X-CAFÃ\x89", lowercased -> "x-cafã\x89".
+    h_latin1 = httpx.Headers(h_list, encoding="latin-1")
+    assert h_latin1.encoding == "latin-1"
+    assert h_latin1["X-CAFÃ\x89"] == "1"
+    assert h_latin1["x-cafã\x89"] == "1"
+    assert "X-CAFÃ\x89" in h_latin1
+    assert h_latin1 == httpx.Headers(
+        [("Host", "example.com"), ("X-CAFÃ\x89", "1")], encoding="latin-1"
+    )
+    # Original UTF-8 Headers remains untouched.
+    assert h_list["X-CAFÉ"] == "1"
+
+    # Copying Headers with encoding=None preserves existing encoding & keys.
+    h_copy = httpx.Headers(h_latin1)
+    assert h_copy.encoding == "latin-1"
+    assert h_copy["x-cafã\x89"] == "1"
+    assert h_copy == h_latin1
+
+    # Copying ASCII-only Headers with a new encoding works cleanly.
+    h_ascii_copy = httpx.Headers(
+        httpx.Headers({"Host": "example.com"}), encoding="utf-8"
+    )
+    assert h_ascii_copy.encoding == "utf-8"
+    assert h_ascii_copy["host"] == "example.com"
+
+    # 3. Mutating encoding via setter re-normalizes non-ASCII keys atomically.
+    h_mut = httpx.Headers([("Host", "example.com"), ("X-CAFÉ", "1")], encoding="utf-8")
+    with pytest.raises(LookupError):
+        h_mut.encoding = "nonexistent-encoding-xyz"
+    assert h_mut.encoding == "utf-8"
+    assert h_mut["X-CAFÉ"] == "1"
+
+    h_mut.encoding = "latin-1"
+    assert h_mut.encoding == "latin-1"
+    assert h_mut["X-CAFÃ\x89"] == "1"
+    assert h_mut == h_latin1
+
+    # UnicodeDecodeError for target encoding falls back to raw .lower().
+    h_raw_l1 = httpx.Headers([(b"X-CAF\xc9", b"1")])
+    assert h_raw_l1.encoding == "iso-8859-1"
+    assert h_raw_l1["X-CAFÉ"] == "1"
+    assert h_raw_l1["x-café"] == "1"
+    h_raw_l1.encoding = "utf-8"
+    assert h_raw_l1.encoding == "utf-8"
+    assert h_raw_l1.raw == [(b"X-CAF\xc9", b"1")]
+
+    # 4. Lazy inference on raw UTF-8 bytes & __setitem__ + __eq__ normalization.
+    h_raw_u8 = httpx.Headers([(b"X-CAF\xc3\x89", b"1")])
+    assert h_raw_u8.encoding == "utf-8"
+    assert h_raw_u8["X-CAFÉ"] == "1"
+    assert h_raw_u8 == [(b"x-caf\xc3\xa9", b"1")]
+
+    h_set = httpx.Headers()
+    h_set["X-CAFÉ"] = "1"
+    assert h_set == httpx.Headers([("x-café", "1")], encoding="utf-8")
+    assert h_set["x-café"] == "1"
+    del h_set["X-CAFÉ"]
+    assert len(h_set) == 0

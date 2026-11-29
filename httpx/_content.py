@@ -52,6 +52,7 @@ class IteratorByteStream(SyncByteStream):
         self._is_stream_consumed = False
         self._is_generator = inspect.isgenerator(stream)
         self._iter_gen: Generator[bytes, None, None] | None = None
+        self._closed = False
         self._rewind: tuple[Callable[[int], Any], int] | None = None
         if hasattr(stream, "read"):
             seekable = getattr(stream, "seekable", None)
@@ -125,6 +126,9 @@ class IteratorByteStream(SyncByteStream):
         finally:
             if inspect.isgenerator(self._stream) and not self._stream.gi_running:
                 self._stream.close()
+            elif isinstance(self._stream, SyncByteStream) and not self._closed:
+                self._closed = True
+                self._stream.close()
 
 
 class AsyncIteratorByteStream(AsyncByteStream):
@@ -135,6 +139,7 @@ class AsyncIteratorByteStream(AsyncByteStream):
         self._is_stream_consumed = False
         self._is_generator = inspect.isasyncgen(stream)
         self._aiter_gen: AsyncGenerator[bytes, None] | None = None
+        self._closed = False
 
     def __aiter__(self) -> AsyncIterator[bytes]:
         gen = self._aiter()
@@ -191,6 +196,10 @@ class AsyncIteratorByteStream(AsyncByteStream):
                     await aiter_gen.aclose()
         finally:
             if inspect.isasyncgen(self._stream) and not self._stream.ag_running:
+                with _shield_cancellation():
+                    await self._stream.aclose()
+            elif isinstance(self._stream, AsyncByteStream) and not self._closed:
+                self._closed = True
                 with _shield_cancellation():
                     await self._stream.aclose()
 
@@ -256,8 +265,17 @@ def encode_content(
         )
         return headers, content
 
-    if isinstance(content, SyncByteStream) and isinstance(content, AsyncByteStream):
-        return {"Transfer-Encoding": "chunked"}, content
+    if isinstance(content, (SyncByteStream, AsyncByteStream)):
+        content_length_or_none = (
+            peek_filelike_length(content)
+            if isinstance(content, SyncByteStream)
+            else None
+        )
+        if content_length_or_none is None:
+            headers = {"Transfer-Encoding": "chunked"}
+        else:
+            headers = {"Content-Length": str(content_length_or_none)}
+        return headers, content
 
     if isinstance(content, Iterable) and not isinstance(content, dict):
         # `not isinstance(content, dict)` is a bit oddly specific, but it

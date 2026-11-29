@@ -14,6 +14,7 @@ if typing.TYPE_CHECKING:  # pragma: no cover
     from ._urls import URL
 
 _DEFAULT_PORTS = {"ftp": 21, "http": 80, "https": 443, "ws": 80, "wss": 443}
+_IPV4_MAPPED_IPV6_NETWORK = ipaddress.IPv6Network("::ffff:0:0/96")
 
 
 def primitive_value_to_str(value: PrimitiveData) -> str:
@@ -272,6 +273,17 @@ class URLPattern:
                 )
             ):
                 other_ip = other_ip.ipv4_mapped
+            elif isinstance(other_ip, ipaddress.IPv4Address) and (
+                (
+                    isinstance(self._network, ipaddress.IPv6Network)
+                    and self._network.subnet_of(_IPV4_MAPPED_IPV6_NETWORK)
+                )
+                or (
+                    isinstance(self._ip, ipaddress.IPv6Address)
+                    and self._ip.ipv4_mapped is not None
+                )
+            ):
+                other_ip = ipaddress.IPv6Address((0xFFFF << 32) | int(other_ip))
             if self._network is not None:
                 if other_ip not in self._network:
                     return False

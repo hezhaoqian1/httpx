@@ -137,7 +137,9 @@ def test_pr4_v2_red_team_ports_no_proxy_wildcards_and_invalid_cidr(
     v4_mapped = URLPattern("all://[::ffff:127.0.0.1]")
     assert v4_mapped.matches(httpx.URL("http://[::ffff:127.0.0.1]/")) is True
     assert v4_mapped.matches(httpx.URL("http://[::ffff:7f00:1]/")) is True
-    assert v4_mapped.matches(httpx.URL("http://127.0.0.1/")) is False
+    assert v4_mapped.matches(httpx.URL("http://127.0.0.1/")) is True
+    assert v4_mapped.matches(httpx.URL("http://10.0.0.1/")) is False
+    assert v4_mapped.matches(httpx.URL("http://[::1]/")) is False
 
     # 4. Invalid CIDR prefix lengths MUST raise ValueError
     with pytest.raises(ValueError):

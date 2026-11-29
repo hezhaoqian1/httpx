@@ -212,6 +212,26 @@ def _normalize_timeout_extension(
     return normalized
 
 
+def _normalize_request_extensions(
+    extensions: typing.MutableMapping[str, typing.Any],
+    *,
+    clamp_negative: bool,
+) -> typing.MutableMapping[str, typing.Any]:
+    normalized = _normalize_timeout_extension(extensions, clamp_negative=clamp_negative)
+    if not normalized:
+        return normalized
+    sni_hostname = normalized.get("sni_hostname")
+    if isinstance(sni_hostname, (bytes, bytearray, memoryview)):
+        try:
+            decoded_sni = bytes(sni_hostname).decode("ascii")
+        except UnicodeDecodeError as exc:
+            raise ConnectError(f"Invalid sni_hostname: {exc}") from exc
+        if normalized is extensions:
+            normalized = dict(extensions)
+        normalized["sni_hostname"] = decoded_sni
+    return normalized
+
+
 class _TimeoutGuardedSyncStream(_SyncStreamBase):
     __slots__ = ("_stream",)
 
@@ -480,7 +500,7 @@ class HTTPTransport(BaseTransport):
                 raise ConnectError(f"Invalid port: {request.url.port}")
             if self._proxy_port is not None and not (0 <= self._proxy_port <= 65535):
                 raise ConnectError(f"Invalid proxy port: {self._proxy_port}")
-            extensions = _normalize_timeout_extension(
+            extensions = _normalize_request_extensions(
                 request.extensions, clamp_negative=False
             )
             req = self._httpcore_request(
@@ -499,7 +519,9 @@ class HTTPTransport(BaseTransport):
                 resp = self._pool.handle_request(req)
         except BaseException as exc:
             _close_request_stream_on_error(request.stream)
-            if type(exc) is UnicodeError:
+            if isinstance(exc, UnicodeError) and not isinstance(
+                exc, (UnicodeEncodeError, UnicodeDecodeError)
+            ):
                 raise ConnectError(str(exc)) from exc
             raise
 
@@ -692,7 +714,7 @@ class AsyncHTTPTransport(AsyncBaseTransport):
                 raise ConnectError(f"Invalid port: {request.url.port}")
             if self._proxy_port is not None and not (0 <= self._proxy_port <= 65535):
                 raise ConnectError(f"Invalid proxy port: {self._proxy_port}")
-            extensions = _normalize_timeout_extension(
+            extensions = _normalize_request_extensions(
                 request.extensions, clamp_negative=True
             )
             req = self._httpcore_request(
@@ -711,7 +733,9 @@ class AsyncHTTPTransport(AsyncBaseTransport):
                 resp = await self._pool.handle_async_request(req)
         except BaseException as exc:
             await _aclose_request_stream_on_error(request.stream)
-            if type(exc) is UnicodeError:
+            if isinstance(exc, UnicodeError) and not isinstance(
+                exc, (UnicodeEncodeError, UnicodeDecodeError)
+            ):
                 raise ConnectError(str(exc)) from exc
             if (
                 isinstance(exc, AttributeError)

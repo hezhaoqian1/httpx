@@ -175,11 +175,11 @@ def test_pr3_get_multipart_boundary_case_insensitive_and_empty() -> None:
     )
     assert (
         get_multipart_boundary_from_content_type(b"multipart/form-data; boundary=")
-        is None
+        == b""
     )
     assert (
         get_multipart_boundary_from_content_type(b'multipart/form-data; boundary=""')
-        is None
+        == b""
     )
     assert (
         get_multipart_boundary_from_content_type(

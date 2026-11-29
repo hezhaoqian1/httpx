@@ -116,7 +116,7 @@ def get_multipart_boundary_from_content_type(
                 return b""
             found = True
             boundary = value
-    return boundary or None
+    return boundary if found else None
 
 
 class DataField:

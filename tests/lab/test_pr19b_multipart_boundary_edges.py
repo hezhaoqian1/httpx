@@ -24,7 +24,7 @@ def _echo_handler(request: httpx.Request) -> httpx.Response:
         (b'multipart/form-data; boundary="abc"   ; charset=utf-8', b"abc"),
         (b'multipart/form-data; boundary="abc"\t ; foo=bar', b"abc"),
         (b'multipart/form-data; boundary=same; boundary="same"', b"same"),
-        (b'multipart/form-data; boundary=""; boundary=', None),
+        (b'multipart/form-data; boundary=""; boundary=', b""),
         (b'multipart/form-data; boundary="abc"; x="1; boundary=ignored"', b"abc"),
         (b'multipart/form-data; boundary="abc"; x="unclosed; boundary=ignored', b"abc"),
     ],

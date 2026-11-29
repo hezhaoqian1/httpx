@@ -299,19 +299,35 @@ class Headers(typing.MutableMapping[str, str]):
             return
 
         self._list = []
+        has_non_ascii_key = False
         if isinstance(headers, Mapping):
             for k, v in headers.items():
                 bytes_key = _normalize_header_key(k, encoding)
                 bytes_value = _normalize_header_value(v, encoding)
+                if not bytes_key.isascii():
+                    has_non_ascii_key = True
                 self._list.append((bytes_key, bytes_key.lower(), bytes_value))
         else:
             for k, v in headers:
                 bytes_key = _normalize_header_key(k, encoding)
                 bytes_value = _normalize_header_value(v, encoding)
+                if not bytes_key.isascii():
+                    has_non_ascii_key = True
                 self._list.append((bytes_key, bytes_key.lower(), bytes_value))
 
         self._encoding = encoding
         self._explicit_encoding = encoding is not None
+        if has_non_ascii_key:
+            enc = self.encoding
+            normalized: list[tuple[bytes, bytes, bytes]] = []
+            for raw_k, lower_k, raw_v in self._list:
+                if not raw_k.isascii():
+                    try:
+                        lower_k = raw_k.decode(enc).lower().encode(enc)
+                    except UnicodeError:
+                        pass
+                normalized.append((raw_k, lower_k, raw_v))
+            self._list = normalized
 
     @property
     def encoding(self) -> str:
@@ -549,7 +565,25 @@ class Headers(typing.MutableMapping[str, str]):
         encoding = (self._encoding or "utf-8") if self._explicit_encoding else "utf-8"
         set_key = key.encode(encoding)
         set_value = value.encode(encoding)
-        lookup_key = set_key.lower()
+        lookup_key = key.lower().encode(encoding)
+
+        if (
+            not self._explicit_encoding
+            and (not key.isascii() or not value.isascii())
+            and self.encoding == "iso-8859-1"
+        ):
+            reencoded: list[tuple[bytes, bytes, bytes]] = []
+            for raw_k, _, v in self._list:
+                dec_k = raw_k.decode("iso-8859-1")
+                lower_k = dec_k.lower()
+                reencoded.append(
+                    (
+                        dec_k.encode("utf-8"),
+                        lower_k.encode("utf-8"),
+                        v.decode("iso-8859-1").encode("utf-8"),
+                    )
+                )
+            self._list = reencoded
 
         found_indexes = [
             idx

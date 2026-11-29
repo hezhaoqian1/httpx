@@ -104,10 +104,11 @@ def test_pr18b_multipart_boundary_quote_aware_parsing() -> None:
         )
         == b'"unclosed'
     )
-    # Empty quoted boundary and trailing semicolons return None cleanly
+    # Explicit empty quoted boundary returns b"" (rejected by MultipartStream);
+    # absent boundary with trailing semicolons returns None cleanly
     assert (
         get_multipart_boundary_from_content_type(b'multipart/form-data; boundary=""; ;')
-        is None
+        == b""
     )
     assert (
         get_multipart_boundary_from_content_type(b'multipart/form-data; foo="bar"; ; ')

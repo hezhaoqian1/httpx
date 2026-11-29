@@ -7,10 +7,58 @@ import idna
 
 from ._exceptions import InvalidURL
 from ._types import QueryParamTypes
-from ._urlparse import urlparse
+from ._urlparse import (
+    MAX_URL_LENGTH,
+    ParseResult,
+    normalize_port,
+    urlparse,
+    validate_path,
+)
 from ._utils import primitive_value_to_str
 
 __all__ = ["URL", "QueryParams"]
+
+
+def _remove_dot_segments(path: str) -> str:
+    """
+    Remove '.' and '..' segments from a URL path per RFC 3986 Section 5.2.4.
+    """
+    if "." not in path:
+        return path
+
+    output: list[str] = []
+    i = 0
+    n = len(path)
+    while i < n:
+        if path.startswith("../", i):
+            i += 3
+        elif path.startswith("./", i):
+            i += 2
+        elif path.startswith("/./", i):
+            i += 2
+        elif path[i:] == "/.":
+            output.append("/")
+            break
+        elif path.startswith("/../", i):
+            i += 3
+            if output:
+                output.pop()
+        elif path[i:] == "/..":
+            if output:
+                output.pop()
+            output.append("/")
+            break
+        elif path[i:] in (".", ".."):
+            break
+        else:
+            next_slash = path.find("/", i + 1)
+            if next_slash == -1:
+                output.append(path[i:])
+                break
+            output.append(path[i:next_slash])
+            i = next_slash
+
+    return "".join(output)
 
 
 class URL:
@@ -112,7 +160,8 @@ class URL:
                 # than `kwargs["query"] = ""`, so that generated URLs do not
                 # include an empty trailing "?".
                 params = kwargs.pop("params")
-                kwargs["query"] = None if not params else str(QueryParams(params))
+                query_params = QueryParams(params) if params else None
+                kwargs["query"] = str(query_params) if query_params else None
 
         if isinstance(url, str):
             self._uri_reference = urlparse(url, **kwargs)
@@ -369,26 +418,68 @@ class URL:
         url = url.join("/new/path")
         assert url == "https://www.example.com/new/path"
         """
-        from urllib.parse import urljoin
-
         target = url if isinstance(url, URL) else URL(url)
+        base_ref = self._uri_reference
         ref = target._uri_reference
-        if ref.scheme and not ref.authority and ref.path.startswith("//"):
-            return URL(target)
-        if not ref.scheme and not ref.authority and ":" in ref.path.split("/", 1)[0]:
-            base_ref = self._uri_reference
-            if base_ref.authority and not base_ref.path:
-                merged_path = "/" + ref.path
-            elif "/" in base_ref.path:
-                merged_path = base_ref.path.rsplit("/", 1)[0] + "/" + ref.path
+
+        # RFC 3986 Section 5.2.2 reference resolution directly on ParseResult
+        # components to avoid string round-trip authority/scheme hijacks and
+        # preserve explicit empty queries ('?').
+        if ref.scheme:
+            scheme = ref.scheme
+            userinfo = ref.userinfo
+            host = ref.host
+            port = ref.port
+            path = _remove_dot_segments(ref.path)
+            query = ref.query
+        elif ref.userinfo or ref.host or ref.port is not None:
+            scheme = base_ref.scheme
+            userinfo = ref.userinfo
+            host = ref.host
+            port = normalize_port(ref.port, scheme)
+            path = _remove_dot_segments(ref.path)
+            query = ref.query
+        else:
+            scheme = base_ref.scheme
+            userinfo = base_ref.userinfo
+            host = base_ref.host
+            port = base_ref.port
+            if ref.path == "":
+                path = base_ref.path
+                query = ref.query if ref.query is not None else base_ref.query
             else:
-                merged_path = ref.path
-            return self.copy_with(
-                path=merged_path,
-                query=None if ref.query is None else ref.query.encode("ascii"),
-                fragment=ref.fragment,
-            )
-        return URL(urljoin(str(self), str(target)))
+                if ref.path.startswith("/"):
+                    path = _remove_dot_segments(ref.path)
+                else:
+                    if base_ref.path == "" and (
+                        base_ref.userinfo or base_ref.host or base_ref.port is not None
+                    ):
+                        merged_path = "/" + ref.path
+                    elif "/" in base_ref.path:
+                        merged_path = base_ref.path.rsplit("/", 1)[0] + "/" + ref.path
+                    else:
+                        merged_path = ref.path
+                    path = _remove_dot_segments(merged_path)
+                query = ref.query
+
+        has_authority = bool(userinfo or host or port is not None)
+        validate_path(path, has_scheme=bool(scheme), has_authority=has_authority)
+
+        parsed = ParseResult(
+            scheme=scheme,
+            userinfo=userinfo,
+            host=host,
+            port=port,
+            path=path,
+            query=query,
+            fragment=ref.fragment,
+        )
+        if len(str(parsed)) > MAX_URL_LENGTH:
+            raise InvalidURL("URL too long")
+
+        result = URL.__new__(URL)
+        result._uri_reference = parsed
+        return result
 
     def __hash__(self) -> int:
         return hash(str(self))
@@ -501,6 +592,7 @@ class QueryParams(typing.Mapping[str, str]):
             self._dict = {
                 str(k): [primitive_value_to_str(item) for item in v]
                 for k, v in dict_value.items()
+                if v
             }
 
     def keys(self) -> typing.KeysView[str]:

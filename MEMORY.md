@@ -15,7 +15,12 @@
 ## Active Persistent Subagent Roster
 | Role | Type | `conversationId` | Ownership / Scope | Status |
 |---|---|---|---|---|
-| **Read-Only Reviewer & Protocol Auditor** | `research` | `1ea899e7-aa96-4830-96e7-c63d2ddaef81` | Read-only pre-commit diff review (`VERDICT: APPROVE` / `REQUEST_CHANGES`) & targeted protocol/decoder audits (ZERO writes) | Active (idle — approved PR-20A v2, ready for next slice) |
+| **Read-Only Reviewer & Protocol Auditor** | `research` | `1ea899e7-aa96-4830-96e7-c63d2ddaef81` | Read-only pre-commit diff review (`VERDICT: APPROVE` / `REQUEST_CHANGES`) & targeted protocol/decoder audits (ZERO writes) | Active (idle — approved PR-20A v2) |
+| **Red-Team Quality Spot-Check Auditor** | `research` | `0a39d47e-d1c9-4bb1-a29e-ff77cad7f4ea` | Independent read-only red-team audit of recent commits & PR-21A/B/C remediation verification (ZERO writes) | Active (idle — approved PR-21C v2; next: PR-21A & PR-21B) |
+| **Deep 4-Category Read-Only Auditor** | `research` | `bb29579c-2220-4a6e-b49d-cab1daf13ded` | Full-codebase deep audit across cross-origin auth leaks, unclosed exception streams, sync/async parity, URL parsing (ZERO writes) | Active (running) |
+| **Security & Redirects Implementer** | `self` (`share`) | `5fbd87ae-4ecf-4f06-8032-d5cdf3b98f52` | Isolated worktree implementer for cookies, redirects, `NO_PROXY`, security fixes | Active (idle — PR-21A ready in worktree) |
+| **Stream & Sync/Async Parity Implementer** | `self` (`share`) | `ef0ba5fc-0bf0-4404-8d36-54b33b2a1bd1` | Isolated worktree implementer for stream cleanup, sync/async parity, ASGI/WSGI lifecycle | Active (running — PR-21B in progress) |
+| **URL, Parsing & Codec Implementer** | `self` (`share`) | `4d4780b8-82cd-49e7-a2ff-d3f2faf39b9c` | Isolated worktree implementer for URLs, QueryParams, Headers, Multipart, codecs | Active (idle — PR-21C landed) |
 
 ## Retired Persistent Subagents — Final Handover Log (DO NOT revive/dispatch)
 
@@ -74,7 +79,8 @@
 43. `b1b01d8` `fix(urlparse): preserve sibling credentials in copy_with and enforce LDH labels in punycode fallback` (PR-19C; `VERDICT: APPROVE`; `23 failed -> 882 passed`, 100% stmt+branch on modified `_urlparse.py` lines & `85/85` + `2/2` test lines; `2,548 passed, 0 failed, 1 skipped`)
 44. `39048b3` `perf(lab): add verified httpcore D4 HTTP/2 upload, non-HoL reader, and frame-size patch` (`VERDICT: APPROVE`; `8/8` = `711/711` stmts + `98/98` branches = 100%; stock `2,556 passed`, isolated D4-patched `2,548 passed`, zero `venv/` edits)
 45. `9cec6c2` / `03efa61` `docs(lab): record final closed conclusion of decoder exception-swallowing audit in HOURLY_BRIEF` (0 remaining decoder swallowing paths)
-46. PR-20A (committing now): fix `QueryParams.__hash__` contract, prevent `URL.join()` schemeless-colon & hostless-`//` hijacks, and harden `Timeout`/`Limits` validation (`VERDICT: APPROVE`; `19 failed -> 168 passed`, 100% stmt+branch on modified & `74/74` + `2/2` test lines; `2,577 passed, 0 failed, 1 skipped`)
+46. `c8f0d7e` / `1841c34`: PR-20A (`QueryParams.__hash__`, `URL.join()` hijacks, `Timeout`/`Limits` validation; `2,577 passed`) + verified inline minimal reproducer for decoder audit in `HOURLY_BRIEF.md`
+47. PR-21C (committing now): fix `URL.join()` RFC 3986 §5.2.2/§5.2.4 + `MAX_URL_LENGTH`, `QueryParams` empty-list & trailing `?`, explicit empty multipart `boundary=""`, and `Headers.__init__`/`__setitem__` Unicode casefold & ISO-8859-1 -> UTF-8 transcoding (`0a39d47e` `VERDICT: APPROVE`; `20 failed -> 913 targeted`, `270/270` + `6/6` = 100% stmt+branch cov; `2,600 passed, 0 failed, 1 skipped`)
 - **Upstream PR branches pushed to `github` fork (`origin/master` `e347fb5`)**: `upstream/harden-digest-auth` (`7d2405a`), `upstream/harden-multipart-headers` (`c9a1e27`), `upstream/harden-redirect-and-url-parsing` (`a06eb70`).
 
 ## Environment Notes

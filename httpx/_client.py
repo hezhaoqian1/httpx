@@ -1303,6 +1303,7 @@ class Client(BaseClient):
 
         auth_flow: typing.Generator[Request, Response, None] | None = None
         response: Response | None = None
+        redirects_followed = [0]
         try:
             try:
                 auth_flow = auth.sync_auth_flow(request)
@@ -1321,6 +1322,7 @@ class Client(BaseClient):
                     request,
                     follow_redirects=follow_redirects,
                     history=history,
+                    redirects_followed=redirects_followed,
                 )
                 request = (
                     response._request if response._request is not None else request
@@ -1365,15 +1367,15 @@ class Client(BaseClient):
         request: Request,
         follow_redirects: bool,
         history: list[Response],
+        *,
+        redirects_followed: list[int] | None = None,
     ) -> Response:
+        if redirects_followed is None:
+            redirects_followed = [sum(1 for r in history if r.has_redirect_location)]
         while True:
             try:
                 self._set_timeout(request)
-                if self.max_redirects < 0 or (
-                    history
-                    and sum(1 for r in history if r.has_redirect_location)
-                    > self.max_redirects
-                ):
+                if self.max_redirects < 0 or redirects_followed[0] > self.max_redirects:
                     raise TooManyRedirects(
                         "Exceeded maximum allowed redirects.", request=request
                     )
@@ -1402,6 +1404,7 @@ class Client(BaseClient):
                     prev_stream = request.stream
                     request = next_request
                     history.append(response)
+                    redirects_followed[0] += 1
                     if next_request.stream is not prev_stream:
                         _close_sync_request_stream(prev_stream)
                 else:
@@ -2156,6 +2159,7 @@ class AsyncClient(BaseClient):
 
         auth_flow: typing.AsyncGenerator[Request, Response] | None = None
         response: Response | None = None
+        redirects_followed = [0]
         try:
             try:
                 auth_flow = auth.async_auth_flow(request)
@@ -2174,6 +2178,7 @@ class AsyncClient(BaseClient):
                     request,
                     follow_redirects=follow_redirects,
                     history=history,
+                    redirects_followed=redirects_followed,
                 )
                 request = (
                     response._request if response._request is not None else request
@@ -2223,15 +2228,15 @@ class AsyncClient(BaseClient):
         request: Request,
         follow_redirects: bool,
         history: list[Response],
+        *,
+        redirects_followed: list[int] | None = None,
     ) -> Response:
+        if redirects_followed is None:
+            redirects_followed = [sum(1 for r in history if r.has_redirect_location)]
         while True:
             try:
                 self._set_timeout(request)
-                if self.max_redirects < 0 or (
-                    history
-                    and sum(1 for r in history if r.has_redirect_location)
-                    > self.max_redirects
-                ):
+                if self.max_redirects < 0 or redirects_followed[0] > self.max_redirects:
                     raise TooManyRedirects(
                         "Exceeded maximum allowed redirects.", request=request
                     )
@@ -2261,6 +2266,7 @@ class AsyncClient(BaseClient):
                     prev_stream = request.stream
                     request = next_request
                     history.append(response)
+                    redirects_followed[0] += 1
                     if next_request.stream is not prev_stream:
                         await _aclose_async_request_stream(prev_stream)
                 else:

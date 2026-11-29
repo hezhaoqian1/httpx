@@ -1,6 +1,6 @@
 # HTTPX Hardening Lab — Executive Overview & Hourly Brief
 
-- **Updated**: `2026-11-29 09:07 +08:00` | **Branch**: `ai-lab/httpx-hardening` (base `encode/httpx@e347fb5`, HTTPX `0.29.0`; fork remote `github` pending local GCM re-auth for commits #31–#47)
+- **Updated**: `2026-11-29 10:02 +08:00` | **Branch**: `ai-lab/httpx-hardening` (base `encode/httpx@e347fb5`, HTTPX `0.29.0`; fork remote `github` pending local GCM re-auth for commits #31–#48)
 - **Quality Gate**: Every commit passes `ruff format --diff`, `ruff check`, `mypy --strict` (**0 bare `# type: ignore`** in `httpx/`), single-process `pytest` + **100% coverage** on modified/lab lines, AND explicit read-only reviewer `VERDICT: APPROVE`.
 
 > ## Executive Summary (Relative to Upstream `encode/httpx@e347fb5`)
@@ -73,7 +73,7 @@ Local `trustme` TLS 1.3 (`OpenSSL 3.5.7`, ALPN `h2, http/1.1`, `127.0.0.1:0`, al
   - **PR-19B (`25e002b`) (Multipart Boundary Edge Hardening & Decoder Exception-Swallowing Re-Audit)**: Hardened `get_multipart_boundary_from_content_type()` to reject non-OWS trailing junk/CRLF/NUL/adjacent quotes after closing `"` (preserving raw malformed bytes so `MultipartStream` raises `ValueError`) and detect conflicting duplicate `boundary=` parameters across the full parameter scan (`boundary=first; boundary=second`, empty vs non-empty) while preserving identical duplicates and PR-3 single-empty-boundary contracts (`2,513 passed, 0 failed, 1 skipped`, 100% stmt+branch).
   - **PR-19C (`b1b01d8`) (`URL.copy_with` Credential Preservation & Punycode Fallback STD3/LDH Hardening)**: Extracted `_merge_userinfo_credentials()` + `_validate_component_text()` in `httpx/_urlparse.py` so updating only `username=` or only `password=` preserves the untouched sibling credential losslessly while rejecting control chars/oversized inputs before quoting; tightened `_encode_punycode_host()` IDNA-2003 fallback to strict STD3/LDH labels (`2,548 passed, 0 failed, 1 skipped`, 100% stmt+branch).
   - **Track B — `encode/httpcore` D4 Verified HTTP/2 Patch (`39048b3`, `benchmarks/lab/patches/httpcore_h2_upload_and_hol.patch` + `tests/lab/test_httpcore_h2_patch.py`, zero `httpx/`/`venv/` edits)**: Landed `scripts/unasync`-identical Sync/Async patch (`453/453` lines 1:1 parity, composes cleanly with D3 `httpcore_o1_connection_pool.patch`) implementing M2 `memoryview` windowed upload framing (`4.02x` fewer writes on 2 MiB), M1 non-HoL reader/waiter coordinator (`_flow_epoch` baton handoff, `RST_STREAM` flow-blocked upload unblocking via `_check_stream_reset`, atomic `_events` commit under `_read_coord_lock`, per-stream `ReadTimeout` isolation without poisoning siblings), C1 zero empty writes (`0` vs `>0`), C2+C3 coupled `READ_NUM_BYTES=256 KiB` + `MAX_FRAME_SIZE=65536` + explicit `max_inbound_frame_size=65536` (`FrameTooLargeError` guard) + `4 MiB` `INITIAL_WINDOW_SIZE` (zero per-stream `WINDOW_UPDATE`), and C4 `_sent_connection_init` ordering & fast-path guard. Verified `8/8` (`711/711` stmts + `98/98` branches = **100%** across `asyncio`, `trio`, and multithreaded Sync), stock full offline **`2,556 passed, 0 failed`**, isolated D4-patched full offline **`2,548 passed, 0 failed`** (`SHA256 venv` unchanged), `VERDICT: APPROVE`.
-  - **PR-20A (`QueryParams.__hash__`, `URL.join()` Hijack Guard & `Timeout`/`Limits` Validation)**: Fixed `QueryParams.__hash__()` to hash `tuple(sorted(self.multi_items()))` (restoring `a == b => hash(a) == hash(b)` across reordered keys/values); hardened `URL.join()` directly on `ParseResult` to block both schemeless colon-in-first-segment relative-path scheme hijacks (preserving `//` on Python 3.12 and single-segment relative bases) and schemed authority-less `//` host hijacks; and validated `Timeout`/`Limits` against `float("nan")`, malformed tuple lengths (`<2` or `>4`), mixed `Timeout`/tuple + kwarg overrides (`ValueError` safe under `python -O`), and negative `max_connections`/`max_keepalive_connections` (**`2,577 passed, 0 failed, 1 skipped`**, 100% stmt+branch on modified & lab lines, `VERDICT: APPROVE`).
+  - **PR-20A (`c8f0d7e`) (`QueryParams.__hash__`, `URL.join()` Hijack Guard & `Timeout`/`Limits` Validation)**: Fixed `QueryParams.__hash__()` to hash `tuple(sorted(self.multi_items()))` (restoring `a == b => hash(a) == hash(b)` across reordered keys/values); hardened `URL.join()` directly on `ParseResult` to block both schemeless colon-in-first-segment relative-path scheme hijacks (preserving `//` on Python 3.12 and single-segment relative bases) and schemed authority-less `//` host hijacks; and validated `Timeout`/`Limits` against `float("nan")`, malformed tuple lengths (`<2` or `>4`), mixed `Timeout`/tuple + kwarg overrides (`ValueError` safe under `python -O`), and negative `max_connections`/`max_keepalive_connections` (**`2,577 passed, 0 failed, 1 skipped`**, 100% stmt+branch on modified & lab lines, `VERDICT: APPROVE`).
 
 ## 5. Decoder Exception-Swallowing Audit — Final Conclusion (`CLOSED`)
 - **Final Verdict**: **0 remaining exception-swallowing paths** across `httpx/_decoders.py`, `httpx/_models.py`, and all 155 `except`/`errors=` sites in `httpx/`.
@@ -81,5 +81,38 @@ Local `trustme` TLS 1.3 (`OpenSSL 3.5.7`, ALPN `h2, http/1.1`, `127.0.0.1:0`, al
   - **PR-15A (`86bba3a`)** (`tests/lab/test_pr15a_decoders_integrity.py`): `DeflateDecoder` trailing-garbage drop, corrupt Adler-32 raw-deflate fallback bypass, chunk-boundary fallback buffer, repeated `flush()` on truncated stream; `ZStandardDecoder` chunk-boundary multi-frame/skippable `eof` reset; `TextDecoder` BOM-less `utf-16`/`utf-32` (including `flush()` high-surrogate) lossless replay with re-raise on all other `UnicodeError`s.
   - **PR-15B (`131339b`)** (`tests/lab/test_pr15b_charset_decoding.py`): `_parse_content_type_charset` RFC 2231 `%00` `ValueError` guard, `_is_known_encoding` rejection of non-text/disallowed codecs (`hex`, `base64`, `bz2`, `zlib`, `idna`, `punycode`, `undefined`), and `Response.encoding` validation of callable `default_encoding`.
   - **PR-17B (`5e39b75`)** (`tests/lab/test_pr17b_decoder_edge_hardening.py`): `BrotliDecoder` & `ZStandardDecoder` post-`flush()` rejection + `brotli < 1.2.1`/`brotlicffi` guards, `TextDecoder.__init__()` up-front `LookupError` on non-text codecs, strict RFC 9110 OWS (`" \t"`) in `Response._get_content_decoder()`, and immutable `bytes` coercion in `ByteChunker`.
-- **Adversarial Verification**: Live probes across `Deflate`/`GZip`/`Brotli`/`Zstd`/`MultiDecoder`/`TextDecoder`/`Response.read()` (same-chunk & next-chunk 1-byte trailing `0x00`/`0x06`/`0xff`, multi-member truncation, corrupt CRC32/ISIZE/Adler-32/xxhash, Zstd skippable+garbage, split-chunk BOM-less UTF-16/32) confirmed every error raises `DecodingError`/`LookupError` and closes underlying streams deterministically (`2,556 passed, 0 failed, 1 skipped`).
-- **Status**: Working tree clean; awaiting next user track or local Windows GCM re-auth to fast-forward push commits `#31–#46` to `github` fork.
+- **Minimal Reproducer (Previously Swallowed on Upstream `e347fb5`, All Verified Rejected After PR-15A/15B/17B)**:
+  ```python
+  import brotli, zlib, httpx
+  from httpx._decoders import BrotliDecoder, DeflateDecoder, TextDecoder
+
+  # 1. Deflate trailing garbage & corrupt Adler-32 (previously swallowed / fell back to raw deflate)
+  bad_adler = bytearray(zlib.compress(b"hello")); bad_adler[-1] ^= 0xFF
+  for payload in (zlib.compress(b"hello") + b"TRAILING", bytes(bad_adler)):
+      try:
+          DeflateDecoder().decode(payload)
+          raise AssertionError("expected DecodingError")
+      except httpx.DecodingError:
+          pass
+
+  # 2. Truncated deflate repeated flush() (previously returned b"" on 2nd flush)
+  dd = DeflateDecoder(); dd.decode(zlib.compress(b"hello")[:-2])
+  for _ in range(2):
+      try:
+          dd.flush(); raise AssertionError("expected DecodingError")
+      except httpx.DecodingError:
+          pass
+
+  # 3. Brotli post-flush decode & non-text TextDecoder codec (previously accepted / crashed late)
+  bd = BrotliDecoder(); assert bd.decode(brotli.compress(b"hi")) + bd.flush() == b"hi"
+  try:
+      bd.decode(b"x"); raise AssertionError("expected DecodingError")
+  except httpx.DecodingError:
+      pass
+  try:
+      TextDecoder("hex"); raise AssertionError("expected LookupError")
+  except LookupError:
+      pass
+  ```
+- **Adversarial Verification**: Live probes across `Deflate`/`GZip`/`Brotli`/`Zstd`/`MultiDecoder`/`TextDecoder`/`Response.read()` (same-chunk & next-chunk 1-byte trailing `0x00`/`0x06`/`0xff`, multi-member truncation, corrupt CRC32/ISIZE/Adler-32/xxhash, Zstd skippable+garbage, split-chunk BOM-less UTF-16/32) confirmed every error raises `DecodingError`/`LookupError` and closes underlying streams deterministically (`2,577 passed, 0 failed, 1 skipped`).
+- **Status**: Working tree clean; awaiting next user track or local Windows GCM re-auth to fast-forward push commits `#31–#48` to `github` fork.

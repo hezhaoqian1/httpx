@@ -421,8 +421,12 @@ class BaseClient:
         """
         merge_url = url if isinstance(url, URL) else URL(url)
         if merge_url.is_relative_url:
+            if merge_url.scheme:
+                return merge_url
             if merge_url.raw_host:
                 return merge_url.copy_with(scheme=self.base_url.scheme)
+            if merge_url.port is not None or merge_url.userinfo:
+                return merge_url
             # To merge URLs we always append to the base URL. To get this
             # behaviour correct we always ensure the base URL ends in a '/'
             # separator, and strip any leading '/' from the merge URL.

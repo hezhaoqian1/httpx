@@ -8,7 +8,15 @@ import typing
 from base64 import b64encode
 
 from ._exceptions import ProtocolError
-from ._models import Cookies, Request, Response
+from ._models import (
+    Cookies,
+    Headers,
+    Request,
+    Response,
+    _cookie_domain_matches,
+    _StrictCookieJar,
+    _StrictCookiePolicy,
+)
 from ._utils import canonical_host, to_bytes, to_str, unquote
 
 if typing.TYPE_CHECKING:  # pragma: no cover
@@ -161,31 +169,94 @@ def _parse_digest_params(header: str, pos: int) -> dict[str, str]:
     return params
 
 
+def _cookie_path_matches(request_path: str, cookie_path: str) -> bool:
+    if request_path == cookie_path:
+        return True
+    if not request_path.startswith(cookie_path):
+        return False
+    return cookie_path.endswith("/") or request_path[len(cookie_path)] == "/"
+
+
+class _RevocationTrackingCookieJar(_StrictCookieJar):
+    def __init__(
+        self, request_host: str, request_path: str, *, is_secure: bool
+    ) -> None:
+        super().__init__(policy=_StrictCookiePolicy())
+        self._request_host = request_host
+        self._request_path = request_path
+        self._is_secure = is_secure
+        self.revoked_names: set[str] = set()
+
+    def clear(
+        self,
+        domain: str | None = None,
+        path: str | None = None,
+        name: str | None = None,
+    ) -> None:
+        assert domain is not None and path is not None and name is not None
+        lower_name = name.lower()
+        if lower_name.startswith("__secure-"):
+            prefix_ok = self._is_secure
+        elif lower_name.startswith("__host-"):
+            prefix_ok = self._is_secure and not domain.startswith(".") and path == "/"
+        else:
+            prefix_ok = True
+        domain_ok = (
+            _cookie_domain_matches(self._request_host, domain)
+            if domain.startswith(".")
+            else True
+        )
+        if prefix_ok and domain_ok and _cookie_path_matches(self._request_path, path):
+            self.revoked_names.add(name)
+        super().clear(domain, path, name)
+
+
 def _merge_response_cookies(request: Request, response: Response) -> None:
     """
-    Merge any cookies set by a 401 response onto `request` without clobbering
-    pre-existing Cookie headers.
+    Merge any cookies set or revoked by a 401 response onto `request` without
+    clobbering unrelated pre-existing Cookie headers.
     """
+    request_host = canonical_host(request.url.raw_host).decode("ascii").lower()
+    request_path = request.url.raw_path.partition(b"?")[0].decode("ascii")
+    tracker_jar = _RevocationTrackingCookieJar(
+        request_host,
+        request_path,
+        is_secure=request.url.scheme == "https",
+    )
+    tracker_cookies = Cookies(tracker_jar)
+    step_request = response._request or request
+    for raw_name, raw_val in response.headers.raw:
+        if raw_name.lower() in (b"set-cookie", b"set-cookie2"):
+            step_response = Response(
+                response.status_code,
+                headers=Headers(
+                    [(raw_name, raw_val)],
+                    encoding=response.headers.encoding,
+                ),
+                request=step_request,
+            )
+            tracker_cookies.extract_cookies(step_response)
+
     existing_cookies = request.headers.get_list("cookie")
     if not existing_cookies:
-        Cookies(response.cookies).set_cookie_header(request=request)
+        tracker_cookies.set_cookie_header(request=request)
         return
 
     probe_request = Request(request.method, request.url)
-    Cookies(response.cookies).set_cookie_header(request=probe_request)
+    tracker_cookies.set_cookie_header(request=probe_request)
     new_cookies = probe_request.headers.get_list("cookie")
-    if not new_cookies:
+    revoked_names = tracker_jar.revoked_names
+    if not new_cookies and not revoked_names:
         return
 
     new_pairs: list[str] = []
-    new_names: set[str] = set()
+    drop_names: set[str] = set(revoked_names)
     for header_val in new_cookies:
         for pair in header_val.split(";"):
             part = pair.strip()
-            if part:
-                name, _, _ = part.partition("=")
-                new_names.add(name.strip())
-                new_pairs.append(part)
+            name, _, _ = part.partition("=")
+            drop_names.add(name.strip())
+            new_pairs.append(part)
 
     kept_pairs: list[str] = []
     for header_val in existing_cookies:
@@ -193,10 +264,14 @@ def _merge_response_cookies(request: Request, response: Response) -> None:
             part = pair.strip()
             if part:
                 name, _, _ = part.partition("=")
-                if name.strip() not in new_names:
+                if name.strip() not in drop_names:
                     kept_pairs.append(part)
 
-    request.headers["Cookie"] = "; ".join([*kept_pairs, *new_pairs])
+    merged_pairs = [*kept_pairs, *new_pairs]
+    if merged_pairs:
+        request.headers["Cookie"] = "; ".join(merged_pairs)
+    else:
+        request.headers.pop("cookie", None)
 
 
 class Auth:
@@ -405,12 +480,8 @@ class DigestAuth(Auth):
                 # Never answer or cache Digest challenges received after a
                 # cross-origin redirect.
                 return
-            if (
-                response._request.url != request.url
-                or response._request.method != request.method
-            ):
-                target_request = response._request
-                target_origin = response_origin
+            target_request = response._request
+            target_origin = response_origin
 
         header_dict: dict[str, str] | None = None
         for auth_header in response.headers.get_list("www-authenticate"):
@@ -439,7 +510,7 @@ class DigestAuth(Auth):
         self._last_challenge_origin = target_origin
         self._nonce_count = 2
 
-        if response.cookies:
+        if "set-cookie" in response.headers or "set-cookie2" in response.headers:
             _merge_response_cookies(target_request, response)
         yield target_request
 

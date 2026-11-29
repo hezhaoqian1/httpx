@@ -199,7 +199,7 @@ class ParseResult(typing.NamedTuple):
                 fragment = _validate_and_quote(
                     kwargs["fragment"], "fragment", FRAG_SAFE
                 )
-            return self._replace(query=query, fragment=fragment)
+            return _check_url_length(self._replace(query=query, fragment=fragment))
 
         if kwargs.keys() == {"raw_path"} and self.scheme and self.host:
             raw_p, raw_q = _split_raw_path(kwargs["raw_path"])
@@ -207,7 +207,9 @@ class ParseResult(typing.NamedTuple):
             validate_path(raw_p, has_scheme=True, has_authority=True)
             parsed_path = quote(normalize_path(raw_p), safe=PATH_SAFE)
             parsed_query = _validate_and_quote(raw_q, "query", QUERY_SAFE)
-            return self._replace(path=parsed_path, query=parsed_query)
+            return _check_url_length(
+                self._replace(path=parsed_path, query=parsed_query)
+            )
 
         defaults = {
             "scheme": self.scheme,
@@ -230,6 +232,22 @@ class ParseResult(typing.NamedTuple):
                 f"#{self.fragment}" if self.fragment is not None else "",
             ]
         )
+
+
+def _check_url_length(result: ParseResult) -> ParseResult:
+    total = (
+        len(result.scheme)
+        + len(result.userinfo)
+        + len(result.host)
+        + len(result.path)
+        + (len(result.query) if result.query is not None else 0)
+        + (len(result.fragment) if result.fragment is not None else 0)
+    )
+    if (result.port is not None or total + 8 > MAX_URL_LENGTH) and len(
+        str(result)
+    ) > MAX_URL_LENGTH:
+        raise InvalidURL("URL too long")
+    return result
 
 
 def _validate_component_text(key: str, value: str) -> None:
@@ -418,14 +436,16 @@ def urlparse(url: str = "", **kwargs: str | None) -> ParseResult:
 
     # The parsed ASCII bytestrings are our canonical form.
     # All properties of the URL are derived from these.
-    return ParseResult(
-        parsed_scheme,
-        parsed_userinfo,
-        parsed_host,
-        parsed_port,
-        parsed_path,
-        parsed_query,
-        parsed_frag,
+    return _check_url_length(
+        ParseResult(
+            parsed_scheme,
+            parsed_userinfo,
+            parsed_host,
+            parsed_port,
+            parsed_path,
+            parsed_query,
+            parsed_frag,
+        )
     )
 
 

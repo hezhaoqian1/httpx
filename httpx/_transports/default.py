@@ -292,6 +292,11 @@ class HTTPTransport(BaseTransport):
         assert isinstance(request.stream, SyncByteStream)
 
         try:
+            if (
+                request.url.raw_scheme in (b"http", b"https", b"ws", b"wss")
+                and not request.url.raw_host
+            ):
+                raise LocalProtocolError("Request URL is missing a host.")
             if request.url.port is not None and not (0 <= request.url.port <= 65535):
                 raise ConnectError(f"Invalid port: {request.url.port}")
             if self._proxy_port is not None and not (0 <= self._proxy_port <= 65535):
@@ -491,6 +496,11 @@ class AsyncHTTPTransport(AsyncBaseTransport):
         assert isinstance(request.stream, AsyncByteStream)
 
         try:
+            if (
+                request.url.raw_scheme in (b"http", b"https", b"ws", b"wss")
+                and not request.url.raw_host
+            ):
+                raise LocalProtocolError("Request URL is missing a host.")
             if request.url.port is not None and not (0 <= request.url.port <= 65535):
                 raise ConnectError(f"Invalid port: {request.url.port}")
             if self._proxy_port is not None and not (0 <= self._proxy_port <= 65535):

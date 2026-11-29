@@ -1226,15 +1226,18 @@ class Response:
             return self
 
         if self.has_redirect_location:
-            raw_location = self.headers["location"]
-            location = raw_location
-            try:
-                parsed_location = URL(raw_location)
-            except InvalidURL:  # pragma: no cover
-                pass
-            else:
-                if ":" in parsed_location._uri_reference.userinfo:
-                    location = parsed_location._masked_str()
+            masked_locations: list[str] = []
+            for raw_location in self.headers.get_list("location"):
+                masked_location = raw_location
+                try:
+                    parsed_location = URL(raw_location.strip())
+                except InvalidURL:
+                    pass
+                else:
+                    if ":" in parsed_location._uri_reference.userinfo:
+                        masked_location = parsed_location._masked_str()
+                masked_locations.append(masked_location)
+            location = ", ".join(masked_locations)
             message = (
                 "{error_type} '{0.status_code} {0.reason_phrase}' for url '{url}'\n"
                 "Redirect location: '{location}'\n"

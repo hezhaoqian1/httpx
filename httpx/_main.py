@@ -465,6 +465,7 @@ def handle_help(
     "--no-verify",
     "verify",
     is_flag=True,
+    flag_value=False,
     default=True,
     help="Disable SSL verification.",
 )
@@ -548,7 +549,7 @@ def main(
             with client.stream(
                 method,
                 url,
-                params=list(params),
+                params=list(params) or None,
                 content=request_content,
                 data=grouped_data,
                 files=files,

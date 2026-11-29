@@ -3,7 +3,7 @@
 - **Workspace**: `D:\oss-labs\httpx`
 - **Branch**: `ai-lab/httpx-hardening` (Base: `e347fb5`, HTTPX `0.29.0`)
 - **Python Toolchain**: `venv\Scripts\python.exe` (CPython 3.12.14), `venv\Scripts\pytest.exe`, `venv\Scripts\mypy.exe`, `venv\Scripts\ruff.exe`, `venv\Scripts\coverage.exe`
-- **Heartbeat Task**: `b49efedc-9fc6-4493-991b-722e904626f1/task-3417` (`*/15 * * * *`, `IsDaemon: true`; silent when idle — zero tool calls and no chat recap; update `HOURLY_BRIEF.md` only on commits, milestones, or new decisions)
+- **Heartbeat Task**: `b49efedc-9fc6-4493-991b-722e904626f1/task-3571` (`*/15 * * * *`, `IsDaemon: true`; silent when idle — zero tool calls and no chat recap; update `HOURLY_BRIEF.md` only on commits, milestones, or new decisions)
 
 ## Subagent Lifecycle & Small-Batch Commit Policy (Effective 2026-11-29 01:23 +08:00)
 - **Persistent Role-Pinned Subagents (User Directive 01:23, Mandatory)**:
@@ -15,7 +15,7 @@
 ## Active Persistent Subagent Roster
 | Role | Type | `conversationId` | Ownership / Scope | Status |
 |---|---|---|---|---|
-| **Read-Only Reviewer & Protocol Auditor** | `research` | `1ea899e7-aa96-4830-96e7-c63d2ddaef81` | Read-only pre-commit diff review (`VERDICT: APPROVE` / `REQUEST_CHANGES`) & targeted protocol/decoder audits (ZERO writes) | Active (idle — approved Track B D4 v2, ready for next slice) |
+| **Read-Only Reviewer & Protocol Auditor** | `research` | `1ea899e7-aa96-4830-96e7-c63d2ddaef81` | Read-only pre-commit diff review (`VERDICT: APPROVE` / `REQUEST_CHANGES`) & targeted protocol/decoder audits (ZERO writes) | Active (idle — approved PR-20A v2, ready for next slice) |
 
 ## Retired Persistent Subagents — Final Handover Log (DO NOT revive/dispatch)
 
@@ -72,7 +72,9 @@
 41. `bb62da4` `fix(client,transport): preserve base_url query/fragments, harden redirect Location/port, and forward proxy pool options` (PR-19A; `VERDICT: APPROVE`; `5 failed -> 177 passed`, `24/24` modified lines + `76/76` & `10/10` branches = 100%; `2,476 passed, 0 failed`)
 42. `25e002b` `fix(multipart): reject quoted boundary trailing junk and conflicting duplicate boundaries` (PR-19B; `VERDICT: APPROVE`; `26 failed -> 187 passed`, 100% stmt+branch on modified `_multipart.py` lines & `34/34` + `2/2` test lines; `2,513 passed, 0 failed, 1 skipped`)
 43. `b1b01d8` `fix(urlparse): preserve sibling credentials in copy_with and enforce LDH labels in punycode fallback` (PR-19C; `VERDICT: APPROVE`; `23 failed -> 882 passed`, 100% stmt+branch on modified `_urlparse.py` lines & `85/85` + `2/2` test lines; `2,548 passed, 0 failed, 1 skipped`)
-44. Track B D4 (committing now): verified `encode/httpcore` HTTP/2 `O(N²)` upload + non-HoL reader coordinator (`_flow_epoch`, `RST_STREAM` upload unblock, atomic `_events`) + C1/C2/C3/C4 patch (`benchmarks/lab/patches/httpcore_h2_upload_and_hol.patch`) & `tests/lab/test_httpcore_h2_patch.py` (`VERDICT: APPROVE`; `8/8` = `711/711` stmts + `98/98` branches = 100%; stock `2,556 passed`, isolated D4-patched `2,548 passed`, zero `venv/` edits)
+44. `39048b3` `perf(lab): add verified httpcore D4 HTTP/2 upload, non-HoL reader, and frame-size patch` (`VERDICT: APPROVE`; `8/8` = `711/711` stmts + `98/98` branches = 100%; stock `2,556 passed`, isolated D4-patched `2,548 passed`, zero `venv/` edits)
+45. `9cec6c2` / `03efa61` `docs(lab): record final closed conclusion of decoder exception-swallowing audit in HOURLY_BRIEF` (0 remaining decoder swallowing paths)
+46. PR-20A (committing now): fix `QueryParams.__hash__` contract, prevent `URL.join()` schemeless-colon & hostless-`//` hijacks, and harden `Timeout`/`Limits` validation (`VERDICT: APPROVE`; `19 failed -> 168 passed`, 100% stmt+branch on modified & `74/74` + `2/2` test lines; `2,577 passed, 0 failed, 1 skipped`)
 - **Upstream PR branches pushed to `github` fork (`origin/master` `e347fb5`)**: `upstream/harden-digest-auth` (`7d2405a`), `upstream/harden-multipart-headers` (`c9a1e27`), `upstream/harden-redirect-and-url-parsing` (`a06eb70`).
 
 ## Environment Notes

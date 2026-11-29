@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import os
 import typing
 
@@ -69,6 +70,11 @@ def create_ssl_context(
     return ctx
 
 
+def _validate_non_nan(name: str, value: float | None) -> None:
+    if isinstance(value, float) and math.isnan(value):
+        raise ValueError(f"{name!r} must not be NaN.")
+
+
 class Timeout:
     """
     Timeout configuration.
@@ -94,16 +100,34 @@ class Timeout:
     ) -> None:
         if isinstance(timeout, Timeout):
             # Passed as a single explicit Timeout.
-            assert connect is UNSET
-            assert read is UNSET
-            assert write is UNSET
-            assert pool is UNSET
+            if not (
+                isinstance(connect, UnsetType)
+                and isinstance(read, UnsetType)
+                and isinstance(write, UnsetType)
+                and isinstance(pool, UnsetType)
+            ):
+                raise ValueError(
+                    "Cannot specify individual timeout parameters "
+                    "alongside a Timeout instance."
+                )
             self.connect = timeout.connect  # type: typing.Optional[float]
             self.read = timeout.read  # type: typing.Optional[float]
             self.write = timeout.write  # type: typing.Optional[float]
             self.pool = timeout.pool  # type: typing.Optional[float]
         elif isinstance(timeout, tuple):
             # Passed as a tuple.
+            if not (
+                isinstance(connect, UnsetType)
+                and isinstance(read, UnsetType)
+                and isinstance(write, UnsetType)
+                and isinstance(pool, UnsetType)
+            ):
+                raise ValueError(
+                    "Cannot specify individual timeout parameters "
+                    "alongside a timeout tuple."
+                )
+            if len(timeout) < 2 or len(timeout) > 4:
+                raise ValueError("Timeout tuple must contain 2, 3, or 4 elements.")
             self.connect = timeout[0]
             self.read = timeout[1]
             self.write = None if len(timeout) < 3 else timeout[2]
@@ -128,6 +152,14 @@ class Timeout:
             self.read = timeout if isinstance(read, UnsetType) else read
             self.write = timeout if isinstance(write, UnsetType) else write
             self.pool = timeout if isinstance(pool, UnsetType) else pool
+
+        for name, value in (
+            ("connect", self.connect),
+            ("read", self.read),
+            ("write", self.write),
+            ("pool", self.pool),
+        ):
+            _validate_non_nan(name, value)
 
     def as_dict(self) -> dict[str, float | None]:
         return {
@@ -177,6 +209,11 @@ class Limits:
         max_keepalive_connections: int | None = None,
         keepalive_expiry: float | None = 5.0,
     ) -> None:
+        if max_connections is not None and max_connections < 0:
+            raise ValueError("'max_connections' must be non-negative.")
+        if max_keepalive_connections is not None and max_keepalive_connections < 0:
+            raise ValueError("'max_keepalive_connections' must be non-negative.")
+        _validate_non_nan("keepalive_expiry", keepalive_expiry)
         self.max_connections = max_connections
         self.max_keepalive_connections = max_keepalive_connections
         self.keepalive_expiry = keepalive_expiry

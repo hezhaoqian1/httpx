@@ -371,7 +371,24 @@ class URL:
         """
         from urllib.parse import urljoin
 
-        return URL(urljoin(str(self), str(URL(url))))
+        target = url if isinstance(url, URL) else URL(url)
+        ref = target._uri_reference
+        if ref.scheme and not ref.authority and ref.path.startswith("//"):
+            return URL(target)
+        if not ref.scheme and not ref.authority and ":" in ref.path.split("/", 1)[0]:
+            base_ref = self._uri_reference
+            if base_ref.authority and not base_ref.path:
+                merged_path = "/" + ref.path
+            elif "/" in base_ref.path:
+                merged_path = base_ref.path.rsplit("/", 1)[0] + "/" + ref.path
+            else:
+                merged_path = ref.path
+            return self.copy_with(
+                path=merged_path,
+                query=None if ref.query is None else ref.query.encode("ascii"),
+                fragment=ref.fragment,
+            )
+        return URL(urljoin(str(self), str(target)))
 
     def __hash__(self) -> int:
         return hash(str(self))
@@ -639,7 +656,7 @@ class QueryParams(typing.Mapping[str, str]):
         return bool(self._dict)
 
     def __hash__(self) -> int:
-        return hash(str(self))
+        return hash(tuple(sorted(self.multi_items())))
 
     def __eq__(self, other: typing.Any) -> bool:
         if not isinstance(other, self.__class__):

@@ -23,9 +23,9 @@ All candidates are **ordered strictly by severity** (`CRITICAL` → `HIGH` → `
 | D4 | **HIGH** | Perf + HoL (`encode/httpcore`) | HTTP/2 O(N²) upload slicing fix (`11.9x` faster 4 MiB POST), `_read_lock` FIFO HoL fix (`-80%` tail), empty-write storm (`99.2%`), `SETTINGS` window/frame tuning & mux coalescing | *(Verified Prototype)* | `httpcore/_async/http2.py`, `httpcore/_sync/http2.py`, `httpcore/_synchronization.py` | Verified (Paired Loopback) | Downstream Proposal |
 | D5 | **HIGH** | Perf (`python-hyper/h2`, `hyperframe`) | Eliminate eager `repr(frame)` in `H2Connection._receive_frame` (`connection.py:1543`) & O(N) `binascii.hexlify` in `_raw_data_repr` (`frame.py:913-919`) (`-12.0%` to `-13.9%` H2 stream) | `h2_lazy_trace_logging.patch`, `hyperframe_bounded_dataframe_repr.patch` | `h2/connection.py`, `hyperframe/frame.py` | 100.0% (`test_h2_and_hyperframe_patches.py`) | Downstream Proposal + Patches |
 
-## Standalone `origin/master@e347fb5` PR Branches Ready for Upstream Submission (10 Branches)
+## Standalone `origin/master@e347fb5` PR Branches Ready for Upstream Submission (16 Branches)
 
-All 10 branches below are cut directly on `encode/httpx@e347fb5` with zero lab docs, 100% modified-line coverage, `ruff` + `mypy --strict` green, upstream offline pytest green, and independent read-only `VERDICT: APPROVE`:
+All 16 branches below are cut directly on `encode/httpx@e347fb5` with zero lab docs, 100% modified-line coverage, `ruff` + `mypy --strict` green, upstream offline pytest green, and independent read-only `VERDICT: APPROVE`:
 
 | # | Branch | Commit | Scope | Upstream Pytest | `github` Fork Status |
 |---:|---|---|---|---|---|
@@ -39,8 +39,14 @@ All 10 branches below are cut directly on `encode/httpx@e347fb5` with zero lab d
 | 8 | `upstream/fix-custom-bytestream-cleanup` | `07dfd95` | `httpx/_content.py`, `tests/test_content.py` | 1,412 passed | Local (pending GCM auth) |
 | 9 | `upstream/fix-cli-query-and-no-verify` | `cbeb1d9` | `httpx/_main.py`, `tests/test_main.py` | 1,410 passed | Local (pending GCM auth) |
 | 10 | `upstream/fix-cookies-delete-clear-idempotency` | `c8363ee` | `httpx/_models.py`, `tests/models/test_cookies.py` | 1,411 passed | Local (pending GCM auth) |
+| 11 | `upstream/fix-transport-and-mount-validation` | `a85a60f` | `httpx/_client.py`, `tests/client/test_client.py` | 93 + 69 proxies passed | Local (pending GCM auth) |
+| 12 | `upstream/fix-cookie-supercookie-and-secure-eviction` | `5688e1a` | `httpx/_models.py` (incl. `GA-1` expired `Set-Cookie`), `tests/models/test_cookies.py` | 1,019 passed | Local (pending GCM auth) |
+| 13 | `upstream/fix-url-smuggling-and-cred-escaping` | `fab8d7c` | `httpx/_urlparse.py`, `httpx/_urls.py`, `tests/models/test_url.py` | 786 passed (563 WHATWG) | Local (pending GCM auth) |
+| 14 | `upstream/fix-response-elapsed-closed` | `634941b` | `httpx/_client.py`, `tests/client/test_client.py` | 105 passed | Local (pending GCM auth) |
+| 15 | `upstream/fix-response-cookies-pickle` | `5b5b042` | `httpx/_models.py`, `tests/models/test_responses.py` | 125 passed | Local (pending GCM auth) |
+| 16 | `upstream/fix-limits-and-timeout-validation` | `3517a1c` | `httpx/_config.py`, `tests/test_config.py` | 54 passed | Local (pending GCM auth) |
 
-*(Additional high-value Wave 10/11 candidates verified on `ai-lab/httpx-hardening` ready to split into standalone `upstream/*` branches on demand: PR-35A cookie supercookie & Secure eviction `626a672`, PR-35B/D/E/I request stream cleanup `2d70fc3`/`2482f53`/`b7d4bc5`/`7a25357`, PR-35C/H URL smuggling & credential escaping `c1500a6`/`47fa537`, PR-35F WSGI stream polarity `22fc17d`, PR-33A/B/C elapsed/pickle/mount validation `1939749`/`8fe81b8`/`eda28d0`, PR-34B `DigestAuth` thread safety `946373f`.)*
+*(Additional high-value Wave 11/12 candidates verified on `ai-lab/httpx-hardening` ready to split into standalone `upstream/*` branches on demand: PR-35B/D/E/I request stream cleanup `2d70fc3`/`2482f53`/`b7d4bc5`/`7a25357`, PR-35F/36C WSGI polarity & PEP 3333 `PATH_INFO`/`SERVER_NAME` `22fc17d`/`2779d60`, PR-36A/B mutable `bytearray`/`memoryview` snapshot `677fbd9`/`68365bb`, PR-36D/E `Headers` re-normalization & lookup guards `3bf826d`/`8323875`, PR-36F `TextDecoder` disallowed codecs `e76848c`, PR-36I CLI hardening `bf53560`, PR-36J `max_redirects` validation `df351f0`, PR-34B `DigestAuth` thread safety `946373f`.)*
 
 ---
 

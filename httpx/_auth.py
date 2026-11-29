@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import os
 import re
 import time
 import typing
 from base64 import b64encode
+
+import idna
 
 from ._exceptions import ProtocolError
 from ._models import (
@@ -384,6 +387,32 @@ class FunctionAuth(Auth):
         yield self._func(request)
 
 
+def _build_basic_auth_header(username: str | bytes, password: str | bytes) -> str:
+    user_bytes = to_bytes(username)
+    if b":" in user_bytes:
+        raise ValueError("Basic auth username must not contain ':'.")
+    userpass = b":".join((user_bytes, to_bytes(password)))
+    token = b64encode(userpass).decode()
+    return f"Basic {token}"
+
+
+def _normalize_netrc_host(host: str) -> str:
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
+    normalized = host.removesuffix(".").lower()
+    if ":" in normalized:
+        try:
+            return ipaddress.IPv6Address(normalized).compressed
+        except ValueError:
+            return normalized
+    if not normalized.isascii():
+        try:
+            return idna.encode(normalized).decode("ascii").lower()
+        except idna.IDNAError:
+            return normalized
+    return normalized
+
+
 class BasicAuth(Auth):
     """
     Allows the 'auth' argument to be passed as a (username, password) pair,
@@ -398,9 +427,7 @@ class BasicAuth(Auth):
         yield request
 
     def _build_auth_header(self, username: str | bytes, password: str | bytes) -> str:
-        userpass = b":".join((to_bytes(username), to_bytes(password)))
-        token = b64encode(userpass).decode()
-        return f"Basic {token}"
+        return _build_basic_auth_header(username, password)
 
 
 class NetRCAuth(Auth):
@@ -414,9 +441,22 @@ class NetRCAuth(Auth):
         import netrc
 
         self._netrc_info = netrc.netrc(file)
+        self._hosts: dict[str, tuple[str, str | None, str | None]] = {
+            _normalize_netrc_host(host): auth_tuple
+            for host, auth_tuple in self._netrc_info.hosts.items()
+            if host != "default"
+        }
 
     def auth_flow(self, request: Request) -> typing.Generator[Request, Response, None]:
-        auth_info = self._netrc_info.authenticators(request.url.host)
+        host = (
+            canonical_host(request.url.raw_host)
+            .decode("ascii")
+            .removesuffix(".")
+            .lower()
+        )
+        auth_info = self._hosts.get(host)
+        if auth_info is None:
+            auth_info = self._netrc_info.hosts.get("default")
         if auth_info is None or not auth_info[2]:
             # The netrc file did not have authentication credentials for this host.
             yield request
@@ -428,9 +468,7 @@ class NetRCAuth(Auth):
             yield request
 
     def _build_auth_header(self, username: str | bytes, password: str | bytes) -> str:
-        userpass = b":".join((to_bytes(username), to_bytes(password)))
-        token = b64encode(userpass).decode()
-        return f"Basic {token}"
+        return _build_basic_auth_header(username, password)
 
 
 class DigestAuth(Auth):

@@ -490,6 +490,10 @@ class BaseClient:
         if auth is None:
             return None
         elif isinstance(auth, tuple):
+            if len(auth) != 2:
+                raise ValueError(
+                    "Auth tuple must be a 2-tuple of (username, password)."
+                )
             return BasicAuth(username=auth[0], password=auth[1])
         elif isinstance(auth, Auth):
             return auth
@@ -1029,10 +1033,20 @@ class Client(BaseClient):
                 history=history,
             )
 
-        auth_flow = auth.sync_auth_flow(request)
+        auth_flow: typing.Generator[Request, Response, None] | None = None
         response: Response | None = None
         try:
-            request = next(auth_flow)
+            try:
+                auth_flow = auth.sync_auth_flow(request)
+                request = next(auth_flow)
+            except BaseException:
+                if isinstance(request.stream, SyncByteStream) and not (
+                    auth.requires_request_body
+                    and getattr(auth.sync_auth_flow, "__func__", None)
+                    is _DEFAULT_SYNC_AUTH_FLOW
+                ):
+                    _close_request_stream_on_error(request.stream)
+                raise
 
             while True:
                 response = self._send_handling_redirects(
@@ -1056,12 +1070,13 @@ class Client(BaseClient):
 
                 response = None
         finally:
-            try:
-                auth_flow.close()
-            except BaseException:
-                if response is not None:
-                    response.close()
-                raise
+            if auth_flow is not None:
+                try:
+                    auth_flow.close()
+                except BaseException:
+                    if response is not None:
+                        response.close()
+                    raise
 
     def _send_handling_redirects(
         self,
@@ -1822,10 +1837,20 @@ class AsyncClient(BaseClient):
                 history=history,
             )
 
-        auth_flow = auth.async_auth_flow(request)
+        auth_flow: typing.AsyncGenerator[Request, Response] | None = None
         response: Response | None = None
         try:
-            request = await auth_flow.__anext__()
+            try:
+                auth_flow = auth.async_auth_flow(request)
+                request = await auth_flow.__anext__()
+            except BaseException:
+                if isinstance(request.stream, AsyncByteStream) and not (
+                    auth.requires_request_body
+                    and getattr(auth.async_auth_flow, "__func__", None)
+                    is _DEFAULT_ASYNC_AUTH_FLOW
+                ):
+                    await _aclose_request_stream_on_error(request.stream)
+                raise
 
             while True:
                 response = await self._send_handling_redirects(
@@ -1849,13 +1874,14 @@ class AsyncClient(BaseClient):
 
                 response = None
         finally:
-            try:
-                with _shield_cancellation():
-                    await auth_flow.aclose()
-            except BaseException:
-                if response is not None:
-                    await response.aclose()
-                raise
+            if auth_flow is not None:
+                try:
+                    with _shield_cancellation():
+                        await auth_flow.aclose()
+                except BaseException:
+                    if response is not None:
+                        await response.aclose()
+                    raise
 
     async def _send_handling_redirects(
         self,

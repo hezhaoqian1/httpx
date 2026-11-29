@@ -1296,9 +1296,14 @@ class Client(BaseClient):
             )
 
         response.request = request
-        response.stream = BoundSyncStream(
-            response.stream, response=response, start=start
-        )
+        if response.is_closed:
+            if not hasattr(response, "_elapsed"):
+                elapsed = time.perf_counter() - start
+                response.elapsed = datetime.timedelta(seconds=elapsed)
+        else:
+            response.stream = BoundSyncStream(
+                response.stream, response=response, start=start
+            )
         try:
             if (
                 isinstance(request.stream, IteratorByteStream)
@@ -2114,9 +2119,14 @@ class AsyncClient(BaseClient):
                 "Attempted to return a sync response stream from an async transport."
             )
         response.request = request
-        response.stream = BoundAsyncStream(
-            response.stream, response=response, start=start
-        )
+        if response.is_closed:
+            if not hasattr(response, "_elapsed"):
+                elapsed = time.perf_counter() - start
+                response.elapsed = datetime.timedelta(seconds=elapsed)
+        else:
+            response.stream = BoundAsyncStream(
+                response.stream, response=response, start=start
+            )
         try:
             if (
                 isinstance(request.stream, AsyncIteratorByteStream)

@@ -2535,11 +2535,7 @@ class _StrictCookieJar(CookieJar):
         super().clear(domain, path, name)
 
 
-def _scope_cookies_for_url(
-    cookies: CookieTypes | None, url: URL | str
-) -> CookieTypes | None:
-    if not cookies or not isinstance(cookies, (dict, list)):
-        return cookies
+def _cookie_scope_for_url(url: URL | str) -> tuple[str, str, bool]:
     parsed_url = url if isinstance(url, URL) else URL(url)
     raw_host = canonical_host(parsed_url.raw_host).decode("ascii").lower()
     if not raw_host:
@@ -2548,7 +2544,63 @@ def _scope_cookies_for_url(
         domain = f"[{raw_host}]" if "." in raw_host else f"[{raw_host}].local"
     else:
         domain = raw_host
-    secure = parsed_url.scheme == "https"
+    return raw_host, domain, parsed_url.scheme == "https"
+
+
+def _scope_cookies_for_url(
+    cookies: CookieTypes | None, url: URL | str
+) -> CookieTypes | None:
+    if not cookies or not isinstance(cookies, (dict, list, Cookies, CookieJar)):
+        return cookies
+    if isinstance(cookies, (Cookies, CookieJar)):
+        source_jar = cookies.jar if isinstance(cookies, Cookies) else cookies
+        if not any(cookie.domain == "" for cookie in source_jar):
+            return cookies
+        raw_host, domain, secure = _cookie_scope_for_url(url)
+        policy = getattr(source_jar, "_policy", None)
+        use_strict_policy = (
+            policy is None
+            or type(policy) is DefaultCookiePolicy
+            or isinstance(policy, _StrictCookiePolicy)
+        )
+        if policy is None or type(policy) is DefaultCookiePolicy:
+            scoped = Cookies()
+        else:
+            jar_cls = _StrictCookieJar if use_strict_policy else CookieJar
+            scoped = Cookies(jar_cls(policy=policy))
+        if not use_strict_policy and domain and "." not in domain:
+            domain = f"{domain}.local"
+        for cookie in source_jar:
+            if cookie.domain == "":
+                rest = dict(getattr(cookie, "_rest", {}))
+                if raw_host:
+                    rest["_httpx_host"] = raw_host
+                scoped.jar.set_cookie(
+                    Cookie(
+                        version=cookie.version,
+                        name=cookie.name,
+                        value=cookie.value,
+                        port=cookie.port,
+                        port_specified=cookie.port_specified,
+                        domain=domain,
+                        domain_specified=False,
+                        domain_initial_dot=False,
+                        path=cookie.path,
+                        path_specified=cookie.path_specified,
+                        secure=cookie.secure or secure,
+                        expires=cookie.expires,
+                        discard=cookie.discard,
+                        comment=cookie.comment,
+                        comment_url=cookie.comment_url,
+                        rest=rest,
+                        rfc2109=cookie.rfc2109,
+                    )
+                )
+            else:
+                scoped.jar.set_cookie(cookie)
+        return scoped
+
+    raw_host, domain, secure = _cookie_scope_for_url(url)
     scoped = Cookies()
     items = cookies.items() if isinstance(cookies, dict) else cookies
     for name, value in items:

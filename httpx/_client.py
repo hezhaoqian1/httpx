@@ -199,6 +199,53 @@ def _validate_transport_and_mounts(
                 )
 
 
+def _close_sync_request_stream(
+    stream: SyncByteStream | AsyncByteStream,
+    *,
+    suppress_errors: bool = False,
+) -> None:
+    if isinstance(stream, SyncByteStream):
+        if suppress_errors:
+            try:
+                _close_request_stream_on_error(stream)
+            except Exception:
+                pass
+        else:
+            _close_request_stream_on_error(stream)
+
+
+def _close_sync_request_streams_on_error(
+    request: Request, next_request: Request | None = None
+) -> None:
+    _close_sync_request_stream(request.stream, suppress_errors=True)
+    if next_request is not None and next_request.stream is not request.stream:
+        _close_sync_request_stream(next_request.stream, suppress_errors=True)
+
+
+async def _aclose_async_request_stream(
+    stream: SyncByteStream | AsyncByteStream,
+    *,
+    suppress_errors: bool = False,
+) -> None:
+    if isinstance(stream, AsyncByteStream):
+        with _shield_cancellation():
+            if suppress_errors:
+                try:
+                    await _aclose_request_stream_on_error(stream)
+                except Exception:
+                    pass
+            else:
+                await _aclose_request_stream_on_error(stream)
+
+
+async def _aclose_async_request_streams_on_error(
+    request: Request, next_request: Request | None = None
+) -> None:
+    await _aclose_async_request_stream(request.stream, suppress_errors=True)
+    if next_request is not None and next_request.stream is not request.stream:
+        await _aclose_async_request_stream(next_request.stream, suppress_errors=True)
+
+
 class UseClientDefault:
     """
     For some parameters such as `auth=...` and `timeout=...` we need to be able
@@ -1213,7 +1260,13 @@ class Client(BaseClient):
             return response
 
         except BaseException as exc:
-            response.close()
+            try:
+                response.close()
+            finally:
+                active_request = (
+                    response._request if response._request is not None else request
+                )
+                _close_sync_request_streams_on_error(active_request)
             raise exc
 
     def _send_handling_auth(
@@ -1257,6 +1310,10 @@ class Client(BaseClient):
                     follow_redirects=follow_redirects,
                     history=history,
                 )
+                request = (
+                    response._request if response._request is not None else request
+                )
+                next_request: Request | None = None
                 try:
                     try:
                         next_request = auth_flow.send(response)
@@ -1264,11 +1321,18 @@ class Client(BaseClient):
                         return response
 
                     response.read()
+                    prev_stream = request.stream
                     request = next_request
                     history.append(response)
+                    if next_request.stream is not prev_stream:
+                        _close_sync_request_stream(prev_stream)
 
                 except BaseException as exc:
-                    response.close()
+                    try:
+                        response.close()
+                    finally:
+                        _close_sync_request_streams_on_error(request, next_request)
+                        response = None
                     raise exc
 
                 response = None
@@ -1278,7 +1342,10 @@ class Client(BaseClient):
                     auth_flow.close()
                 except BaseException:
                     if response is not None:
-                        response.close()
+                        try:
+                            response.close()
+                        finally:
+                            _close_sync_request_streams_on_error(request)
                     raise
 
     def _send_handling_redirects(
@@ -1306,6 +1373,7 @@ class Client(BaseClient):
                 raise
 
             response = self._send_single_request(request)
+            next_request: Request | None = None
             try:
                 for hook in self._event_hooks["response"]:
                     hook(response)
@@ -1314,17 +1382,24 @@ class Client(BaseClient):
                 if not response.has_redirect_location:
                     return response
 
-                request = self._build_redirect_request(request, response)
+                next_request = self._build_redirect_request(request, response)
 
                 if follow_redirects:
                     response.read()
+                    prev_stream = request.stream
+                    request = next_request
                     history.append(response)
+                    if next_request.stream is not prev_stream:
+                        _close_sync_request_stream(prev_stream)
                 else:
-                    response.next_request = request
+                    response.next_request = next_request
                     return response
 
             except BaseException as exc:
-                response.close()
+                try:
+                    response.close()
+                finally:
+                    _close_sync_request_streams_on_error(request, next_request)
                 raise exc
 
     def _send_single_request(self, request: Request) -> Response:
@@ -1385,7 +1460,10 @@ class Client(BaseClient):
                     response.reason_phrase,
                 )
         except BaseException:
-            response.close()
+            try:
+                response.close()
+            finally:
+                _close_sync_request_streams_on_error(request)
             raise
 
         return response
@@ -2033,8 +2111,14 @@ class AsyncClient(BaseClient):
             return response
 
         except BaseException as exc:
-            with _shield_cancellation():
-                await response.aclose()
+            try:
+                with _shield_cancellation():
+                    await response.aclose()
+            finally:
+                active_request = (
+                    response._request if response._request is not None else request
+                )
+                await _aclose_async_request_streams_on_error(active_request)
             raise exc
 
     async def _send_handling_auth(
@@ -2078,6 +2162,10 @@ class AsyncClient(BaseClient):
                     follow_redirects=follow_redirects,
                     history=history,
                 )
+                request = (
+                    response._request if response._request is not None else request
+                )
+                next_request: Request | None = None
                 try:
                     try:
                         next_request = await auth_flow.asend(response)
@@ -2085,12 +2173,21 @@ class AsyncClient(BaseClient):
                         return response
 
                     await response.aread()
+                    prev_stream = request.stream
                     request = next_request
                     history.append(response)
+                    if next_request.stream is not prev_stream:
+                        await _aclose_async_request_stream(prev_stream)
 
                 except BaseException as exc:
-                    with _shield_cancellation():
-                        await response.aclose()
+                    try:
+                        with _shield_cancellation():
+                            await response.aclose()
+                    finally:
+                        await _aclose_async_request_streams_on_error(
+                            request, next_request
+                        )
+                        response = None
                     raise exc
 
                 response = None
@@ -2101,8 +2198,11 @@ class AsyncClient(BaseClient):
                         await auth_flow.aclose()
                 except BaseException:
                     if response is not None:
-                        with _shield_cancellation():
-                            await response.aclose()
+                        try:
+                            with _shield_cancellation():
+                                await response.aclose()
+                        finally:
+                            await _aclose_async_request_streams_on_error(request)
                     raise
 
     async def _send_handling_redirects(
@@ -2130,6 +2230,7 @@ class AsyncClient(BaseClient):
                 raise
 
             response = await self._send_single_request(request)
+            next_request: Request | None = None
             try:
                 for hook in self._event_hooks["response"]:
                     await hook(response)
@@ -2139,18 +2240,25 @@ class AsyncClient(BaseClient):
                 if not response.has_redirect_location:
                     return response
 
-                request = self._build_redirect_request(request, response)
+                next_request = self._build_redirect_request(request, response)
 
                 if follow_redirects:
                     await response.aread()
+                    prev_stream = request.stream
+                    request = next_request
                     history.append(response)
+                    if next_request.stream is not prev_stream:
+                        await _aclose_async_request_stream(prev_stream)
                 else:
-                    response.next_request = request
+                    response.next_request = next_request
                     return response
 
             except BaseException as exc:
-                with _shield_cancellation():
-                    await response.aclose()
+                try:
+                    with _shield_cancellation():
+                        await response.aclose()
+                finally:
+                    await _aclose_async_request_streams_on_error(request, next_request)
                 raise exc
 
     async def _send_single_request(self, request: Request) -> Response:
@@ -2211,8 +2319,11 @@ class AsyncClient(BaseClient):
                     response.reason_phrase,
                 )
         except BaseException:
-            with _shield_cancellation():
-                await response.aclose()
+            try:
+                with _shield_cancellation():
+                    await response.aclose()
+            finally:
+                await _aclose_async_request_streams_on_error(request)
             raise
 
         return response

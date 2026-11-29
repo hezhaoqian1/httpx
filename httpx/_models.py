@@ -1807,6 +1807,10 @@ def _normalize_cookie_host(host: str) -> str:
 def _parse_cookie_ip(
     host: str,
 ) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    if not host or (
+        ":" not in host and not (host[-1].isascii() and host[-1].isdigit())
+    ):
+        return None
     try:
         return ipaddress.ip_address(host)
     except ValueError:
@@ -1814,8 +1818,24 @@ def _parse_cookie_ip(
 
 
 def _raw_request_cookie_host(request: urllib.request.Request) -> str:
+    cached: str | None = getattr(request, "_httpx_raw_host", None)
+    if cached is not None:
+        return cached
     hostname = urllib.parse.urlsplit(request.get_full_url()).hostname
-    return (hostname or request.host).lower().strip("[]")
+    return (hostname or request.host or "").lower().strip("[]")
+
+
+def _cookie_jar_is_empty(jar: CookieJar) -> bool:
+    cookies_by_domain: dict[str, dict[str, dict[str, Cookie]]] = jar.__dict__[
+        "_cookies"
+    ]
+    if not cookies_by_domain:
+        return True
+    for paths in cookies_by_domain.values():
+        for cookies_by_name in paths.values():
+            if cookies_by_name:
+                return False
+    return True
 
 
 def _normalize_cookie_domain(domain: str) -> str:
@@ -2045,7 +2065,9 @@ class Cookies(typing.MutableMapping[str, str]):
         """
         Sets an appropriate 'Cookie:' HTTP header on the `Request`.
         """
-        if type(self.jar) in (CookieJar, _StrictCookieJar) and len(self.jar) == 0:
+        if type(self.jar) in (CookieJar, _StrictCookieJar) and _cookie_jar_is_empty(
+            self.jar
+        ):
             return
 
         urllib_request = self._CookieCompatRequest(request)
@@ -2165,6 +2187,8 @@ class Cookies(typing.MutableMapping[str, str]):
         return (cookie.name for cookie in self.jar)
 
     def __bool__(self) -> bool:
+        if type(self.jar) in (CookieJar, _StrictCookieJar):
+            return not _cookie_jar_is_empty(self.jar)
         for _ in self.jar:
             return True
         return False
@@ -2186,24 +2210,95 @@ class Cookies(typing.MutableMapping[str, str]):
         """
 
         def __init__(self, request: Request) -> None:
+            self.request = request
+            self._removed_headers: set[str] | None = None
             compat_url = request.url
-            if compat_url.userinfo:
+            if compat_url._uri_reference.userinfo:
                 compat_url = compat_url.copy_with(userinfo=None)
-            raw_host = compat_url.raw_host
-            if b":" in raw_host:
-                canon_host = canonical_host(raw_host)
+            raw_host = compat_url._uri_reference.host
+            if ":" in raw_host:
+                canon_host = canonical_host(raw_host.encode("ascii")).decode("ascii")
                 if canon_host != raw_host:
-                    compat_url = compat_url.copy_with(host=canon_host.decode("ascii"))
+                    compat_url = compat_url.copy_with(host=canon_host)
+                    raw_host = canon_host
+            raw_host_str = raw_host.lower()
+            self._httpx_raw_host = raw_host_str
+            origin_req_host: str | None = (
+                (f"[{raw_host_str}]" if ":" in raw_host_str else raw_host_str)
+                if raw_host_str
+                else None
+            )
             super().__init__(
                 url=str(compat_url),
-                headers=dict(request.headers),
+                origin_req_host=origin_req_host,
                 method=request.method,
             )
-            self.request = request
+
+        def has_header(self, header_name: str) -> bool:
+            if self.headers or self.unredirected_hdrs:
+                cap_name = header_name.capitalize()
+                if (
+                    cap_name in self.headers
+                    or header_name in self.headers
+                    or cap_name in self.unredirected_hdrs
+                    or header_name in self.unredirected_hdrs
+                ):
+                    return True
+            if (
+                self._removed_headers is not None
+                and header_name.capitalize() in self._removed_headers
+            ):
+                return False
+            return header_name in self.request.headers
+
+        def get_header(
+            self, header_name: str, default: typing.Any = None
+        ) -> typing.Any:
+            if self.headers or self.unredirected_hdrs:
+                cap_name = header_name.capitalize()
+                for mapping in (self.headers, self.unredirected_hdrs):
+                    if cap_name in mapping:
+                        return mapping[cap_name]
+                    if header_name in mapping:
+                        return mapping[header_name]
+            if (
+                self._removed_headers is not None
+                and header_name.capitalize() in self._removed_headers
+            ):
+                return default
+            return self.request.headers.get(header_name, default)
+
+        def add_header(self, key: str, val: str) -> None:
+            if self._removed_headers is not None:
+                self._removed_headers.discard(key.capitalize())
+            super().add_header(key, val)
 
         def add_unredirected_header(self, key: str, value: str) -> None:
+            if self._removed_headers is not None:
+                self._removed_headers.discard(key.capitalize())
             super().add_unredirected_header(key, value)
             self.request.headers[key] = value
+
+        def remove_header(self, header_name: str) -> None:
+            cap_name = header_name.capitalize()
+            self.headers.pop(header_name, None)
+            self.headers.pop(cap_name, None)
+            self.unredirected_hdrs.pop(header_name, None)
+            self.unredirected_hdrs.pop(cap_name, None)
+            if self._removed_headers is None:
+                self._removed_headers = set()
+            self._removed_headers.add(cap_name)
+
+        def header_items(self) -> list[tuple[str, str]]:
+            removed = self._removed_headers
+            hdrs = {
+                k.capitalize(): v
+                for k, v in self.request.headers.items()
+                if removed is None or k.capitalize() not in removed
+            }
+            hdrs.update(self.unredirected_hdrs)
+            hdrs.update(self.headers)
+            return list(hdrs.items())
 
     class _CookieCompatResponse:
         """

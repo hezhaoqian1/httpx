@@ -5,7 +5,7 @@ import functools
 import typing
 
 from .._content import AsyncIteratorByteStream
-from .._models import Request, Response, _shield_cancellation
+from .._models import Headers, Request, Response, _shield_cancellation
 from .._types import AsyncByteStream
 from .base import AsyncBaseTransport
 from .default import _aclose_request_stream_on_error
@@ -132,7 +132,7 @@ class ASGITransport(AsyncBaseTransport):
 
         # Response.
         status_code: int | None = None
-        response_headers: typing.Any = None
+        response_headers: Headers | None = None
         body_parts: list[bytes] = []
         response_started = False
         response_complete = create_event()
@@ -156,9 +156,15 @@ class ASGITransport(AsyncBaseTransport):
                 raw_headers = message.get("headers", [])
                 if raw_headers is None:
                     raw_headers = []
+                if isinstance(raw_headers, (str, bytes, bytearray, memoryview)):
+                    raise TypeError(
+                        "ASGI 'http.response.start' message 'headers' must be an"
+                        " iterable of (name, value) pairs."
+                    )
+                validated_headers = Headers(raw_headers)
 
                 status_code = raw_status
-                response_headers = raw_headers
+                response_headers = validated_headers
                 response_started = True
 
             elif message["type"] == "http.response.body":
@@ -173,6 +179,13 @@ class ASGITransport(AsyncBaseTransport):
                         " response was completed."
                     )
                 body = message.get("body", b"")
+                if type(body) is not bytes:
+                    if isinstance(body, (bytes, bytearray, memoryview)):
+                        body = bytes(body)
+                    else:
+                        raise TypeError(
+                            "ASGI 'http.response.body' message 'body' must be bytes."
+                        )
                 more_body = message.get("more_body", False)
 
                 if body and request.method != "HEAD":
@@ -223,7 +236,7 @@ class ASGITransport(AsyncBaseTransport):
                 response_complete.set()
                 if status_code is None:
                     status_code = 500
-                    response_headers = {}
+                    response_headers = None
             except BaseException:
                 failed = True
                 raise

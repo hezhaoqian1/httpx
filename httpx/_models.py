@@ -754,12 +754,10 @@ class Headers(typing.MutableMapping[str, str]):
         Retains insertion order.
         """
         if not self._explicit_encoding:
-            if key.isascii() and value.isascii():
+            try:
                 set_key = key.encode("ascii")
                 set_value = value.encode("ascii")
-                lookup_key = set_key.lower()
-                is_ascii_write = True
-            else:
+            except UnicodeEncodeError:
                 set_key = key.encode("utf-8")
                 set_value = value.encode("utf-8")
                 lookup_key = key.lower().encode("utf-8")
@@ -776,39 +774,41 @@ class Headers(typing.MutableMapping[str, str]):
                             )
                         )
                     self._list = reencoded
-                is_ascii_write = False
+            else:
+                lookup_key = set_key.lower()
+                header_list = self._list
+                found_indexes = [
+                    i for i, item in enumerate(header_list) if item[1] == lookup_key
+                ]
+                if found_indexes:
+                    header_list[found_indexes[0]] = (set_key, lookup_key, set_value)
+                    if len(found_indexes) > 1:
+                        for idx in reversed(found_indexes[1:]):
+                            del header_list[idx]
+                    if self._encoding != "ascii":
+                        self._encoding = None
+                else:
+                    header_list.append((set_key, lookup_key, set_value))
+                return
         else:
             encoding = self._encoding or "utf-8"
             set_key = key.encode(encoding)
             set_value = value.encode(encoding)
             lookup_key = key.lower().encode(encoding)
-            is_ascii_write = False
 
         header_list = self._list
-        first_idx = -1
-        dup_indexes: list[int] | None = None
-        for idx, (_, item_key, _) in enumerate(header_list):
-            if item_key == lookup_key:
-                if first_idx == -1:
-                    first_idx = idx
-                elif dup_indexes is None:
-                    dup_indexes = [idx]
-                else:
-                    dup_indexes.append(idx)
-
-        if first_idx != -1:
-            header_list[first_idx] = (set_key, lookup_key, set_value)
-            if dup_indexes is not None:
-                for idx in reversed(dup_indexes):
+        found_indexes = [
+            i for i, item in enumerate(header_list) if item[1] == lookup_key
+        ]
+        if found_indexes:
+            header_list[found_indexes[0]] = (set_key, lookup_key, set_value)
+            if len(found_indexes) > 1:
+                for idx in reversed(found_indexes[1:]):
                     del header_list[idx]
-            if not self._explicit_encoding and (
-                not is_ascii_write or self._encoding != "ascii"
-            ):
-                self._encoding = None
         else:
             header_list.append((set_key, lookup_key, set_value))
-            if not self._explicit_encoding and not is_ascii_write:
-                self._encoding = None
+        if not self._explicit_encoding:
+            self._encoding = None
 
     def __delitem__(self, key: str) -> None:
         """

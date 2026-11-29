@@ -7,7 +7,6 @@ See: https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Content-Encoding
 from __future__ import annotations
 
 import codecs
-import io
 import typing
 import zlib
 
@@ -264,18 +263,20 @@ class ZStandardDecoder(ContentDecoder):
             raise DecodingError("Unexpected trailing data after zstd stream")
         assert zstandard is not None
         self.seen_data = True
-        output = io.BytesIO()
         try:
             if self.decompressor.eof:
                 self.decompressor = zstandard.ZstdDecompressor().decompressobj()
-            output.write(self.decompressor.decompress(data))
+            output: bytes = self.decompressor.decompress(data)
+            if not (self.decompressor.eof and self.decompressor.unused_data):
+                return output
+            parts = [output]
             while self.decompressor.eof and self.decompressor.unused_data:
                 unused_data = self.decompressor.unused_data
                 self.decompressor = zstandard.ZstdDecompressor().decompressobj()
-                output.write(self.decompressor.decompress(unused_data))
+                parts.append(self.decompressor.decompress(unused_data))
+            return b"".join(parts)
         except zstandard.ZstdError as exc:
             raise DecodingError(str(exc)) from exc
-        return output.getvalue()
 
     def flush(self) -> bytes:
         if not self.seen_data or self._flushed:
@@ -320,10 +321,13 @@ class ByteChunker:
     Handles returning byte content in fixed-size chunks.
     """
 
+    __slots__ = ("_buffer", "_buffer_len", "_chunk_size")
+
     def __init__(self, chunk_size: int | None = None) -> None:
         if chunk_size is not None and chunk_size <= 0:
             raise ValueError("chunk_size must be a positive integer.")
-        self._buffer = bytearray()
+        self._buffer: list[bytes] = []
+        self._buffer_len = 0
         self._chunk_size = chunk_size
 
     def decode(self, content: bytes) -> list[bytes]:
@@ -335,30 +339,53 @@ class ByteChunker:
         if chunk_size is None:
             return [content]
 
-        if not self._buffer:
-            if len(content) < chunk_size:
-                self._buffer.extend(content)
+        buf = self._buffer
+        content_len = len(content)
+        if not buf:
+            if content_len < chunk_size:
+                buf.append(content)
+                self._buffer_len = content_len
                 return []
-            end = (len(content) // chunk_size) * chunk_size
+            if content_len == chunk_size:
+                return [content]
+            end = (content_len // chunk_size) * chunk_size
             chunks = [content[i : i + chunk_size] for i in range(0, end, chunk_size)]
-            if end < len(content):
-                self._buffer.extend(content[end:])
+            if end < content_len:
+                buf.append(content[end:])
+                self._buffer_len = content_len - end
             return chunks
 
-        self._buffer.extend(content)
-        if len(self._buffer) < chunk_size:
+        buf.append(content)
+        total = self._buffer_len + content_len
+        if total < chunk_size:
+            self._buffer_len = total
             return []
 
-        end = (len(self._buffer) // chunk_size) * chunk_size
-        data = bytes(self._buffer[:end])
-        del self._buffer[:end]
-        return [data[i : i + chunk_size] for i in range(0, end, chunk_size)]
+        data = b"".join(buf)
+        buf.clear()
+        if total == chunk_size:
+            self._buffer_len = 0
+            return [data]
+        if total < chunk_size * 2:
+            buf.append(data[chunk_size:])
+            self._buffer_len = total - chunk_size
+            return [data[:chunk_size]]
+        end = (total // chunk_size) * chunk_size
+        chunks = [data[i : i + chunk_size] for i in range(0, end, chunk_size)]
+        if end < total:
+            buf.append(data[end:])
+            self._buffer_len = total - end
+        else:
+            self._buffer_len = 0
+        return chunks
 
     def flush(self) -> list[bytes]:
-        if not self._buffer:
+        buf = self._buffer
+        if not buf:
             return []
-        value = bytes(self._buffer)
-        self._buffer.clear()
+        value = buf[0] if len(buf) == 1 else b"".join(buf)
+        buf.clear()
+        self._buffer_len = 0
         return [value]
 
 
@@ -366,6 +393,8 @@ class TextChunker:
     """
     Handles returning text content in fixed-size chunks.
     """
+
+    __slots__ = ("_buffer", "_buffer_len", "_chunk_size")
 
     def __init__(self, chunk_size: int | None = None) -> None:
         if chunk_size is not None and chunk_size <= 0:
@@ -375,48 +404,58 @@ class TextChunker:
         self._chunk_size = chunk_size
 
     def decode(self, content: str) -> list[str]:
-        chunk_size = self._chunk_size
-        if chunk_size is None:
-            return [content] if content else []
-
         if not content:
             return []
+        chunk_size = self._chunk_size
+        if chunk_size is None:
+            return [content]
 
-        if not self._buffer:
-            if len(content) < chunk_size:
-                self._buffer.append(content)
-                self._buffer_len = len(content)
+        buf = self._buffer
+        content_len = len(content)
+        if not buf:
+            if content_len < chunk_size:
+                buf.append(content)
+                self._buffer_len = content_len
                 return []
-            end = (len(content) // chunk_size) * chunk_size
+            if content_len == chunk_size:
+                return [content]
+            end = (content_len // chunk_size) * chunk_size
             chunks = [content[i : i + chunk_size] for i in range(0, end, chunk_size)]
-            if end < len(content):
-                tail = content[end:]
-                self._buffer.append(tail)
-                self._buffer_len = len(tail)
+            if end < content_len:
+                buf.append(content[end:])
+                self._buffer_len = content_len - end
             return chunks
 
-        self._buffer.append(content)
-        self._buffer_len += len(content)
-        if self._buffer_len < chunk_size:
+        buf.append(content)
+        total = self._buffer_len + content_len
+        if total < chunk_size:
+            self._buffer_len = total
             return []
 
-        value = "".join(self._buffer)
-        end = (len(value) // chunk_size) * chunk_size
+        value = "".join(buf)
+        buf.clear()
+        if total == chunk_size:
+            self._buffer_len = 0
+            return [value]
+        if total < chunk_size * 2:
+            buf.append(value[chunk_size:])
+            self._buffer_len = total - chunk_size
+            return [value[:chunk_size]]
+        end = (total // chunk_size) * chunk_size
         chunks = [value[i : i + chunk_size] for i in range(0, end, chunk_size)]
-        if end < len(value):
-            tail = value[end:]
-            self._buffer = [tail]
-            self._buffer_len = len(tail)
+        if end < total:
+            buf.append(value[end:])
+            self._buffer_len = total - end
         else:
-            self._buffer = []
             self._buffer_len = 0
         return chunks
 
     def flush(self) -> list[str]:
-        if not self._buffer:
+        buf = self._buffer
+        if not buf:
             return []
-        value = "".join(self._buffer)
-        self._buffer = []
+        value = buf[0] if len(buf) == 1 else "".join(buf)
+        buf.clear()
         self._buffer_len = 0
         return [value]
 
@@ -426,6 +465,8 @@ class TextDecoder:
     Handles incrementally decoding bytes into text
     """
 
+    __slots__ = ("_encoding_name", "decoder", "_utf8_fast", "_needs_bom_fallback")
+
     def __init__(self, encoding: str = "utf-8") -> None:
         codec_info = codecs.lookup(encoding)
         if (
@@ -433,28 +474,48 @@ class TextDecoder:
             or codec_info.incrementaldecoder is None
         ):
             raise LookupError(f"unknown text encoding: {encoding!r}")
-        self._encoding_name = codec_info.name
+        name = codec_info.name
+        self._encoding_name = name
+        self._utf8_fast = name == "utf-8"
+        self._needs_bom_fallback = name in ("utf-16", "utf-32")
         self.decoder = codec_info.incrementaldecoder(errors="replace")
 
-    def _decode(self, data: bytes, *, final: bool) -> str:
+    def _decode_with_fallback(self, data: bytes, *, final: bool) -> str:
         try:
             return self.decoder.decode(data, final)
         except UnicodeError:
-            if self._encoding_name in ("utf-16", "utf-32"):
-                buffered = self.decoder.getstate()[0]
-                fallback = (
-                    "utf-16-le" if self._encoding_name == "utf-16" else "utf-32-le"
-                )
-                self._encoding_name = fallback
-                self.decoder = codecs.getincrementaldecoder(fallback)(errors="replace")
-                return self.decoder.decode(buffered + data, final)
-            raise
+            buffered = self.decoder.getstate()[0]
+            fallback = "utf-16-le" if self._encoding_name == "utf-16" else "utf-32-le"
+            self._encoding_name = fallback
+            self._needs_bom_fallback = False
+            self.decoder = codecs.getincrementaldecoder(fallback)(errors="replace")
+            return self.decoder.decode(buffered + data, final)
 
     def decode(self, data: bytes) -> str:
-        return self._decode(data, final=False)
+        if self._utf8_fast and type(data) is bytes:
+            try:
+                return data.decode("utf-8")
+            except UnicodeDecodeError:
+                output = self.decoder.decode(data, False)
+                if self.decoder.getstate()[0]:
+                    self._utf8_fast = False
+                return output
+        if not self._needs_bom_fallback:
+            output = self.decoder.decode(data, False)
+            if self._encoding_name == "utf-8":
+                self._utf8_fast = not self.decoder.getstate()[0]
+            return output
+        return self._decode_with_fallback(data, final=False)
 
     def flush(self) -> str:
-        return self._decode(b"", final=True)
+        if self._utf8_fast:
+            return ""
+        if not self._needs_bom_fallback:
+            output = self.decoder.decode(b"", True)
+            if self._encoding_name == "utf-8":
+                self._utf8_fast = True
+            return output
+        return self._decode_with_fallback(b"", final=True)
 
 
 _NEWLINE_CHARS = frozenset("\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029")
@@ -468,6 +529,8 @@ class LineDecoder:
     but handling the input iteratively.
     """
 
+    __slots__ = ("buffer", "trailing_cr")
+
     def __init__(self) -> None:
         self.buffer: list[str] = []
         self.trailing_cr: bool = False
@@ -475,48 +538,52 @@ class LineDecoder:
     def decode(self, text: str) -> list[str]:
         # See https://docs.python.org/3/library/stdtypes.html#str.splitlines
 
+        if not text:
+            return []
+
         # We always push a trailing `\r` into the next decode iteration.
         if self.trailing_cr:
-            text = "\r" + text
             self.trailing_cr = False
-        if text.endswith("\r"):
-            self.trailing_cr = True
-            text = text[:-1]
+            if text[0] != "\n":
+                text = "\r" + text
 
-        if not text:
-            # NOTE: the edge case input of empty text doesn't occur in practice,
-            # because other httpx internals filter out this value
-            return []  # pragma: no cover
+        if text[-1] == "\r":
+            self.trailing_cr = True
+            if len(text) == 1:
+                return []
+            text = text[:-1]
 
         trailing_newline = text[-1] in _NEWLINE_CHARS
         lines = text.splitlines()
 
+        buf = self.buffer
         if len(lines) == 1 and not trailing_newline:
             # No new lines, buffer the input and continue.
-            self.buffer.append(lines[0])
+            buf.append(lines[0])
             return []
 
-        if self.buffer:
+        if buf:
             # Include any existing buffer in the first portion of the
             # splitlines result.
-            lines[0] = "".join(self.buffer) + lines[0]
-            self.buffer = []
+            lines[0] = (buf[0] if len(buf) == 1 else "".join(buf)) + lines[0]
+            buf.clear()
 
         if not trailing_newline:
             # If the last segment of splitlines is not newline terminated,
             # then drop it from our output and start a new buffer.
-            self.buffer = [lines.pop()]
+            buf.append(lines.pop())
 
         return lines
 
     def flush(self) -> list[str]:
-        if not self.buffer and not self.trailing_cr:
+        buf = self.buffer
+        if not buf and not self.trailing_cr:
             return []
 
-        lines = ["".join(self.buffer)]
-        self.buffer = []
+        line = buf[0] if len(buf) == 1 else "".join(buf)
+        buf.clear()
         self.trailing_cr = False
-        return lines
+        return [line]
 
 
 SUPPORTED_DECODERS = {

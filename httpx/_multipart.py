@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import collections.abc
 import io
 import mimetypes
 import os
@@ -25,21 +26,22 @@ _HTML5_FORM_ENCODING_REPLACEMENTS = {'"': "%22", "\\": "\\\\"}
 _HTML5_FORM_ENCODING_REPLACEMENTS.update(
     {chr(c): "%{:02X}".format(c) for c in range(0x1F + 1) if c != 0x1B}
 )
-_HTML5_FORM_ENCODING_RE = re.compile(
-    r"|".join([re.escape(c) for c in _HTML5_FORM_ENCODING_REPLACEMENTS.keys()])
-)
-_HEADER_NAME_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
+_FORM_PARAM_SUB = re.compile(r'[\x00-\x1a\x1c-\x1f"\\]').sub
+_HEADER_NAME_FULLMATCH = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+").fullmatch
+_INVALID_HEADER_VALUE_SEARCH = re.compile(r"[\x00-\x08\x0a-\x1f\x7f]").search
+_VALID_BOUNDARY_BYTES = bytes(b for b in range(0x21, 0x7F) if b not in b';\\"')
+
+
+def _replace_form_param(match: typing.Match[str]) -> str:
+    return _HTML5_FORM_ENCODING_REPLACEMENTS[match.group(0)]
 
 
 def _format_form_param(name: str, value: str) -> bytes:
     """
     Encode a name/value pair within a multipart form.
     """
-
-    def replacer(match: typing.Match[str]) -> str:
-        return _HTML5_FORM_ENCODING_REPLACEMENTS[match.group(0)]
-
-    value = _HTML5_FORM_ENCODING_RE.sub(replacer, value)
+    if not value.isprintable() or '"' in value or "\\" in value:
+        value = _FORM_PARAM_SUB(_replace_form_param, value)
     return f'{name}="{value}"'.encode()
 
 
@@ -56,6 +58,8 @@ def _guess_content_type(filename: str | None) -> str | None:
 
 def _infer_filename(value: typing.Any) -> str:
     raw_name = getattr(value, "name", None)
+    if raw_name is None:
+        return "upload"
     if isinstance(raw_name, os.PathLike):
         raw_name = os.fspath(raw_name)
     if isinstance(raw_name, bytes):
@@ -137,40 +141,52 @@ class DataField:
     A single form field item, within a multipart form field.
     """
 
+    __slots__ = ("name", "value", "_headers", "_data")
+
     def __init__(self, name: str, value: str | bytes | int | float | None) -> None:
         if not isinstance(name, str):
             raise TypeError(
                 f"Invalid type for name. Expected str, got {type(name)}: {name!r}"
             )
-        if value is not None and not isinstance(value, (str, bytes, int, float)):
+        if type(value) is str:
+            self.value: str | bytes = value
+        elif type(value) is bytes:
+            self.value = value
+        elif value is None or isinstance(value, (str, bytes, int, float)):
+            self.value = (
+                value if isinstance(value, bytes) else primitive_value_to_str(value)
+            )
+        else:
             raise TypeError(
                 "Invalid type for value. Expected primitive type,"
                 f" got {type(value)}: {value!r}"
             )
         self.name = name
-        self.value: str | bytes = (
-            value if isinstance(value, bytes) else primitive_value_to_str(value)
-        )
+        self._headers: bytes | None = None
+        self._data: bytes | None = None
 
     def render_headers(self) -> bytes:
-        if not hasattr(self, "_headers"):
-            name = _format_form_param("name", self.name)
-            self._headers = b"".join(
-                [b"Content-Disposition: form-data; ", name, b"\r\n\r\n"]
-            )
+        headers = self._headers
+        if headers is None:
+            name = self.name
+            if not name.isprintable() or '"' in name or "\\" in name:
+                name = _FORM_PARAM_SUB(_replace_form_param, name)
+            headers = f'Content-Disposition: form-data; name="{name}"\r\n\r\n'.encode()
+            self._headers = headers
 
-        return self._headers
+        return headers
 
     def render_data(self) -> bytes:
-        if not hasattr(self, "_data"):
-            self._data = to_bytes(self.value)
+        data = self._data
+        if data is None:
+            value = self.value
+            data = value.encode() if isinstance(value, str) else value
+            self._data = data
 
-        return self._data
+        return data
 
     def get_length(self) -> int:
-        headers = self.render_headers()
-        data = self.render_data()
-        return len(headers) + len(data)
+        return len(self.render_headers()) + len(self.render_data())
 
     def render(self) -> typing.Iterator[bytes]:
         yield self.render_headers()
@@ -183,6 +199,7 @@ class FileField:
     """
 
     CHUNK_SIZE = 64 * 1024
+    __slots__ = ("name", "filename", "file", "headers", "_headers")
 
     def __init__(self, name: str, value: FileTypes) -> None:
         if not isinstance(name, str):
@@ -193,8 +210,9 @@ class FileField:
 
         fileobj: FileContent
 
-        headers: dict[str, str] = {}
+        headers: dict[str, str]
         content_type: str | None = None
+        raw_headers: typing.Mapping[str, str] | None = None
 
         # This large tuple based API largely mirror's requests' API
         # It would be good to think of better APIs for this that we could
@@ -210,12 +228,13 @@ class FileField:
             elif len(value) == 4:
                 # all 4 parameters included
                 filename, fileobj, content_type, raw_headers = value
-                if not isinstance(raw_headers, typing.Mapping):
+                if type(raw_headers) is not dict and not isinstance(
+                    raw_headers, collections.abc.Mapping
+                ):
                     raise TypeError(
                         "Invalid type for headers. Expected mapping, "
                         f"got {type(raw_headers)}: {raw_headers!r}"
                     )
-                headers = dict(raw_headers)
             else:
                 raise ValueError(
                     "Invalid file tuple length. Expected 2, 3, or 4 elements, "
@@ -239,71 +258,115 @@ class FileField:
         if content_type is None:
             content_type = _guess_content_type(filename)
 
-        has_content_type_header = False
-        for header_name, header_value in headers.items():
-            if not isinstance(header_name, str) or not isinstance(header_value, str):
+        if not raw_headers:
+            if content_type is not None:
+                if (
+                    not content_type.isprintable()
+                    and _INVALID_HEADER_VALUE_SEARCH(content_type) is not None
+                ):
+                    raise ValueError(
+                        f"Invalid multipart header value: {content_type!r}"
+                    )
+                headers = {"Content-Type": content_type}
+            else:
+                headers = {}
+        else:
+            headers = dict(raw_headers)
+            has_content_type_header = False
+            seen_headers: set[str] = set()
+            for header_name, header_value in headers.items():
+                if not isinstance(header_name, str) or not isinstance(
+                    header_value, str
+                ):
+                    raise TypeError(
+                        "Invalid type for multipart header. "
+                        "Expected str name and value, "
+                        f"got ({type(header_name)}, {type(header_value)})."
+                    )
+                if not _HEADER_NAME_FULLMATCH(header_name):
+                    raise ValueError(f"Invalid multipart header name: {header_name!r}")
+                lower_name = header_name.lower()
+                if lower_name == "content-disposition":
+                    raise ValueError(
+                        "Multipart part headers must not override "
+                        "'Content-Disposition'."
+                    )
+                if lower_name in seen_headers:
+                    raise ValueError(
+                        f"Duplicate multipart header name: {header_name!r}"
+                    )
+                seen_headers.add(lower_name)
+                if lower_name == "content-type":
+                    has_content_type_header = True
+                if (
+                    not header_value.isprintable()
+                    and _INVALID_HEADER_VALUE_SEARCH(header_value) is not None
+                ):
+                    raise ValueError(
+                        f"Invalid multipart header value: {header_value!r}"
+                    )
+
+            if content_type is not None and not has_content_type_header:
+                # note that unlike requests, we ignore the content_type provided in
+                # the 3rd tuple element if it is also included in the headers;
+                # requests does the opposite (overwriting with the 3rd tuple element)
+                if (
+                    not content_type.isprintable()
+                    and _INVALID_HEADER_VALUE_SEARCH(content_type) is not None
+                ):
+                    raise ValueError(
+                        f"Invalid multipart header value: {content_type!r}"
+                    )
+                headers["Content-Type"] = content_type
+
+        file_type = type(fileobj)
+        if (
+            file_type is not bytes
+            and file_type is not str
+            and file_type is not io.BytesIO
+        ):
+            if isinstance(fileobj, io.StringIO):
                 raise TypeError(
-                    "Invalid type for multipart header. Expected str name and value, "
-                    f"got ({type(header_name)}, {type(header_value)})."
+                    "Multipart file uploads require 'io.BytesIO', not 'io.StringIO'."
                 )
-            if header_name.lower() == "content-type":
-                has_content_type_header = True
-
-        if content_type is not None and not has_content_type_header:
-            # note that unlike requests, we ignore the content_type provided in the 3rd
-            # tuple element if it is also included in the headers requests does
-            # the opposite (it overwrites the headerwith the 3rd tuple element)
-            headers["Content-Type"] = content_type
-
-        seen_headers: set[str] = set()
-        for header_name, header_value in headers.items():
-            if not _HEADER_NAME_RE.fullmatch(header_name):
-                raise ValueError(f"Invalid multipart header name: {header_name!r}")
-            lower_name = header_name.lower()
-            if lower_name == "content-disposition":
-                raise ValueError(
-                    "Multipart part headers must not override 'Content-Disposition'."
-                )
-            if lower_name in seen_headers:
-                raise ValueError(f"Duplicate multipart header name: {header_name!r}")
-            seen_headers.add(lower_name)
-            if any(
-                (ord(ch) < 0x20 and ch != "\t") or ord(ch) == 0x7F
-                for ch in header_value
+            if isinstance(fileobj, io.TextIOBase) or isinstance(
+                getattr(fileobj, "file", None), io.TextIOBase
             ):
-                raise ValueError(f"Invalid multipart header value: {header_value!r}")
-
-        if isinstance(fileobj, io.StringIO):
-            raise TypeError(
-                "Multipart file uploads require 'io.BytesIO', not 'io.StringIO'."
-            )
-        if isinstance(fileobj, io.TextIOBase) or isinstance(
-            getattr(fileobj, "file", None), io.TextIOBase
-        ):
-            raise TypeError(
-                "Multipart file uploads must be opened in binary mode, not text mode."
-            )
-        if isinstance(fileobj, (bytearray, memoryview)):
-            fileobj = bytes(fileobj)
-        elif not isinstance(fileobj, (bytes, str)) and not callable(
-            getattr(fileobj, "read", None)
-        ):
-            raise TypeError(
-                "Invalid type for file content. Expected bytes, str, or a readable "
-                f"binary file-like object, got {type(fileobj)}: {fileobj!r}"
-            )
+                raise TypeError(
+                    "Multipart file uploads must be opened in binary mode, "
+                    "not text mode."
+                )
+            if isinstance(fileobj, (bytearray, memoryview)):
+                fileobj = bytes(fileobj)
+            elif not isinstance(fileobj, (bytes, str)) and not callable(
+                getattr(fileobj, "read", None)
+            ):
+                raise TypeError(
+                    "Invalid type for file content. Expected bytes, str, or a readable "
+                    f"binary file-like object, got {type(fileobj)}: {fileobj!r}"
+                )
 
         self.filename = filename
         self.file = fileobj
         self.headers = headers
+        self._headers: bytes | None = None
 
     def get_length(self) -> int | None:
         headers = self.render_headers()
+        file_obj = self.file
 
-        if isinstance(self.file, (str, bytes)):
-            return len(headers) + len(to_bytes(self.file))
+        if type(file_obj) is io.BytesIO:
+            pos = file_obj.tell()
+            size = file_obj.seek(0, io.SEEK_END)
+            file_obj.seek(pos)
+            return len(headers) + size
 
-        file_length = peek_filelike_length(self.file, from_start=True)
+        if isinstance(file_obj, bytes):
+            return len(headers) + len(file_obj)
+        if isinstance(file_obj, str):
+            return len(headers) + len(file_obj.encode())
+
+        file_length = peek_filelike_length(file_obj, from_start=True)
 
         # If we can't determine the filesize without reading it into memory,
         # then return `None` here, to indicate an unknown file length.
@@ -313,37 +376,61 @@ class FileField:
         return len(headers) + file_length
 
     def render_headers(self) -> bytes:
-        if not hasattr(self, "_headers"):
-            parts = [
-                b"Content-Disposition: form-data; ",
-                _format_form_param("name", self.name),
-            ]
-            if self.filename:
-                filename = _format_form_param("filename", self.filename)
-                parts.extend([b"; ", filename])
-            for header_name, header_value in self.headers.items():
-                key, val = f"\r\n{header_name}: ".encode(), header_value.encode()
-                parts.extend([key, val])
-            parts.append(b"\r\n\r\n")
-            self._headers = b"".join(parts)
+        headers = self._headers
+        if headers is None:
+            name = self.name
+            if not name.isprintable() or '"' in name or "\\" in name:
+                name = _FORM_PARAM_SUB(_replace_form_param, name)
+            filename = self.filename
+            if filename:
+                if not filename.isprintable() or '"' in filename or "\\" in filename:
+                    filename = _FORM_PARAM_SUB(_replace_form_param, filename)
+                head = (
+                    f'Content-Disposition: form-data; name="{name}"; '
+                    f'filename="{filename}"'
+                )
+            else:
+                head = f'Content-Disposition: form-data; name="{name}"'
 
-        return self._headers
+            part_headers = self.headers
+            if len(part_headers) == 1:
+                ((header_name, header_value),) = part_headers.items()
+                headers = f"{head}\r\n{header_name}: {header_value}\r\n\r\n".encode()
+            elif part_headers:
+                parts = [head]
+                for header_name, header_value in part_headers.items():
+                    parts.append(f"\r\n{header_name}: {header_value}")
+                parts.append("\r\n\r\n")
+                headers = "".join(parts).encode()
+            else:
+                headers = f"{head}\r\n\r\n".encode()
+            self._headers = headers
+
+        return headers
 
     def render_data(self) -> typing.Iterator[bytes]:
-        if isinstance(self.file, (str, bytes)):
-            yield to_bytes(self.file)
+        file_obj = self.file
+        if isinstance(file_obj, bytes):
+            yield file_obj
+            return
+        if isinstance(file_obj, str):
+            yield file_obj.encode()
             return
 
-        if hasattr(self.file, "seek"):
+        if type(file_obj) is io.BytesIO:
+            file_obj.seek(0)
+        elif hasattr(file_obj, "seek"):
             try:
-                self.file.seek(0)
+                file_obj.seek(0)
             except OSError:
                 pass
 
-        chunk = self.file.read(self.CHUNK_SIZE)
+        read = file_obj.read
+        chunk_size = self.CHUNK_SIZE
+        chunk = read(chunk_size)
         while chunk:
-            yield to_bytes(chunk)
-            chunk = self.file.read(self.CHUNK_SIZE)
+            yield chunk if type(chunk) is bytes else to_bytes(chunk)
+            chunk = read(chunk_size)
 
     def render(self) -> typing.Iterator[bytes]:
         yield self.render_headers()
@@ -370,16 +457,34 @@ class MultipartStream(SyncByteStream, AsyncByteStream):
                 "Invalid type for boundary. Expected bytes or None, "
                 f"got {type(boundary)}: {boundary!r}"
             )
-        elif not boundary or any(
-            b <= 0x20 or b >= 0x7F or b in b';\\"' for b in boundary
-        ):
+        elif not boundary or boundary.translate(None, _VALID_BOUNDARY_BYTES):
             raise ValueError("Invalid multipart boundary.")
 
         self.boundary = boundary
-        self.content_type = "multipart/form-data; boundary=%s" % boundary.decode(
-            "ascii"
-        )
-        self.fields = list(self._iter_fields(data, files))
+        self.content_type = f"multipart/form-data; boundary={boundary.decode('ascii')}"
+        if type(self) is MultipartStream:
+            fields: list[FileField | DataField] = []
+            append = fields.append
+            if data:
+                for name, value in data.items():
+                    if type(value) is not str and isinstance(value, (tuple, list)):
+                        for item in value:
+                            append(DataField(name, item))
+                    else:
+                        append(DataField(name, value))
+
+            if files:
+                file_items = (
+                    files.items()
+                    if type(files) is dict or isinstance(files, collections.abc.Mapping)
+                    else files
+                )
+                for name, value in file_items:
+                    append(FileField(name, value))
+
+            self.fields = fields
+        else:
+            self.fields = list(self._iter_fields(data, files))
 
     def _iter_fields(
         self, data: RequestData, files: RequestFiles
@@ -391,23 +496,109 @@ class MultipartStream(SyncByteStream, AsyncByteStream):
             else:
                 yield DataField(name=name, value=value)
 
-        file_items = files.items() if isinstance(files, typing.Mapping) else files
+        file_items = (
+            files.items()
+            if type(files) is dict or isinstance(files, collections.abc.Mapping)
+            else files
+        )
         for name, value in file_items:
             yield FileField(name=name, value=value)
 
     def iter_chunks(self) -> typing.Iterator[bytes]:
-        boundary_prefix = b"--%s\r\n" % self.boundary
+        boundary = self.boundary
+        boundary_prefix = b"--" + boundary + b"\r\n"
+        boundary_prefix_len = len(boundary_prefix)
         buf: list[bytes] = []
         buf_len = 0
         chunk_size = self.CHUNK_SIZE
 
         for field in self.fields:
+            if type(field) is DataField:
+                headers = field._headers
+                if headers is None:
+                    headers = field.render_headers()
+                data = field._data
+                if data is None:
+                    data = field.render_data()
+                next_len = buf_len + boundary_prefix_len + len(headers) + len(data)
+                if next_len < chunk_size:
+                    buf.extend((boundary_prefix, headers, data, b"\r\n"))
+                    buf_len = next_len + 2
+                    continue
+                chunks: typing.Iterable[bytes] = (headers, data)
+            elif type(field) is FileField:
+                headers = field._headers
+                if headers is None:
+                    headers = field.render_headers()
+                file_obj = field.file
+                if isinstance(file_obj, (bytes, str)):
+                    data = file_obj.encode() if isinstance(file_obj, str) else file_obj
+                    next_len = buf_len + boundary_prefix_len + len(headers) + len(data)
+                    if next_len < chunk_size:
+                        buf.extend((boundary_prefix, headers, data, b"\r\n"))
+                        buf_len = next_len + 2
+                        continue
+                    chunks = (headers, data)
+                else:
+                    buf.append(boundary_prefix)
+                    buf_len += boundary_prefix_len
+                    h_len = len(headers)
+                    if h_len >= chunk_size:
+                        yield b"".join(buf)
+                        buf.clear()
+                        buf_len = 0
+                        yield headers
+                    else:
+                        buf.append(headers)
+                        buf_len += h_len
+                        if buf_len >= chunk_size:
+                            yield b"".join(buf)
+                            buf.clear()
+                            buf_len = 0
+
+                    if type(file_obj) is io.BytesIO:
+                        file_obj.seek(0)
+                    elif hasattr(file_obj, "seek"):
+                        try:
+                            file_obj.seek(0)
+                        except OSError:
+                            pass
+
+                    read = file_obj.read
+                    file_chunk_size = field.CHUNK_SIZE
+                    chunk = read(file_chunk_size)
+                    while chunk:
+                        if type(chunk) is not bytes:
+                            chunk = to_bytes(chunk)
+                        c_len = len(chunk)
+                        if c_len >= chunk_size:
+                            if buf:
+                                yield b"".join(buf)
+                                buf.clear()
+                                buf_len = 0
+                            yield chunk
+                        else:
+                            buf.append(chunk)
+                            buf_len += c_len
+                            if buf_len >= chunk_size:
+                                yield b"".join(buf)
+                                buf.clear()
+                                buf_len = 0
+                        chunk = read(file_chunk_size)
+
+                    buf.append(b"\r\n")
+                    buf_len += 2
+                    continue
+            else:
+                chunks = field.render()
+
             buf.append(boundary_prefix)
-            buf_len += len(boundary_prefix)
-            for chunk in field.render():
+            buf_len += boundary_prefix_len
+            for chunk in chunks:
                 if not chunk:
                     continue
-                if len(chunk) >= chunk_size:
+                c_len = len(chunk)
+                if c_len >= chunk_size:
                     if buf:
                         yield b"".join(buf)
                         buf.clear()
@@ -415,7 +606,7 @@ class MultipartStream(SyncByteStream, AsyncByteStream):
                     yield chunk
                 else:
                     buf.append(chunk)
-                    buf_len += len(chunk)
+                    buf_len += c_len
                     if buf_len >= chunk_size:
                         yield b"".join(buf)
                         buf.clear()
@@ -423,7 +614,7 @@ class MultipartStream(SyncByteStream, AsyncByteStream):
             buf.append(b"\r\n")
             buf_len += 2
 
-        buf.append(b"--%s--\r\n" % self.boundary)
+        buf.append(b"--" + boundary + b"--\r\n")
         yield b"".join(buf)
 
     def get_content_length(self) -> int | None:
@@ -432,18 +623,24 @@ class MultipartStream(SyncByteStream, AsyncByteStream):
         any of the files have a length that cannot be determined upfront.
         """
         boundary_length = len(self.boundary)
-        length = 0
+        field_overhead = boundary_length + 6  # b"--{boundary}\r\n" + b"\r\n"
+        length = boundary_length + 6  # b"--{boundary}--\r\n"
 
         for field in self.fields:
-            field_length = field.get_length()
-            if field_length is None:
-                return None
+            if type(field) is DataField:
+                headers = field._headers
+                if headers is None:
+                    headers = field.render_headers()
+                data = field._data
+                if data is None:
+                    data = field.render_data()
+                length += field_overhead + len(headers) + len(data)
+            else:
+                field_length = field.get_length()
+                if field_length is None:
+                    return None
+                length += field_overhead + field_length
 
-            length += 2 + boundary_length + 2  # b"--{boundary}\r\n"
-            length += field_length
-            length += 2  # b"\r\n"
-
-        length += 2 + boundary_length + 4  # b"--{boundary}--\r\n"
         return length
 
     # Content stream interface.

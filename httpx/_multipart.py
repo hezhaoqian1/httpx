@@ -54,6 +54,19 @@ def _guess_content_type(filename: str | None) -> str | None:
     return None
 
 
+def _infer_filename(value: typing.Any) -> str:
+    raw_name = getattr(value, "name", None)
+    if isinstance(raw_name, os.PathLike):
+        raw_name = os.fspath(raw_name)
+    if isinstance(raw_name, bytes):
+        decoded = raw_name.decode("utf-8", errors="replace")
+    elif isinstance(raw_name, str):
+        decoded = raw_name.encode("utf-8", errors="replace").decode("utf-8")
+    else:
+        return "upload"
+    return Path(decoded).name or "upload"
+
+
 def get_multipart_boundary_from_content_type(
     content_type: bytes | None,
 ) -> bytes | None:
@@ -172,6 +185,10 @@ class FileField:
     CHUNK_SIZE = 64 * 1024
 
     def __init__(self, name: str, value: FileTypes) -> None:
+        if not isinstance(name, str):
+            raise TypeError(
+                f"Invalid type for name. Expected str, got {type(name)}: {name!r}"
+            )
         self.name = name
 
         fileobj: FileContent
@@ -193,6 +210,11 @@ class FileField:
             elif len(value) == 4:
                 # all 4 parameters included
                 filename, fileobj, content_type, raw_headers = value
+                if not isinstance(raw_headers, typing.Mapping):
+                    raise TypeError(
+                        "Invalid type for headers. Expected mapping, "
+                        f"got {type(raw_headers)}: {raw_headers!r}"
+                    )
                 headers = dict(raw_headers)
             else:
                 raise ValueError(
@@ -200,13 +222,33 @@ class FileField:
                     f"got {len(value)}."
                 )
         else:
-            filename = Path(str(getattr(value, "name", "upload"))).name
+            filename = _infer_filename(value)
             fileobj = value
+
+        if filename is not None and not isinstance(filename, str):
+            raise TypeError(
+                "Invalid type for filename. Expected str or None, "
+                f"got {type(filename)}: {filename!r}"
+            )
+        if content_type is not None and not isinstance(content_type, str):
+            raise TypeError(
+                "Invalid type for content_type. Expected str or None, "
+                f"got {type(content_type)}: {content_type!r}"
+            )
 
         if content_type is None:
             content_type = _guess_content_type(filename)
 
-        has_content_type_header = any(key.lower() == "content-type" for key in headers)
+        has_content_type_header = False
+        for header_name, header_value in headers.items():
+            if not isinstance(header_name, str) or not isinstance(header_value, str):
+                raise TypeError(
+                    "Invalid type for multipart header. Expected str name and value, "
+                    f"got ({type(header_name)}, {type(header_value)})."
+                )
+            if header_name.lower() == "content-type":
+                has_content_type_header = True
+
         if content_type is not None and not has_content_type_header:
             # note that unlike requests, we ignore the content_type provided in the 3rd
             # tuple element if it is also included in the headers requests does
@@ -243,6 +285,13 @@ class FileField:
             )
         if isinstance(fileobj, (bytearray, memoryview)):
             fileobj = bytes(fileobj)
+        elif not isinstance(fileobj, (bytes, str)) and not callable(
+            getattr(fileobj, "read", None)
+        ):
+            raise TypeError(
+                "Invalid type for file content. Expected bytes, str, or a readable "
+                f"binary file-like object, got {type(fileobj)}: {fileobj!r}"
+            )
 
         self.filename = filename
         self.file = fileobj
@@ -316,6 +365,11 @@ class MultipartStream(SyncByteStream, AsyncByteStream):
     ) -> None:
         if boundary is None:
             boundary = os.urandom(16).hex().encode("ascii")
+        elif not isinstance(boundary, bytes):
+            raise TypeError(
+                "Invalid type for boundary. Expected bytes or None, "
+                f"got {type(boundary)}: {boundary!r}"
+            )
         elif not boundary or any(
             b <= 0x20 or b >= 0x7F or b in b';\\"' for b in boundary
         ):

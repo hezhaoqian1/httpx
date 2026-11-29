@@ -183,9 +183,21 @@ def _parse_content_type_charset(content_type: str) -> str | None:
     msg = email.message.Message()
     msg["content-type"] = content_type
     try:
-        return msg.get_content_charset(failobj=None)
+        charset = msg.get_content_charset(failobj=None)
     except ValueError:
         return None
+    if charset is None:
+        return None
+    if len(charset) >= 2 and charset.startswith("'") and charset.endswith("'"):
+        charset = charset[1:-1]
+    charset = charset.strip(" \t")
+    if (
+        not charset
+        or "'" in charset
+        or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in charset)
+    ):
+        return None
+    return charset
 
 
 def _skip_link_ows(value: str, i: int) -> int:
@@ -1116,11 +1128,11 @@ class Response:
         """
         Return the encoding, as specified by the Content-Type header.
         """
-        content_type = self.headers.get("Content-Type")
-        if content_type is None:
-            return None
-
-        return _parse_content_type_charset(content_type)
+        for content_type in self.headers.get_list("content-type"):
+            charset = _parse_content_type_charset(content_type)
+            if charset is not None:
+                return charset
+        return None
 
     def _get_content_decoder(self) -> ContentDecoder:
         """

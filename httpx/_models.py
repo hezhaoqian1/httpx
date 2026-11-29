@@ -863,7 +863,7 @@ class Response:
         return {
             name: value
             for name, value in self.__dict__.items()
-            if name not in ["extensions", "stream", "is_closed", "_decoder"]
+            if name not in ["extensions", "stream", "is_closed", "_decoder", "_cookies"]
         }
 
     def __setstate__(self, state: dict[str, typing.Any]) -> None:

@@ -973,6 +973,82 @@ def test_response_picklable():
     assert pickle_response.history == []
 
 
+@pytest.mark.parametrize("protocol", range(pickle.HIGHEST_PROTOCOL + 1))
+def test_response_picklable_after_accessing_cookies(protocol: int) -> None:
+    response = httpx.Response(
+        200,
+        content=b"Hello, world!",
+        headers=[
+            ("Set-Cookie", "sid=abc123; Path=/"),
+            ("Set-Cookie", "theme=dark; Path=/"),
+        ],
+        request=httpx.Request("GET", "https://example.org/app"),
+    )
+    assert dict(response.cookies) == {"sid": "abc123", "theme": "dark"}
+    assert "_cookies" in response.__dict__
+    assert "_cookies" not in response.__getstate__()
+
+    restored = pickle.loads(pickle.dumps(response, protocol=protocol))
+    assert "_cookies" not in restored.__dict__
+    assert restored.status_code == 200
+    assert restored.content == b"Hello, world!"
+    assert dict(restored.cookies) == {"sid": "abc123", "theme": "dark"}
+
+    # Re-pickling after re-populating the lazy _cookies cache must also succeed.
+    restored_again = pickle.loads(pickle.dumps(restored, protocol=protocol))
+    assert dict(restored_again.cookies) == {"sid": "abc123", "theme": "dark"}
+
+    # Accessing .cookies on a response without Set-Cookie headers remains picklable.
+    empty_response = httpx.Response(
+        200,
+        request=httpx.Request("GET", "https://example.org/empty"),
+    )
+    assert dict(empty_response.cookies) == {}
+    restored_empty = pickle.loads(pickle.dumps(empty_response, protocol=protocol))
+    assert dict(restored_empty.cookies) == {}
+
+
+@pytest.mark.parametrize("protocol", range(pickle.HIGHEST_PROTOCOL + 1))
+def test_response_picklable_with_redirect_history_and_status_error_cookies(
+    protocol: int,
+) -> None:
+    redirect = httpx.Response(
+        302,
+        headers={"Location": "/final", "Set-Cookie": "hop=1; Path=/"},
+        request=httpx.Request("GET", "https://example.org/start"),
+    )
+    assert dict(redirect.cookies) == {"hop": "1"}
+
+    final = httpx.Response(
+        200,
+        content=b"done",
+        headers={"Set-Cookie": "final=2; Path=/"},
+        request=httpx.Request("GET", "https://example.org/final"),
+        history=[redirect],
+    )
+    assert dict(final.cookies) == {"final": "2"}
+
+    restored = pickle.loads(pickle.dumps(final, protocol=protocol))
+    assert dict(restored.cookies) == {"final": "2"}
+    assert len(restored.history) == 1
+    assert dict(restored.history[0].cookies) == {"hop": "1"}
+
+    # HTTPStatusError referencing a response whose .cookies was accessed
+    # must dump cleanly without hitting CookieJar's unpicklable RLock.
+    error_request = httpx.Request("GET", "https://example.org/err")
+    error_response = httpx.Response(
+        500,
+        headers={"Set-Cookie": "err_sid=xyz; Path=/"},
+        request=error_request,
+    )
+    assert dict(error_response.cookies) == {"err_sid": "xyz"}
+    error = httpx.HTTPStatusError(
+        "Server error", request=error_request, response=error_response
+    )
+    dumped = pickle.dumps(error, protocol=protocol)
+    assert len(dumped) > 0
+
+
 @pytest.mark.anyio
 async def test_response_async_streaming_picklable():
     response = httpx.Response(200, content=async_streaming_body())

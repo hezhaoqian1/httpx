@@ -19,7 +19,6 @@ from ._types import (
 from ._utils import (
     peek_filelike_length,
     primitive_value_to_str,
-    to_bytes,
 )
 
 _HTML5_FORM_ENCODING_REPLACEMENTS = {'"': "%22", "\\": "\\\\"}
@@ -30,6 +29,17 @@ _FORM_PARAM_SUB = re.compile(r'[\x00-\x1a\x1c-\x1f"\\]').sub
 _HEADER_NAME_FULLMATCH = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+").fullmatch
 _INVALID_HEADER_VALUE_SEARCH = re.compile(r"[\x00-\x08\x0a-\x1f\x7f]").search
 _VALID_BOUNDARY_BYTES = bytes(b for b in range(0x21, 0x7F) if b not in b';\\"')
+
+
+def _chunk_to_bytes(chunk: typing.Any) -> bytes:
+    if isinstance(chunk, (bytes, bytearray, memoryview)):
+        return bytes(chunk)
+    if isinstance(chunk, str):
+        return chunk.encode("utf-8")
+    raise TypeError(
+        "Invalid type for file chunk. Expected bytes, bytearray, memoryview, "
+        f"or str, got {type(chunk)}: {chunk!r}"
+    )
 
 
 def _replace_form_param(match: typing.Match[str]) -> str:
@@ -429,7 +439,7 @@ class FileField:
         chunk_size = self.CHUNK_SIZE
         chunk = read(chunk_size)
         while chunk:
-            yield chunk if type(chunk) is bytes else to_bytes(chunk)
+            yield chunk if type(chunk) is bytes else _chunk_to_bytes(chunk)
             chunk = read(chunk_size)
 
     def render(self) -> typing.Iterator[bytes]:
@@ -569,7 +579,7 @@ class MultipartStream(SyncByteStream, AsyncByteStream):
                     chunk = read(file_chunk_size)
                     while chunk:
                         if type(chunk) is not bytes:
-                            chunk = to_bytes(chunk)
+                            chunk = _chunk_to_bytes(chunk)
                         c_len = len(chunk)
                         if c_len >= chunk_size:
                             if buf:
@@ -597,6 +607,8 @@ class MultipartStream(SyncByteStream, AsyncByteStream):
             for chunk in chunks:
                 if not chunk:
                     continue
+                if type(chunk) is not bytes:
+                    chunk = _chunk_to_bytes(chunk)
                 c_len = len(chunk)
                 if c_len >= chunk_size:
                     if buf:

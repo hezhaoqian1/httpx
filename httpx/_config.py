@@ -31,10 +31,10 @@ def create_ssl_context(
     import certifi
 
     if verify is True:
-        if trust_env and os.environ.get("SSL_CERT_FILE"):  # pragma: nocover
-            ctx = ssl.create_default_context(cafile=os.environ["SSL_CERT_FILE"])
-        elif trust_env and os.environ.get("SSL_CERT_DIR"):  # pragma: nocover
-            ctx = ssl.create_default_context(capath=os.environ["SSL_CERT_DIR"])
+        cafile = os.environ.get("SSL_CERT_FILE") or None
+        capath = os.environ.get("SSL_CERT_DIR") or None
+        if trust_env and (cafile or capath):
+            ctx = ssl.create_default_context(cafile=cafile, capath=capath)
         else:
             # Default case...
             ctx = ssl.create_default_context(cafile=certifi.where())
@@ -42,7 +42,7 @@ def create_ssl_context(
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
-    elif isinstance(verify, str):  # pragma: nocover
+    elif isinstance(verify, str):
         message = (
             "`verify=<str>` is deprecated. "
             "Use `verify=ssl.create_default_context(cafile=...)` "
@@ -50,12 +50,18 @@ def create_ssl_context(
         )
         warnings.warn(message, DeprecationWarning)
         if os.path.isdir(verify):
-            return ssl.create_default_context(capath=verify)
-        return ssl.create_default_context(cafile=verify)
-    else:
+            ctx = ssl.create_default_context(capath=verify)
+        else:
+            ctx = ssl.create_default_context(cafile=verify)
+    elif isinstance(verify, ssl.SSLContext):
         ctx = verify
+    else:
+        raise TypeError(
+            "Invalid type for 'verify'. Expected bool, str, or ssl.SSLContext, "
+            f"got {type(verify).__name__}."
+        )
 
-    if cert:  # pragma: nocover
+    if cert:
         message = (
             "`cert=...` is deprecated. Use `verify=<ssl_context>` instead,"
             "with `.load_cert_chain()` to configure the certificate chain."

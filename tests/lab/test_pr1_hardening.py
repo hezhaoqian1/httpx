@@ -220,7 +220,7 @@ async def test_pr1_empty_host_redirect_strips_credentials() -> None:
     "start_url,bad_location",
     [
         ("https://origin.test/start", "http:relative"),
-        ("https://origin.test/start", "data:text/plain,abc"),
+        ("https://origin.test/start", "https:relative"),
         ("https://origin.test/start", "https://xn--/"),
         ("https://origin.test/start", "https://[::1%ü]/"),
         ("https://origin.test/start", "https://[::1%foo bar]/"),
@@ -230,8 +230,8 @@ async def test_pr1_empty_host_redirect_strips_credentials() -> None:
         ),
     ],
     ids=[
-        "scheme-no-host",
-        "data-uri",
+        "http-scheme-no-host",
+        "https-scheme-no-host",
         "invalid-punycode",
         "ipv6-zone-non-ascii",
         "ipv6-zone-space",

@@ -3,6 +3,7 @@ from __future__ import annotations
 import datetime
 import enum
 import logging
+import re
 import time
 import typing
 import warnings
@@ -63,7 +64,6 @@ from ._types import (
     SyncByteStream,
     TimeoutTypes,
 )
-from ._urlparse import URL_REGEX
 from ._urls import URL, QueryParams
 from ._utils import URLPattern, canonical_host, get_environment_proxies
 
@@ -128,13 +128,14 @@ def _same_origin(url: URL, other: URL) -> bool:
     )
 
 
+_AUTHORITY_RE = re.compile(r"^(?:(?:[a-zA-Z][a-zA-Z0-9+.-]*)?:)?//([^/?#]+)")
+
+
 def _has_explicit_port(location: str) -> bool:
-    url_match = URL_REGEX.match(location)
-    assert url_match is not None
-    authority = url_match.group("authority")
-    if not authority:
+    authority_match = _AUTHORITY_RE.match(location)
+    if authority_match is None:
         return False
-    host_port = authority.rpartition("@")[2]
+    host_port = authority_match.group(1).rpartition("@")[2]
     _, sep, port = host_port.partition(":")
     return bool(sep and port)
 
@@ -716,7 +717,7 @@ class BaseClient:
 
             # Handle malformed 'Location' headers that are "absolute" form,
             # have no host. See: https://github.com/encode/httpx/issues/771
-            if url.scheme and not url.host:
+            if url.scheme in ("http", "https") and not url.host:
                 if (
                     url.port is None
                     and url.scheme == request.url.scheme

@@ -22,25 +22,37 @@ class MockTransport(AsyncBaseTransport, BaseTransport):
         request: Request,
     ) -> Response:
         request.read()
-        response = self.handler(request)
-        if not isinstance(response, Response):
+        response: object = self.handler(request)
+        if isinstance(response, Response):
+            return response
+        if inspect.isawaitable(response):
             if inspect.iscoroutine(response):
                 response.close()
             raise TypeError("Cannot use an async handler in a sync Client")
-        return response
+        raise TypeError(
+            f"MockTransport handler must return a Response, "
+            f"got {type(response).__name__}"
+        )
 
     async def handle_async_request(
         self,
         request: Request,
     ) -> Response:
         await request.aread()
-        response = self.handler(request)
+        response: object = self.handler(request)
 
         # Allow handler to *optionally* be an `async` function.
-        # If it is, then the `response` variable need to be awaited to actually
+        # If it is, then the `response` variable needs to be awaited to actually
         # return the result.
-
-        if not isinstance(response, Response):
+        if isinstance(response, Response):
+            return response
+        if inspect.isawaitable(response):
             response = await response
-
-        return response
+            if isinstance(response, Response):
+                return response
+            if inspect.iscoroutine(response):
+                response.close()
+        raise TypeError(
+            f"MockTransport handler must return a Response, "
+            f"got {type(response).__name__}"
+        )

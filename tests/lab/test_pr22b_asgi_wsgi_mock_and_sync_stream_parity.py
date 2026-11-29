@@ -918,5 +918,7 @@ async def test_pr22b_finding11_primed_gen_cleanup_and_mock_coro_cleanup() -> Non
     with httpx.Client(
         transport=httpx.MockTransport(_bad_sync_mock_handler), trust_env=False
     ) as sc:
-        with pytest.raises(TypeError, match="async handler"):
+        with pytest.raises(
+            TypeError, match="MockTransport handler must return a Response"
+        ):
             sc.get("https://example.com/")

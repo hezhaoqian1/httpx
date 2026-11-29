@@ -13,6 +13,8 @@ import urllib.request
 from collections.abc import Mapping
 from http.cookiejar import Cookie, CookieJar, CookiePolicy, DefaultCookiePolicy
 
+import idna
+
 from ._content import ByteStream, UnattachedStream, encode_request, encode_response
 from ._decoders import (
     SUPPORTED_DECODERS,
@@ -1734,8 +1736,34 @@ def _raw_request_cookie_host(request: urllib.request.Request) -> str:
     return (hostname or request.host).lower().strip("[]")
 
 
+def _normalize_cookie_domain(domain: str) -> str:
+    lowered = domain.lower()
+    initial_dot = "." if lowered.startswith(".") else ""
+    bare = lowered[1:] if initial_dot else lowered
+    if ":" in bare:
+        candidate = bare[1:-1] if bare.startswith("[") and bare.endswith("]") else bare
+        try:
+            ip = ipaddress.IPv6Address(candidate)
+        except ValueError:
+            return lowered
+        return f"{initial_dot}[{ip.compressed}]"
+    if not bare.isascii():
+        try:
+            encoded = idna.encode(bare).decode("ascii")
+        except idna.IDNAError:
+            return lowered
+        return f"{initial_dot}{encoded}"
+    return lowered
+
+
 def _cookie_domain_matches(raw_req_host: str, cookie_domain: str) -> bool:
+    req_ip = _parse_cookie_ip(raw_req_host)
+    cookie_ip = _parse_cookie_ip(_normalize_cookie_host(cookie_domain))
+    if req_ip is not None or cookie_ip is not None:
+        return req_ip == cookie_ip
     domain = cookie_domain.lower().lstrip(".")
+    if not domain:
+        return False
     return raw_req_host == domain or raw_req_host.endswith(f".{domain}")
 
 
@@ -1759,6 +1787,8 @@ class _StrictCookiePolicy(DefaultCookiePolicy):
             if origin_host is not None:
                 return origin_host == raw_req_host
             return cookie.domain.lower().lstrip(".") == raw_req_host
+        if "." not in raw_req_host or "." not in cookie.domain.lstrip("."):
+            return _cookie_domain_matches(raw_req_host, cookie.domain)
         return super().return_ok_domain(cookie, request) and _cookie_domain_matches(
             raw_req_host, cookie.domain
         )
@@ -1766,12 +1796,9 @@ class _StrictCookiePolicy(DefaultCookiePolicy):
     def set_ok_domain(self, cookie: Cookie, request: urllib.request.Request) -> bool:
         ok = super().set_ok_domain(cookie, request)
         if ok and cookie.domain_specified:
-            raw_req_host = _raw_request_cookie_host(request)
-            req_ip = _parse_cookie_ip(raw_req_host)
-            cookie_ip = _parse_cookie_ip(_normalize_cookie_host(cookie.domain))
-            if req_ip is not None or cookie_ip is not None:
-                return req_ip == cookie_ip
-            return _cookie_domain_matches(raw_req_host, cookie.domain)
+            return _cookie_domain_matches(
+                _raw_request_cookie_host(request), cookie.domain
+            )
         return ok
 
     def set_ok(self, cookie: Cookie, request: urllib.request.Request) -> bool:
@@ -1844,7 +1871,7 @@ def _scope_cookies_for_url(
     if not raw_host:
         domain = ""
     elif ":" in raw_host:
-        domain = f"[{raw_host}].local"
+        domain = f"[{raw_host}]" if "." in raw_host else f"[{raw_host}].local"
     else:
         domain = raw_host
     secure = parsed_url.scheme == "https"
@@ -1946,6 +1973,7 @@ class Cookies(typing.MutableMapping[str, str]):
         """
         Set a cookie value by name. May optionally include domain and path.
         """
+        domain = _normalize_cookie_domain(domain)
         cookie = Cookie(
             version=0,
             name=name,
@@ -1978,10 +2006,11 @@ class Cookies(typing.MutableMapping[str, str]):
         Get a cookie by name. May optionally include domain and path
         in order to specify exactly which cookie to retrieve.
         """
+        normalized_domain = None if domain is None else _normalize_cookie_domain(domain)
         value = None
         for cookie in self.jar:
             if cookie.name == name:
-                if domain is None or cookie.domain == domain:
+                if normalized_domain is None or cookie.domain == normalized_domain:
                     if path is None or cookie.path == path:
                         if value is not None:
                             message = f"Multiple cookies exist with name={name}"
@@ -2002,14 +2031,15 @@ class Cookies(typing.MutableMapping[str, str]):
         Delete a cookie by name. May optionally include domain and path
         in order to specify exactly which cookie to delete.
         """
-        if domain is not None and path is not None:
-            return self.jar.clear(domain, path, name)
+        normalized_domain = None if domain is None else _normalize_cookie_domain(domain)
+        if normalized_domain is not None and path is not None:
+            return self.jar.clear(normalized_domain, path, name)
 
         remove = [
             cookie
             for cookie in self.jar
             if cookie.name == name
-            and (domain is None or cookie.domain == domain)
+            and (normalized_domain is None or cookie.domain == normalized_domain)
             and (path is None or cookie.path == path)
         ]
 
@@ -2023,7 +2053,7 @@ class Cookies(typing.MutableMapping[str, str]):
         """
         args = []
         if domain is not None:
-            args.append(domain)
+            args.append(_normalize_cookie_domain(domain))
         if path is not None:
             assert domain is not None
             args.append(path)

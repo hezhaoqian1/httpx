@@ -17,10 +17,10 @@
 |---|---|---|---|---|
 | **Read-Only Reviewer & Protocol Auditor** | `research` | `1ea899e7-aa96-4830-96e7-c63d2ddaef81` | Read-only pre-commit diff review (`VERDICT: APPROVE` / `REQUEST_CHANGES`) & targeted protocol/decoder audits (ZERO writes) | Active (idle — approved PR-20A v2) |
 | **Red-Team Quality Spot-Check Auditor** | `research` | `0a39d47e-d1c9-4bb1-a29e-ff77cad7f4ea` | Independent read-only red-team audit of recent commits & PR-21A/B/C remediation verification (ZERO writes) | Active (idle — final `APPROVE` on PR-21C/A/B, all 9 findings closed) |
-| **Deep 4-Category Read-Only Auditor** | `research` | `bb29579c-2220-4a6e-b49d-cab1daf13ded` | Full-codebase deep audit across cross-origin auth leaks, unclosed exception streams, sync/async parity, URL parsing (ZERO writes) | Active (idle — delivered 11 verified new findings: 6 P1 + 5 P2; ready to verify PR-22A/B/C) |
-| **Security & Redirects Implementer** | `self` (`share`) | `5fbd87ae-4ecf-4f06-8032-d5cdf3b98f52` | Isolated worktree implementer for cookies, redirects, `NO_PROXY`, security fixes | Active (PR-21A landed; next: PR-22A1/A2) |
-| **Stream & Sync/Async Parity Implementer** | `self` (`share`) | `ef0ba5fc-0bf0-4404-8d36-54b33b2a1bd1` | Isolated worktree implementer for stream cleanup, sync/async parity, ASGI/WSGI lifecycle | Active (PR-21B landed; next: PR-22B) |
-| **URL, Parsing & Codec Implementer** | `self` (`share`) | `4d4780b8-82cd-49e7-a2ff-d3f2faf39b9c` | Isolated worktree implementer for URLs, QueryParams, Headers, Multipart, codecs | Active (PR-21C landed; next: PR-22C) |
+| **Deep 4-Category Read-Only Auditor** | `research` | `bb29579c-2220-4a6e-b49d-cab1daf13ded` | Full-codebase deep audit across cross-origin auth leaks, unclosed exception streams, sync/async parity, URL parsing (ZERO writes) | Active (idle — approved PR-22A1 v2; next: PR-22B & PR-22C) |
+| **Security & Redirects Implementer** | `self` (`share`) | `5fbd87ae-4ecf-4f06-8032-d5cdf3b98f52` | Isolated worktree implementer for cookies, redirects, `NO_PROXY`, security fixes | Active (idle — PR-22A1 landed) |
+| **Stream & Sync/Async Parity Implementer** | `self` (`share`) | `ef0ba5fc-0bf0-4404-8d36-54b33b2a1bd1` | Isolated worktree implementer for stream cleanup, sync/async parity, ASGI/WSGI lifecycle | Active (idle — PR-22B ready in worktree) |
+| **URL, Parsing & Codec Implementer** | `self` (`share`) | `4d4780b8-82cd-49e7-a2ff-d3f2faf39b9c` | Isolated worktree implementer for URLs, QueryParams, Headers, Multipart, codecs | Active (idle — PR-22C ready in worktree) |
 
 ## Retired Persistent Subagents — Final Handover Log (DO NOT revive/dispatch)
 
@@ -82,7 +82,8 @@
 46. `c8f0d7e` / `1841c34`: PR-20A (`QueryParams.__hash__`, `URL.join()` hijacks, `Timeout`/`Limits` validation; `2,577 passed`) + verified inline minimal reproducer for decoder audit in `HOURLY_BRIEF.md`
 47. `21456b5`: PR-21C — RFC 3986 `URL.join()` + `MAX_URL_LENGTH`, `QueryParams` empty-list & trailing `?`, explicit empty multipart `boundary=""`, `Headers.__init__`/`__setitem__` Unicode/ISO-8859-1 parity (`0a39d47e` `VERDICT: APPROVE`; `270/270` + `6/6` = 100%; `2,600 passed, 0 failed, 1 skipped`)
 48. `7be62fd`: PR-21A — single-label vs `.local` cookie/clobbering/expiration isolation (`_StrictCookiePolicy` + `_StrictCookieJar`), redirect `_has_explicit_port` + raw fragment preservation, and `NO_PROXY` trailing `.`/empty `:` guards (`0a39d47e` `VERDICT: APPROVE`; `265/265` + `54/54` = 100%; `2,607 passed, 0 failed, 1 skipped`)
-49. PR-21B (committing now): deterministic async generator & stream iterator cleanup with `ag_running`/`gi_running` concurrent/re-entrant guards across `Response`/`AsyncResponseStream`/`[Async]IteratorByteStream` and pre-send `TooManyRedirects`/`request`-hook `request.stream` cleanup (`0a39d47e` final `VERDICT: APPROVE` closing all 9 findings; `946/946` + `100/100` = 100%; `2,623 passed, 0 failed, 1 skipped`)
+49. `bfe5a15`: PR-21B — deterministic async generator & stream iterator cleanup with `ag_running`/`gi_running` concurrent/re-entrant guards and pre-send `TooManyRedirects`/`request`-hook `request.stream` cleanup (`0a39d47e` final `VERDICT: APPROVE` closing all 9 findings; `946/946` + `100/100` = 100%; `2,623 passed, 0 failed, 1 skipped`)
+50. PR-22A1 (committing now): fix IPv4-mapped IPv6 cookie scoping, IPv6 `Domain=[...]` `Max-Age=0` expiration, case-insensitive IDNA/IPv6/`localhost` cookie domain normalization & dot-only `"."` guard, and trailing-dot IPv4 `NO_PROXY`/`URLPattern.matches` (`bb29579c` `VERDICT: APPROVE`; `234/234` + `30/30` = 100%; `2,631 passed, 0 failed, 1 skipped`)
 - **Upstream PR branches pushed to `github` fork (`origin/master` `e347fb5`)**: `upstream/harden-digest-auth` (`7d2405a`), `upstream/harden-multipart-headers` (`c9a1e27`), `upstream/harden-redirect-and-url-parsing` (`a06eb70`).
 
 ## Environment Notes

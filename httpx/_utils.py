@@ -260,7 +260,7 @@ class URLPattern:
             return False
         if self._network is not None or self._ip is not None:
             try:
-                other_ip = ipaddress.ip_address(other.host)
+                other_ip = ipaddress.ip_address(other.host.removesuffix("."))
             except ValueError:
                 return False
             if (
@@ -345,7 +345,7 @@ def is_ipv4_hostname(hostname: str) -> bool:
         if not port or (port.isascii() and port.isdigit()):
             host = candidate
     try:
-        ipaddress.IPv4Address(host)
+        ipaddress.IPv4Address(host.removesuffix("."))
     except Exception:
         return False
     return True

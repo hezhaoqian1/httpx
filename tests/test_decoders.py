@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import math
 import typing
 import zlib
 
@@ -9,6 +10,7 @@ import pytest
 import zstandard as zstd
 
 import httpx
+from httpx._decoders import ByteChunker, TextChunker
 
 
 def test_deflate():
@@ -353,3 +355,36 @@ def test_invalid_content_encoding_header():
         content=body,
     )
     assert response.content == body
+
+
+@pytest.mark.parametrize(
+    "bad_chunk_size",
+    [1.5, 0.0, float("nan"), math.inf, -math.inf, "4", True, False],
+)
+def test_chunker_rejects_non_int_and_bool_chunk_size(
+    bad_chunk_size: typing.Any,
+) -> None:
+    with pytest.raises(TypeError, match="chunk_size must be an int or None"):
+        ByteChunker(chunk_size=bad_chunk_size)
+    with pytest.raises(TypeError, match="chunk_size must be an int or None"):
+        TextChunker(chunk_size=bad_chunk_size)
+
+
+@pytest.mark.parametrize("bad_chunk_size", [0, -1, -100])
+def test_chunker_rejects_non_positive_chunk_size(bad_chunk_size: int) -> None:
+    with pytest.raises(ValueError, match="chunk_size must be a positive integer."):
+        ByteChunker(chunk_size=bad_chunk_size)
+    with pytest.raises(ValueError, match="chunk_size must be a positive integer."):
+        TextChunker(chunk_size=bad_chunk_size)
+
+
+def test_chunker_accepts_none_and_positive_int() -> None:
+    byte_none = ByteChunker(chunk_size=None)
+    assert byte_none.decode(b"hello") == [b"hello"]
+    byte_two = ByteChunker(chunk_size=2)
+    assert byte_two.decode(b"hello") + byte_two.flush() == [b"he", b"ll", b"o"]
+
+    text_none = TextChunker(chunk_size=None)
+    assert text_none.decode("hello") == ["hello"]
+    text_two = TextChunker(chunk_size=2)
+    assert text_two.decode("hello") + text_two.flush() == ["he", "ll", "o"]

@@ -1,4 +1,5 @@
 import json
+import math
 import pickle
 import typing
 
@@ -1038,3 +1039,148 @@ def test_response_decode_text_using_explicit_encoding():
     assert response.reason_phrase == "OK"
     assert response.encoding == "cp1252"
     assert response.text == text
+
+
+class _TrackingSyncStream(httpx.SyncByteStream):
+    def __init__(self, payload: bytes) -> None:
+        self._payload = payload
+        self.iterated = False
+        self.closed = False
+
+    def __iter__(self) -> typing.Iterator[bytes]:
+        self.iterated = True
+        yield self._payload
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _TrackingAsyncStream(httpx.AsyncByteStream):
+    def __init__(self, payload: bytes) -> None:
+        self._payload = payload
+        self.iterated = False
+        self.closed = False
+
+    async def __aiter__(self) -> typing.AsyncIterator[bytes]:
+        self.iterated = True
+        yield self._payload
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+def test_response_invalid_chunk_size_buffered_and_live_sync() -> None:
+    bad_types: tuple[typing.Any, ...] = (
+        1.5,
+        0.0,
+        float("nan"),
+        math.inf,
+        -math.inf,
+        "4",
+        True,
+        False,
+    )
+    bad_values = (0, -1)
+
+    buffered = httpx.Response(200, content=b"hello")
+    for bad in bad_types:
+        with pytest.raises(TypeError, match="chunk_size must be an int or None"):
+            list(buffered.iter_bytes(chunk_size=bad))
+        with pytest.raises(TypeError, match="chunk_size must be an int or None"):
+            list(buffered.iter_text(chunk_size=bad))
+    for bad_int in bad_values:
+        with pytest.raises(ValueError, match="chunk_size must be a positive integer."):
+            list(buffered.iter_bytes(chunk_size=bad_int))
+        with pytest.raises(ValueError, match="chunk_size must be a positive integer."):
+            list(buffered.iter_text(chunk_size=bad_int))
+    assert list(buffered.iter_bytes(chunk_size=2)) == [b"he", b"ll", b"o"]
+    assert list(buffered.iter_text(chunk_size=2)) == ["he", "ll", "o"]
+
+    # Live unread sync stream stays untouched & readable after invalid chunk_size.
+    stream = _TrackingSyncStream(b"hello")
+    live = httpx.Response(200, stream=stream)
+    for bad in bad_types:
+        for method in (live.iter_raw, live.iter_bytes, live.iter_text):
+            with pytest.raises(TypeError, match="chunk_size must be an int or None"):
+                list(method(chunk_size=bad))
+            assert live.is_stream_consumed is False
+            assert live.is_closed is False
+            assert stream.iterated is False
+            assert stream.closed is False
+    for bad_int in bad_values:
+        for method in (live.iter_raw, live.iter_bytes, live.iter_text):
+            with pytest.raises(
+                ValueError, match="chunk_size must be a positive integer."
+            ):
+                list(method(chunk_size=bad_int))
+            assert live.is_stream_consumed is False
+            assert live.is_closed is False
+            assert stream.iterated is False
+            assert stream.closed is False
+
+    assert live.read() == b"hello"
+    assert live.is_stream_consumed is True
+    assert live.is_closed is True
+    assert stream.iterated is True
+    assert stream.closed is True
+
+
+@pytest.mark.anyio
+async def test_response_invalid_chunk_size_buffered_and_live_async() -> None:
+    bad_types: tuple[typing.Any, ...] = (
+        1.5,
+        0.0,
+        float("nan"),
+        math.inf,
+        -math.inf,
+        "4",
+        True,
+        False,
+    )
+    bad_values = (0, -1)
+
+    buffered = httpx.Response(200, content=b"hello")
+    for bad in bad_types:
+        with pytest.raises(TypeError, match="chunk_size must be an int or None"):
+            _ = [c async for c in buffered.aiter_bytes(chunk_size=bad)]
+        with pytest.raises(TypeError, match="chunk_size must be an int or None"):
+            _ = [c async for c in buffered.aiter_text(chunk_size=bad)]
+    for bad_int in bad_values:
+        with pytest.raises(ValueError, match="chunk_size must be a positive integer."):
+            _ = [c async for c in buffered.aiter_bytes(chunk_size=bad_int)]
+        with pytest.raises(ValueError, match="chunk_size must be a positive integer."):
+            _ = [c async for c in buffered.aiter_text(chunk_size=bad_int)]
+    assert [c async for c in buffered.aiter_bytes(chunk_size=2)] == [
+        b"he",
+        b"ll",
+        b"o",
+    ]
+    assert [c async for c in buffered.aiter_text(chunk_size=2)] == ["he", "ll", "o"]
+
+    # Live unread async stream stays untouched & readable after invalid chunk_size.
+    stream = _TrackingAsyncStream(b"hello")
+    live = httpx.Response(200, stream=stream)
+    for bad in bad_types:
+        for method in (live.aiter_raw, live.aiter_bytes, live.aiter_text):
+            with pytest.raises(TypeError, match="chunk_size must be an int or None"):
+                _ = [c async for c in method(chunk_size=bad)]
+            assert live.is_stream_consumed is False
+            assert live.is_closed is False
+            assert stream.iterated is False
+            assert stream.closed is False
+    for bad_int in bad_values:
+        for method in (live.aiter_raw, live.aiter_bytes, live.aiter_text):
+            with pytest.raises(
+                ValueError, match="chunk_size must be a positive integer."
+            ):
+                _ = [c async for c in method(chunk_size=bad_int)]
+            assert live.is_stream_consumed is False
+            assert live.is_closed is False
+            assert stream.iterated is False
+            assert stream.closed is False
+
+    assert await live.aread() == b"hello"
+    assert live.is_stream_consumed is True
+    assert live.is_closed is True
+    assert stream.iterated is True
+    assert stream.closed is True

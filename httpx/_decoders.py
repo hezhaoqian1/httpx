@@ -225,6 +225,18 @@ class MultiDecoder(ContentDecoder):
         return data
 
 
+def _validate_chunk_size(chunk_size: int | None) -> int | None:
+    if chunk_size is None:
+        return None
+    if isinstance(chunk_size, bool) or not isinstance(chunk_size, int):
+        raise TypeError(
+            f"chunk_size must be an int or None, got {type(chunk_size).__name__}."
+        )
+    if chunk_size <= 0:
+        raise ValueError("chunk_size must be a positive integer.")
+    return chunk_size
+
+
 class ByteChunker:
     """
     Handles returning byte content in fixed-size chunks.
@@ -232,7 +244,7 @@ class ByteChunker:
 
     def __init__(self, chunk_size: int | None = None) -> None:
         self._buffer = io.BytesIO()
-        self._chunk_size = chunk_size
+        self._chunk_size = _validate_chunk_size(chunk_size)
 
     def decode(self, content: bytes) -> list[bytes]:
         if self._chunk_size is None:
@@ -271,7 +283,7 @@ class TextChunker:
 
     def __init__(self, chunk_size: int | None = None) -> None:
         self._buffer = io.StringIO()
-        self._chunk_size = chunk_size
+        self._chunk_size = _validate_chunk_size(chunk_size)
 
     def decode(self, content: str) -> list[str]:
         if self._chunk_size is None:

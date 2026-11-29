@@ -20,6 +20,7 @@ from ._decoders import (
     MultiDecoder,
     TextChunker,
     TextDecoder,
+    _validate_chunk_size,
 )
 from ._exceptions import (
     CookieConflict,
@@ -886,6 +887,7 @@ class Response:
         A byte-iterator over the decoded response content.
         This allows us to handle gzip, deflate, brotli, and zstd encoded responses.
         """
+        _validate_chunk_size(chunk_size)
         if hasattr(self, "_content"):
             chunk_size = len(self._content) if chunk_size is None else chunk_size
             for i in range(0, len(self._content), max(chunk_size, 1)):
@@ -910,6 +912,7 @@ class Response:
         that handles both gzip, deflate, etc but also detects the content's
         string encoding.
         """
+        _validate_chunk_size(chunk_size)
         decoder = TextDecoder(encoding=self.encoding or "utf-8")
         chunker = TextChunker(chunk_size=chunk_size)
         with request_context(request=self._request):
@@ -936,6 +939,7 @@ class Response:
         """
         A byte-iterator over the raw response content.
         """
+        _validate_chunk_size(chunk_size)
         if self.is_stream_consumed:
             raise StreamConsumed()
         if self.is_closed:
@@ -986,6 +990,7 @@ class Response:
         A byte-iterator over the decoded response content.
         This allows us to handle gzip, deflate, brotli, and zstd encoded responses.
         """
+        _validate_chunk_size(chunk_size)
         if hasattr(self, "_content"):
             chunk_size = len(self._content) if chunk_size is None else chunk_size
             for i in range(0, len(self._content), max(chunk_size, 1)):
@@ -1012,6 +1017,7 @@ class Response:
         that handles both gzip, deflate, etc but also detects the content's
         string encoding.
         """
+        _validate_chunk_size(chunk_size)
         decoder = TextDecoder(encoding=self.encoding or "utf-8")
         chunker = TextChunker(chunk_size=chunk_size)
         with request_context(request=self._request):
@@ -1040,6 +1046,7 @@ class Response:
         """
         A byte-iterator over the raw response content.
         """
+        _validate_chunk_size(chunk_size)
         if self.is_stream_consumed:
             raise StreamConsumed()
         if self.is_closed:

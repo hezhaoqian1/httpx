@@ -150,6 +150,11 @@ class WSGITransport(BaseTransport):
         self.wsgi_errors = wsgi_errors
 
     def handle_request(self, request: Request) -> Response:
+        if not isinstance(request.stream, SyncByteStream):
+            raise RuntimeError(
+                "Attempted to send an async request with a WSGITransport instance."
+            )
+
         request.read()
         wsgi_input = io.BytesIO(request.content)
 

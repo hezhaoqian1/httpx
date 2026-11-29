@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import typing
 
-from .._models import Request, Response
+from .._models import Headers, Request, Response
 from .._types import AsyncByteStream
 from .base import AsyncBaseTransport
 
@@ -100,7 +100,10 @@ class ASGITransport(AsyncBaseTransport):
         self,
         request: Request,
     ) -> Response:
-        assert isinstance(request.stream, AsyncByteStream)
+        if not isinstance(request.stream, AsyncByteStream):
+            raise RuntimeError(
+                "Attempted to send a sync request with an ASGITransport instance."
+            )
 
         # ASGI scope.
         scope = {
@@ -123,9 +126,9 @@ class ASGITransport(AsyncBaseTransport):
         request_complete = False
 
         # Response.
-        status_code = None
-        response_headers = None
-        body_parts = []
+        status_code: int | None = None
+        response_headers: Headers | None = None
+        body_parts: list[bytes] = []
         response_started = False
         response_complete = create_event()
 
@@ -149,15 +152,49 @@ class ASGITransport(AsyncBaseTransport):
             nonlocal status_code, response_headers, response_started
 
             if message["type"] == "http.response.start":
-                assert not response_started
+                if response_started:
+                    raise RuntimeError(
+                        "ASGI application sent duplicate 'http.response.start' message."
+                    )
 
-                status_code = message["status"]
-                response_headers = message.get("headers", [])
+                raw_status = message["status"]
+                if not isinstance(raw_status, int) or isinstance(raw_status, bool):
+                    raise RuntimeError(
+                        "ASGI 'http.response.start' message 'status' must be an int."
+                    )
+                raw_headers = message.get("headers", [])
+                if raw_headers is None:
+                    raw_headers = []
+                if isinstance(raw_headers, (str, bytes, bytearray, memoryview)):
+                    raise TypeError(
+                        "ASGI 'http.response.start' message 'headers' must be an"
+                        " iterable of (name, value) pairs."
+                    )
+                validated_headers = Headers(raw_headers)
+
+                status_code = raw_status
+                response_headers = validated_headers
                 response_started = True
 
             elif message["type"] == "http.response.body":
-                assert not response_complete.is_set()
+                if not response_started:
+                    raise RuntimeError(
+                        "ASGI application sent 'http.response.body' before"
+                        " 'http.response.start'."
+                    )
+                if response_complete.is_set():
+                    raise RuntimeError(
+                        "ASGI application sent 'http.response.body' after"
+                        " response was completed."
+                    )
                 body = message.get("body", b"")
+                if type(body) is not bytes:
+                    if isinstance(body, (bytes, bytearray, memoryview)):
+                        body = bytes(body)
+                    else:
+                        raise TypeError(
+                            "ASGI 'http.response.body' message 'body' must be bytes."
+                        )
                 more_body = message.get("more_body", False)
 
                 if body and request.method != "HEAD":
@@ -168,19 +205,22 @@ class ASGITransport(AsyncBaseTransport):
 
         try:
             await self.app(scope, receive, send)
-        except Exception:  # noqa: PIE-786
+            if status_code is None:
+                raise RuntimeError(
+                    "ASGI application returned without starting a response."
+                )
+            if not response_complete.is_set():
+                raise RuntimeError(
+                    "ASGI application returned without completing the response."
+                )
+        except Exception:
             if self.raise_app_exceptions:
                 raise
 
             response_complete.set()
             if status_code is None:
                 status_code = 500
-            if response_headers is None:
-                response_headers = {}
-
-        assert response_complete.is_set()
-        assert status_code is not None
-        assert response_headers is not None
+                response_headers = None
 
         stream = ASGIResponseStream(body_parts)
 

@@ -2205,11 +2205,54 @@ def _cookie_domain_matches(raw_req_host: str, cookie_domain: str) -> bool:
     return raw_req_host == domain or raw_req_host.endswith(f".{domain}")
 
 
+_COOKIE_CC_SLDS: frozenset[str] = frozenset(
+    {
+        "co",
+        "ac",
+        "com",
+        "edu",
+        "org",
+        "net",
+        "gov",
+        "mil",
+        "int",
+        "aero",
+        "biz",
+        "cat",
+        "coop",
+        "info",
+        "jobs",
+        "mobi",
+        "museum",
+        "name",
+        "pro",
+        "travel",
+        "eu",
+    }
+)
+
+
+def _is_cc_sld(bare: str) -> bool:
+    if bare.count(".") != 1:
+        return False
+    sld, tld = bare.split(".")
+    return sld in _COOKIE_CC_SLDS and len(tld) == 2
+
+
+def _cookie_path_matches(request_path: str, cookie_path: str) -> bool:
+    if request_path == cookie_path:
+        return True
+    if not request_path.startswith(cookie_path):
+        return False
+    return cookie_path.endswith("/") or request_path[len(cookie_path)] == "/"
+
+
 class _StrictCookiePolicy(DefaultCookiePolicy):
     """
     Hardened cookie policy enforcing host-only isolation, exact IP literal
-    matching, single-label vs `.local` isolation, and RFC 6265bis `__Secure-` /
-    `__Host-` cookie prefixes.
+    matching, single-label vs `.local` isolation, trailing-dot / TLD
+    supercookie rejection, and RFC 6265bis `Secure` / `__Secure-` / `__Host-`
+    protections.
     """
 
     def return_ok_domain(self, cookie: Cookie, request: urllib.request.Request) -> bool:
@@ -2225,22 +2268,39 @@ class _StrictCookiePolicy(DefaultCookiePolicy):
             if origin_host is not None:
                 return origin_host == raw_req_host
             return cookie.domain.lower().lstrip(".") == raw_req_host
-        if "." not in raw_req_host or "." not in cookie.domain.lstrip("."):
-            return _cookie_domain_matches(raw_req_host, cookie.domain)
+        domain = cookie.domain.lower().lstrip(".")
+        bare = domain.rstrip(".")
+        if "." not in bare:
+            if bare == "localhost" and not domain.endswith("."):
+                return _cookie_domain_matches(raw_req_host, cookie.domain)
+            return raw_req_host == domain
+        if "." not in raw_req_host or _is_cc_sld(bare):
+            return False
         return super().return_ok_domain(cookie, request) and _cookie_domain_matches(
             raw_req_host, cookie.domain
         )
 
     def set_ok_domain(self, cookie: Cookie, request: urllib.request.Request) -> bool:
         ok = super().set_ok_domain(cookie, request)
-        if ok and cookie.domain_specified:
-            return _cookie_domain_matches(
-                _raw_request_cookie_host(request), cookie.domain
-            )
-        return ok
+        if not ok or not cookie.domain_specified:
+            return ok
+        raw_req_host = _raw_request_cookie_host(request)
+        if not _cookie_domain_matches(raw_req_host, cookie.domain):
+            return False
+        if _parse_cookie_ip(_normalize_cookie_host(cookie.domain)) is not None:
+            return True
+        domain = cookie.domain.lower().lstrip(".")
+        bare = domain.rstrip(".")
+        if "." not in bare:
+            return bare == "localhost" and not domain.endswith(".")
+        if _is_cc_sld(bare):
+            return False
+        return True
 
     def set_ok(self, cookie: Cookie, request: urllib.request.Request) -> bool:
         if not super().set_ok(cookie, request):
+            return False
+        if cookie.secure and request.type != "https":
             return False
         lower_name = cookie.name.lower()
         if lower_name.startswith("__secure-"):
@@ -2275,12 +2335,50 @@ class _StrictCookieJar(CookieJar):
         self, response: HTTPResponse, request: urllib.request.Request
     ) -> None:
         raw_host = _raw_request_cookie_host(request)
+        is_secure = request.type == "https"
         prev_host: str | None = getattr(self._extracting_host, "host", None)
+        prev_secure: bool | None = getattr(self._extracting_host, "is_secure", None)
         self._extracting_host.host = raw_host
+        self._extracting_host.is_secure = is_secure
         try:
             super().extract_cookies(response, request)
         finally:
             self._extracting_host.host = prev_host
+            self._extracting_host.is_secure = prev_secure
+
+    def set_cookie(self, cookie: Cookie) -> None:
+        if getattr(self._extracting_host, "is_secure", None) is False:
+            cookies_by_domain: dict[str, dict[str, dict[str, Cookie]]] = self.__dict__[
+                "_cookies"
+            ]
+            new_host = _normalize_cookie_host(cookie.domain)
+            for existing_domain, paths in cookies_by_domain.items():
+                existing_host = _normalize_cookie_host(existing_domain)
+                new_matches_existing = _cookie_domain_matches(new_host, existing_domain)
+                existing_matches_new = (
+                    cookie.domain_specified
+                    and _cookie_domain_matches(existing_host, cookie.domain)
+                )
+                if not (new_matches_existing or existing_matches_new):
+                    continue
+                for existing_path, by_name in paths.items():
+                    existing = by_name.get(cookie.name)
+                    if (
+                        existing is not None
+                        and existing.secure
+                        and not existing.is_expired()
+                        and (
+                            new_host == existing_host
+                            or (existing.domain_specified and new_matches_existing)
+                            or existing_matches_new
+                        )
+                        and (
+                            _cookie_path_matches(cookie.path, existing_path)
+                            or _cookie_path_matches(existing_path, cookie.path)
+                        )
+                    ):
+                        return
+        super().set_cookie(cookie)
 
     def clear(
         self,
@@ -2296,6 +2394,19 @@ class _StrictCookieJar(CookieJar):
                 extracting_host, domain
             ):
                 return
+            if (
+                getattr(self._extracting_host, "is_secure", None) is False
+                and path is not None
+                and name is not None
+            ):
+                if name.lower().startswith(("__host-", "__secure-")):
+                    return
+                cookies_by_domain: dict[str, dict[str, dict[str, Cookie]]] = (
+                    self.__dict__["_cookies"]
+                )
+                existing = cookies_by_domain.get(domain, {}).get(path, {}).get(name)
+                if existing is not None and existing.secure:
+                    return
         super().clear(domain, path, name)
 
 

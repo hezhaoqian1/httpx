@@ -1722,6 +1722,25 @@ class Response:
         that handles both gzip, deflate, etc but also detects the content's
         string encoding.
         """
+        if chunk_size is not None and chunk_size <= 0:
+            raise ValueError("chunk_size must be a positive integer.")
+        if (
+            hasattr(self, "_content")
+            and type(self).iter_bytes is Response.iter_bytes
+            and type(self).iter_raw is Response.iter_raw
+            and "iter_bytes" not in self.__dict__
+            and "iter_raw" not in self.__dict__
+        ):
+            with request_context(request=self._request):
+                text = self._decode_buffered_text()
+                if text:
+                    if chunk_size is None:
+                        yield text
+                    else:
+                        for i in range(0, len(text), chunk_size):
+                            yield text[i : i + chunk_size]
+            return
+
         decoder = TextDecoder(encoding=self.encoding or "utf-8")
         chunker = None if chunk_size is None else TextChunker(chunk_size=chunk_size)
         with request_context(request=self._request):
@@ -1755,7 +1774,7 @@ class Response:
             return content.decode(encoding, errors="replace") if content else ""
         decoder = TextDecoder(encoding=encoding)
         if not content:
-            return ""
+            return decoder.flush()
         return decoder.decode(content) + decoder.flush()
 
     def iter_lines(self) -> typing.Iterator[str]:
@@ -1975,6 +1994,25 @@ class Response:
         that handles both gzip, deflate, etc but also detects the content's
         string encoding.
         """
+        if chunk_size is not None and chunk_size <= 0:
+            raise ValueError("chunk_size must be a positive integer.")
+        if (
+            hasattr(self, "_content")
+            and type(self).aiter_bytes is Response.aiter_bytes
+            and type(self).aiter_raw is Response.aiter_raw
+            and "aiter_bytes" not in self.__dict__
+            and "aiter_raw" not in self.__dict__
+        ):
+            with request_context(request=self._request):
+                text = self._decode_buffered_text()
+                if text:
+                    if chunk_size is None:
+                        yield text
+                    else:
+                        for i in range(0, len(text), chunk_size):
+                            yield text[i : i + chunk_size]
+            return
+
         decoder = TextDecoder(encoding=self.encoding or "utf-8")
         chunker = None if chunk_size is None else TextChunker(chunk_size=chunk_size)
         with request_context(request=self._request):

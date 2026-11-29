@@ -661,12 +661,22 @@ class Headers(typing.MutableMapping[str, str]):
             headers = Headers(headers, encoding=encoding)
         src_enc = headers.encoding
         dst_enc = self.encoding
+        src_is_implicit_latin1 = (
+            not headers._explicit_encoding and src_enc == "iso-8859-1"
+        )
         if (
-            dst_enc == src_enc
+            (
+                dst_enc == src_enc
+                and (
+                    self._explicit_encoding
+                    or src_is_implicit_latin1
+                    or dst_enc in ("ascii", "utf-8")
+                )
+            )
             or (
                 not self._explicit_encoding
                 and dst_enc == "ascii"
-                and src_enc in _ASCII_COMPATIBLE_ENCODINGS
+                and (src_enc == "utf-8" or src_is_implicit_latin1)
             )
             or (src_enc == "ascii" and dst_enc in _ASCII_COMPATIBLE_ENCODINGS)
         ):

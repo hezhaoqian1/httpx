@@ -5,6 +5,7 @@ import io
 import itertools
 import sys
 import typing
+import urllib.parse
 
 from .._content import ByteStream
 from .._models import Request, Response
@@ -173,9 +174,11 @@ class WSGITransport(BaseTransport):
             "wsgi.run_once": False,
             "REQUEST_METHOD": request.method,
             "SCRIPT_NAME": self.script_name,
-            "PATH_INFO": request.url.path,
+            "PATH_INFO": urllib.parse.unquote_to_bytes(
+                request.url.raw_path.partition(b"?")[0]
+            ).decode("latin-1"),
             "QUERY_STRING": request.url.query.decode("ascii"),
-            "SERVER_NAME": request.url.host,
+            "SERVER_NAME": request.url.raw_host.decode("ascii"),
             "SERVER_PORT": port,
             "SERVER_PROTOCOL": "HTTP/1.1",
             "REMOTE_ADDR": self.remote_addr,

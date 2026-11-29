@@ -23,9 +23,9 @@ All candidates are **ordered strictly by severity** (`CRITICAL` → `HIGH` → `
 | D4 | **HIGH** | Perf + HoL (`encode/httpcore`) | HTTP/2 O(N²) upload slicing fix (`11.9x` faster 4 MiB POST), `_read_lock` FIFO HoL fix (`-80%` tail), empty-write storm (`99.2%`), `SETTINGS` window/frame tuning & mux coalescing | *(Verified Prototype)* | `httpcore/_async/http2.py`, `httpcore/_sync/http2.py`, `httpcore/_synchronization.py` | Verified (Paired Loopback) | Downstream Proposal |
 | D5 | **HIGH** | Perf (`python-hyper/h2`, `hyperframe`) | Eliminate eager `repr(frame)` in `H2Connection._receive_frame` (`connection.py:1543`) & O(N) `binascii.hexlify` in `_raw_data_repr` (`frame.py:913-919`) (`-12.0%` to `-13.9%` H2 stream) | `h2_lazy_trace_logging.patch`, `hyperframe_bounded_dataframe_repr.patch` | `h2/connection.py`, `hyperframe/frame.py` | 100.0% (`test_h2_and_hyperframe_patches.py`) | Downstream Proposal + Patches |
 
-## Standalone `origin/master@e347fb5` PR Branches Ready for Upstream Submission (20 Branches)
+## Standalone `origin/master@e347fb5` PR Branches Ready for Upstream Submission (24 Branches)
 
-All 20 branches below are cut directly on `encode/httpx@e347fb5` with zero lab docs, 100% modified-line coverage, `ruff` + `mypy --strict` green, upstream offline pytest green, and independent read-only `VERDICT: APPROVE`:
+All 24 branches below are cut directly on `encode/httpx@e347fb5` with zero lab docs, 100% modified-line coverage, `ruff` + `mypy --strict` green, upstream offline pytest green, and independent read-only `VERDICT: APPROVE`:
 
 | # | Branch | Commit | Scope | Upstream Pytest | `github` Fork Status |
 |---:|---|---|---|---|---|
@@ -49,8 +49,12 @@ All 20 branches below are cut directly on `encode/httpx@e347fb5` with zero lab d
 | 18 | `upstream/fix-headers-non-encodable-lookup` | `64a9a9c` | `httpx/_models.py`, `tests/models/test_headers.py` | 33 passed | Local (pending GCM auth) |
 | 19 | `upstream/fix-max-redirects-validation` | `1389681` | `httpx/_client.py`, `tests/client/test_redirects.py` | 49 passed | Local (pending GCM auth) |
 | 20 | `upstream/fix-auth-request-timeout` | `c2be2f6` | `httpx/_client.py`, `tests/client/test_auth.py` | 82 passed, 1 skipped | Local (pending GCM auth) |
+| 21 | `upstream/fix-redirect-count-with-auth` | `1a8dc2d` | `httpx/_client.py`, `tests/client/test_redirects.py` | 113 passed, 1 skipped | Local (pending GCM auth) |
+| 22 | `upstream/fix-multipart-mutable-buffer-snapshot` | `904cc04` | `httpx/_multipart.py`, `tests/test_multipart.py` | 42 passed | Local (pending GCM auth) |
+| 23 | `upstream/fix-headers-encoding-renormalization` | `5bc3082` | `httpx/_models.py`, `tests/models/test_headers.py` | 28 passed (832 models) | Local (pending GCM auth) |
+| 24 | `upstream/fix-response-mutable-buffer-snapshot` | `74509cb` | `httpx/_models.py`, `tests/models/test_requests.py`, `tests/models/test_responses.py` | 136 passed | Local (pending GCM auth) |
 
-*(Additional high-value Wave 11–13 candidates verified on `ai-lab/httpx-hardening` ready to split into standalone `upstream/*` branches on demand: PR-35B/D/E/I request stream cleanup `2d70fc3`/`2482f53`/`b7d4bc5`/`7a25357`, PR-35F WSGI polarity `22fc17d`, PR-36A/B mutable `bytearray`/`memoryview` snapshot `677fbd9`/`68365bb`, PR-36D `Headers` re-normalization `3bf826d`, PR-36F `TextDecoder` disallowed codecs `e76848c`, PR-36I CLI hardening `bf53560`, PR-34B `DigestAuth` thread safety `946373f`, PR-37A 4-way runtime `Timeout(inf/-1/0)` parity `d543b5d`, PR-37C explicit followed-redirect counter `430ddf6`, PR-37D symmetric IPv4-mapped IPv6 `URLPattern` `b888f5d`.)*
+*(Additional high-value Wave 11–14 candidates verified on `ai-lab/httpx-hardening` ready to split into standalone `upstream/*` branches on demand: PR-35B/D/E/I request stream cleanup `2d70fc3`/`2482f53`/`b7d4bc5`/`7a25357`, PR-35F WSGI polarity `22fc17d`, PR-36F `TextDecoder` disallowed codecs `e76848c`, PR-36I CLI hardening `bf53560`, PR-34B `DigestAuth` thread safety `946373f`, PR-37A 4-way runtime `Timeout(inf/-1/0)` parity `d543b5d`, PR-37D symmetric IPv4-mapped IPv6 `URLPattern` `b888f5d`, PR-38A `_api` `Cookies`/`CookieJar` scoping `738fd9a`, PR-38B/C non-seekable `FileField` & one-shot iterator `StreamConsumed` `c3d3195`/`70bfbbb`, PR-38D `Headers.update` mojibake `0e89336`, PR-38E `encode_host` lowercase percent escapes `fba7d58`, PR-38F `response.history` before response hooks `483e226`, PR-38H `retries` validation `d75eba4`, PR-38I 4-way `sni_hostname` parity `811d7c4`, PR-38J/K `ASGITransport` `http.disconnect` & upload error propagation `9730111`/`a27e44b`.)*
 
 ---
 

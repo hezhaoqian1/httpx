@@ -333,16 +333,16 @@ class URLPattern:
 
 def _is_localhost_hostname(hostname: str) -> bool:
     host, sep, port = hostname.partition(":")
-    if host.lower() != "localhost":
+    if host.removesuffix(".").lower() != "localhost":
         return False
-    return not sep or (port.isascii() and port.isdigit())
+    return not sep or not port or (port.isascii() and port.isdigit())
 
 
 def is_ipv4_hostname(hostname: str) -> bool:
     host = hostname.split("/", 1)[0]
     if "/" not in hostname and ":" in hostname:
         candidate, port = hostname.rsplit(":", 1)
-        if port.isascii() and port.isdigit():
+        if not port or (port.isascii() and port.isdigit()):
             host = candidate
     try:
         ipaddress.IPv4Address(host)

@@ -53,6 +53,7 @@ from ._types import (
     SyncByteStream,
     TimeoutTypes,
 )
+from ._urlparse import URL_REGEX
 from ._urls import URL, QueryParams
 from ._utils import URLPattern, canonical_host, get_environment_proxies
 
@@ -100,6 +101,17 @@ def _same_origin(url: URL, other: URL) -> bool:
         and canonical_host(url.raw_host) == canonical_host(other.raw_host)
         and _port_or_default(url) == _port_or_default(other)
     )
+
+
+def _has_explicit_port(location: str) -> bool:
+    url_match = URL_REGEX.match(location)
+    assert url_match is not None
+    authority = url_match.group("authority")
+    if not authority:
+        return False
+    host_port = authority.rpartition("@")[2]
+    _, sep, port = host_port.partition(":")
+    return bool(sep and port)
 
 
 class UseClientDefault:
@@ -561,7 +573,11 @@ class BaseClient:
             # Handle malformed 'Location' headers that are "absolute" form,
             # have no host. See: https://github.com/encode/httpx/issues/771
             if url.scheme and not url.host:
-                if url.port is None and url.scheme == request.url.scheme:
+                if (
+                    url.port is None
+                    and url.scheme == request.url.scheme
+                    and not _has_explicit_port(location)
+                ):
                     url = url.copy_with(host=request.url.host, port=request.url.port)
                 else:
                     url = url.copy_with(host=request.url.host)
@@ -572,8 +588,11 @@ class BaseClient:
                 url = request.url.join(url)
 
             # Attach previous fragment if needed (RFC 7231 7.1.2)
-            if request.url.fragment and not url.fragment:
-                url = url.copy_with(fragment=request.url.fragment)
+            if (
+                request.url._uri_reference.fragment
+                and url._uri_reference.fragment is None
+            ):
+                url = url.copy_with(fragment=request.url._uri_reference.fragment)
         except InvalidURL as exc:
             raise RemoteProtocolError(
                 f"Invalid URL in location header: {exc}.", request=request

@@ -182,7 +182,7 @@ def test_pr38a_localhost_isolation_ipv6_mixed_domains_and_custom_policy(
     # 4. IPv6 & IPv4-mapped IPv6 & hostless URL edge cases
     c_ipv6 = _scope_cookies_for_url(httpx.Cookies({"k": "v"}), "https://[::1]/")
     assert isinstance(c_ipv6, httpx.Cookies)
-    assert list(c_ipv6.jar)[0].domain == "[::1].local"
+    assert list(c_ipv6.jar)[0].domain == "[::1]"
 
     c_v4mapped = _scope_cookies_for_url(
         httpx.Cookies({"k": "v"}), "https://[::ffff:127.0.0.1]/"

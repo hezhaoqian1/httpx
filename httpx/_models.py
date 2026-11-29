@@ -2476,11 +2476,12 @@ class _StrictCookiePolicy(DefaultCookiePolicy):
         if ok and not cookie.domain_specified:
             raw_req_host = _raw_request_cookie_host(request)
             cookie.set_nonstandard_attr("_httpx_host", raw_req_host)
+            expected_host = f"[{raw_req_host}]" if ":" in raw_req_host else raw_req_host
             if (
-                "." not in raw_req_host
-                and cookie.domain.lower() == f"{raw_req_host}.local"
+                "." not in expected_host
+                and cookie.domain.lower() == f"{expected_host}.local"
             ):
-                cookie.domain = raw_req_host
+                cookie.domain = expected_host
         return ok
 
 
@@ -2592,8 +2593,16 @@ class _StrictCookieJar(CookieJar):
         with _cookie_jar_lock(self):
             extracting_host: str | None = getattr(self._extracting_host, "host", None)
             if extracting_host is not None and domain is not None:
-                if "." not in extracting_host and domain == f"{extracting_host}.local":
-                    domain = extracting_host
+                expected_host = (
+                    f"[{extracting_host}]"
+                    if ":" in extracting_host
+                    else extracting_host
+                )
+                if (
+                    "." not in expected_host
+                    and domain.lower() == f"{expected_host}.local"
+                ):
+                    domain = expected_host
                 elif domain.startswith(".") and not _is_valid_cookie_domain(
                     extracting_host, domain
                 ):
@@ -2620,7 +2629,7 @@ def _cookie_scope_for_url(url: URL | str) -> tuple[str, str, bool]:
     if not raw_host:
         domain = ""
     elif ":" in raw_host:
-        domain = f"[{raw_host}]" if "." in raw_host else f"[{raw_host}].local"
+        domain = f"[{raw_host}]"
     else:
         domain = raw_host
     return raw_host, domain, parsed_url.scheme == "https"

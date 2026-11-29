@@ -201,3 +201,98 @@ def test_wsgi_server_protocol():
     assert response.status_code == 200
     assert response.text == "success"
     assert server_protocol == "HTTP/1.1"
+
+
+@pytest.mark.parametrize(
+    ("url", "expected_path_info", "expected_query_string"),
+    [
+        pytest.param(
+            "http://example.com/caf%C3%A9",
+            "/café".encode("utf-8").decode("latin-1"),
+            "",
+            id="percent-encoded-utf8",
+        ),
+        pytest.param(
+            "http://example.com/%E4%B8%AD%E6%96%87?q=1",
+            "/中文".encode("utf-8").decode("latin-1"),
+            "q=1",
+            id="percent-encoded-cjk-with-query",
+        ),
+        pytest.param(
+            "http://example.com/中文",
+            "/中文".encode("utf-8").decode("latin-1"),
+            "",
+            id="literal-utf8-path",
+        ),
+        pytest.param(
+            "http://example.com/%ff/raw",
+            "/\xff/raw",
+            "",
+            id="raw-non-utf8-bytes",
+        ),
+        pytest.param(
+            "http://example.com/a+b/c%20d?x=1+2",
+            "/a+b/c d",
+            "x=1+2",
+            id="plus-literal-and-space",
+        ),
+    ],
+)
+def test_wsgi_path_info_pep3333_latin1(
+    url: str, expected_path_info: str, expected_query_string: str
+) -> None:
+    captured: dict[str, str] = {}
+
+    def app(
+        environ: WSGIEnvironment, start_response: StartResponse
+    ) -> typing.Iterable[bytes]:
+        captured["PATH_INFO"] = environ["PATH_INFO"]
+        captured["QUERY_STRING"] = environ["QUERY_STRING"]
+        start_response("200 OK", [("Content-Type", "text/plain")])
+        return [b"ok"]
+
+    transport = httpx.WSGITransport(app=wsgiref.validate.validator(app))
+    with httpx.Client(transport=transport) as client:
+        response = client.get(url)
+
+    assert response.status_code == 200
+    assert captured["PATH_INFO"] == expected_path_info
+    assert captured["QUERY_STRING"] == expected_query_string
+    # PEP 3333 requires PATH_INFO to be ISO-8859-1 (latin-1) encodable.
+    captured["PATH_INFO"].encode("latin-1")
+
+
+@pytest.mark.parametrize(
+    ("url", "expected_server_name"),
+    [
+        pytest.param(
+            "http://中国.icom.museum/path",
+            "xn--fiqs8s.icom.museum",
+            id="idn-punycode",
+        ),
+        pytest.param(
+            "http://example.com/path",
+            "example.com",
+            id="ascii-host",
+        ),
+    ],
+)
+def test_wsgi_server_name_idn_ascii(url: str, expected_server_name: str) -> None:
+    captured: dict[str, str] = {}
+
+    def app(
+        environ: WSGIEnvironment, start_response: StartResponse
+    ) -> typing.Iterable[bytes]:
+        captured["SERVER_NAME"] = environ["SERVER_NAME"]
+        captured["HTTP_HOST"] = environ["HTTP_HOST"]
+        start_response("200 OK", [("Content-Type", "text/plain")])
+        return [b"ok"]
+
+    transport = httpx.WSGITransport(app=wsgiref.validate.validator(app))
+    with httpx.Client(transport=transport) as client:
+        response = client.get(url)
+
+    assert response.status_code == 200
+    assert captured["SERVER_NAME"] == expected_server_name
+    assert captured["HTTP_HOST"] == expected_server_name
+    captured["SERVER_NAME"].encode("ascii")

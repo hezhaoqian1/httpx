@@ -4,6 +4,7 @@ import hashlib
 import ipaddress
 import os
 import re
+import threading
 import time
 import typing
 from base64 import b64encode
@@ -500,19 +501,27 @@ class DigestAuth(Auth):
         self._last_challenge: _DigestAuthChallenge | None = None
         self._last_challenge_origin: tuple[str, bytes, int | None] | None = None
         self._nonce_count = 1
+        self._lock = threading.Lock()
 
     def auth_flow(self, request: Request) -> typing.Generator[Request, Response, None]:
         request_origin = _url_origin(request.url)
-        if (
-            self._last_challenge is not None
-            and request.url.raw_host
-            and request_origin == self._last_challenge_origin
-        ):
+        cached_challenge: _DigestAuthChallenge | None = None
+        nonce_count = 1
+        with self._lock:
+            if (
+                self._last_challenge is not None
+                and request.url.raw_host
+                and request_origin == self._last_challenge_origin
+            ):
+                cached_challenge = self._last_challenge
+                nonce_count = self._nonce_count
+                self._nonce_count += 1
+
+        if cached_challenge is not None:
             authorization = self._build_auth_header(
-                request, self._last_challenge, self._nonce_count
+                request, cached_challenge, nonce_count
             )
             request.headers["Authorization"] = authorization
-            self._nonce_count += 1
 
         response = yield request
 
@@ -558,9 +567,11 @@ class DigestAuth(Auth):
                 # Assign header and commit challenge state only after parsing,
                 # validation, and Authorization header construction all succeed.
                 target_request.headers["Authorization"] = authorization
-                self._last_challenge = challenge._replace(session_cnonce=cnonce)
-                self._last_challenge_origin = target_origin
-                self._nonce_count = 2
+                committed_challenge = challenge._replace(session_cnonce=cnonce)
+                with self._lock:
+                    self._last_challenge = committed_challenge
+                    self._last_challenge_origin = target_origin
+                    self._nonce_count = 2
 
                 if (
                     "set-cookie" in response.headers

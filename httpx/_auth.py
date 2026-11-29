@@ -18,7 +18,7 @@ from ._models import (
     Headers,
     Request,
     Response,
-    _cookie_domain_matches,
+    _is_valid_cookie_domain,
     _StrictCookieJar,
     _StrictCookiePolicy,
 )
@@ -208,21 +208,27 @@ class _RevocationTrackingCookieJar(_StrictCookieJar):
         path: str | None = None,
         name: str | None = None,
     ) -> None:
-        assert domain is not None and path is not None and name is not None
-        lower_name = name.lower()
-        if lower_name.startswith("__secure-"):
-            prefix_ok = self._is_secure
-        elif lower_name.startswith("__host-"):
-            prefix_ok = self._is_secure and not domain.startswith(".") and path == "/"
-        else:
-            prefix_ok = True
-        domain_ok = (
-            _cookie_domain_matches(self._request_host, domain)
-            if domain.startswith(".")
-            else True
-        )
-        if prefix_ok and domain_ok and _cookie_path_matches(self._request_path, path):
-            self.revoked_names.add(name)
+        if domain is not None and path is not None and name is not None:
+            lower_name = name.lower()
+            if lower_name.startswith("__secure-"):
+                prefix_ok = self._is_secure
+            elif lower_name.startswith("__host-"):
+                prefix_ok = (
+                    self._is_secure and not domain.startswith(".") and path == "/"
+                )
+            else:
+                prefix_ok = True
+            domain_ok = (
+                _is_valid_cookie_domain(self._request_host, domain)
+                if domain.startswith(".")
+                else True
+            )
+            if (
+                prefix_ok
+                and domain_ok
+                and _cookie_path_matches(self._request_path, path)
+            ):
+                self.revoked_names.add(name)
         super().clear(domain, path, name)
 
 

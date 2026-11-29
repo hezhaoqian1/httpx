@@ -2317,6 +2317,24 @@ def _is_cc_sld(bare: str) -> bool:
     return sld in _COOKIE_CC_SLDS and len(tld) == 2
 
 
+def _is_valid_cookie_domain(raw_req_host: str, cookie_domain: str) -> bool:
+    if cookie_domain.startswith("..") or not _cookie_domain_matches(
+        raw_req_host, cookie_domain
+    ):
+        return False
+    if _parse_cookie_ip(_normalize_cookie_host(cookie_domain)) is not None:
+        return True
+    domain = cookie_domain.lower().lstrip(".")
+    bare = domain.rstrip(".")
+    if "." not in bare:
+        return (
+            bare == "localhost"
+            and raw_req_host == "localhost"
+            and not domain.endswith(".")
+        )
+    return not _is_cc_sld(bare)
+
+
 def _cookie_path_matches(request_path: str, cookie_path: str) -> bool:
     if request_path == cookie_path:
         return True
@@ -2362,18 +2380,7 @@ class _StrictCookiePolicy(DefaultCookiePolicy):
         ok = super().set_ok_domain(cookie, request)
         if not ok or not cookie.domain_specified:
             return ok
-        raw_req_host = _raw_request_cookie_host(request)
-        if not _cookie_domain_matches(raw_req_host, cookie.domain):
-            return False
-        if _parse_cookie_ip(_normalize_cookie_host(cookie.domain)) is not None:
-            return True
-        domain = cookie.domain.lower().lstrip(".")
-        bare = domain.rstrip(".")
-        if "." not in bare:
-            return bare == "localhost" and not domain.endswith(".")
-        if _is_cc_sld(bare):
-            return False
-        return True
+        return _is_valid_cookie_domain(_raw_request_cookie_host(request), cookie.domain)
 
     def set_ok(self, cookie: Cookie, request: urllib.request.Request) -> bool:
         if not super().set_ok(cookie, request):
@@ -2404,10 +2411,52 @@ class _StrictCookiePolicy(DefaultCookiePolicy):
         return ok
 
 
+_STDLIB_COOKIE_FROM_TUPLE: typing.Callable[
+    [
+        CookieJar,
+        tuple[str, str | None, dict[str, typing.Any], dict[str, typing.Any]],
+        urllib.request.Request,
+    ],
+    Cookie | None,
+] = CookieJar.__dict__["_cookie_from_cookie_tuple"]
+
+
 class _StrictCookieJar(CookieJar):
     def __init__(self, policy: CookiePolicy | None = None) -> None:
         super().__init__(policy=policy)
         self._extracting_host = threading.local()
+
+    def _cookie_from_cookie_tuple(
+        self,
+        tup: tuple[str, str | None, dict[str, typing.Any], dict[str, typing.Any]],
+        request: urllib.request.Request,
+    ) -> Cookie | None:
+        name, _, standard, _ = tup
+        expires = standard.get("expires")
+        now: int = self.__dict__["_now"]
+        if isinstance(expires, (int, float)) and expires <= now:
+            is_https = request.type == "https"
+            is_secure_attr = bool(standard.get("secure", False))
+            if is_secure_attr and not is_https:
+                return None
+            domain_attr: str | None = standard.get("domain")
+            lower_name = name.lower()
+            if lower_name.startswith("__secure-"):
+                if not (is_https and is_secure_attr):
+                    return None
+            elif lower_name.startswith("__host-"):
+                if not (
+                    is_https
+                    and is_secure_attr
+                    and domain_attr is None
+                    and standard.get("path") == "/"
+                ):
+                    return None
+            if domain_attr is not None and not _is_valid_cookie_domain(
+                _raw_request_cookie_host(request), domain_attr
+            ):
+                return None
+        return _STDLIB_COOKIE_FROM_TUPLE(self, tup, request)
 
     def extract_cookies(
         self, response: HTTPResponse, request: urllib.request.Request
@@ -2468,7 +2517,7 @@ class _StrictCookieJar(CookieJar):
         if extracting_host is not None and domain is not None:
             if "." not in extracting_host and domain == f"{extracting_host}.local":
                 domain = extracting_host
-            elif domain.startswith(".") and not _cookie_domain_matches(
+            elif domain.startswith(".") and not _is_valid_cookie_domain(
                 extracting_host, domain
             ):
                 return

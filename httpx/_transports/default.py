@@ -26,6 +26,7 @@ client = httpx.Client(transport=transport)
 
 from __future__ import annotations
 
+import inspect
 import sys
 import typing
 from types import TracebackType
@@ -144,7 +145,10 @@ def map_httpcore_exceptions() -> _MapHttpcoreExceptions:
 
 def _close_request_stream_on_error(stream: SyncByteStream) -> None:
     if isinstance(stream, IteratorByteStream):
-        if stream._is_stream_consumed:
+        if stream._is_stream_consumed or (
+            inspect.isgenerator(stream._stream)
+            and inspect.getgeneratorstate(stream._stream) == inspect.GEN_SUSPENDED
+        ):
             stream.close()
     elif not isinstance(stream, (ByteStream, UnattachedStream)):
         stream.close()
@@ -152,7 +156,10 @@ def _close_request_stream_on_error(stream: SyncByteStream) -> None:
 
 async def _aclose_request_stream_on_error(stream: AsyncByteStream) -> None:
     if isinstance(stream, AsyncIteratorByteStream):
-        if stream._is_stream_consumed:
+        if stream._is_stream_consumed or (
+            inspect.isasyncgen(stream._stream)
+            and inspect.getasyncgenstate(stream._stream) == inspect.AGEN_SUSPENDED
+        ):
             with _shield_cancellation():
                 await stream.aclose()
     elif not isinstance(stream, (ByteStream, UnattachedStream)):

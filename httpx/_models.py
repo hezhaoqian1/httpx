@@ -110,6 +110,21 @@ async def _aclosing_iter(
                 await aclose()
 
 
+def _close_stream_iter(
+    iterable: typing.Iterable[typing.Any],
+    iterator: typing.Iterator[typing.Any],
+) -> None:
+    if (
+        iterator is not iterable
+        and not isinstance(iterator, SyncByteStream)
+        and getattr(iterator, "gi_frame", True) is not None
+        and not getattr(iterator, "gi_running", False)
+    ):
+        close = getattr(iterator, "close", None)
+        if close is not None:
+            close()
+
+
 async def _aclose_stream_iter(
     iterable: typing.AsyncIterable[typing.Any],
     iterator: typing.AsyncIterator[typing.Any],
@@ -840,7 +855,11 @@ class Request:
             assert isinstance(self.stream, typing.Iterable)
             stream = self.stream
             try:
-                self._content = b"".join(stream)
+                stream_iter = iter(stream)
+                try:
+                    self._content = b"".join(stream_iter)
+                finally:
+                    _close_stream_iter(stream, stream_iter)
             finally:
                 if isinstance(stream, SyncByteStream):
                     stream.close()
@@ -928,6 +947,8 @@ class Response:
         self.is_stream_consumed = False
 
         self.default_encoding = default_encoding
+        self._active_stream_iter: typing.Iterator[bytes] | None = None
+        self._active_stream_aiter: typing.AsyncIterator[bytes] | None = None
 
         if stream is None:
             headers, stream = encode_response(content, text, html, json)
@@ -951,7 +972,6 @@ class Response:
             self.stream = stream
 
         self._num_bytes_downloaded = 0
-        self._active_stream_aiter: typing.AsyncIterator[bytes] | None = None
 
     def _prepare(self, default_headers: dict[str, str]) -> None:
         for key, value in default_headers.items():
@@ -1282,6 +1302,7 @@ class Response:
                 "stream",
                 "is_closed",
                 "_decoder",
+                "_active_stream_iter",
                 "_active_stream_aiter",
             ]
         }
@@ -1292,6 +1313,7 @@ class Response:
         self.is_closed = True
         self.extensions = {}
         self.stream = UnattachedStream()
+        self._active_stream_iter = None
         self._active_stream_aiter = None
 
     def read(self) -> bytes:
@@ -1314,21 +1336,25 @@ class Response:
                 chunks: list[bytes] = []
                 try:
                     with request_context(request=self._request):
-                        if type(decoder) is IdentityDecoder:
-                            for raw_stream_bytes in self.stream:
-                                self._num_bytes_downloaded += len(raw_stream_bytes)
-                                if raw_stream_bytes:
-                                    chunks.append(raw_stream_bytes)
-                        else:
-                            for raw_stream_bytes in self.stream:
-                                self._num_bytes_downloaded += len(raw_stream_bytes)
-                                if raw_stream_bytes:
-                                    decoded = decoder.decode(raw_stream_bytes)
-                                    if decoded:
-                                        chunks.append(decoded)
-                            flushed = decoder.flush()
-                            if flushed:
-                                chunks.append(flushed)  # pragma: no cover
+                        stream_iter = iter(self.stream)
+                        try:
+                            if type(decoder) is IdentityDecoder:
+                                for raw_stream_bytes in stream_iter:
+                                    self._num_bytes_downloaded += len(raw_stream_bytes)
+                                    if raw_stream_bytes:
+                                        chunks.append(raw_stream_bytes)
+                            else:
+                                for raw_stream_bytes in stream_iter:
+                                    self._num_bytes_downloaded += len(raw_stream_bytes)
+                                    if raw_stream_bytes:
+                                        decoded = decoder.decode(raw_stream_bytes)
+                                        if decoded:
+                                            chunks.append(decoded)
+                                flushed = decoder.flush()
+                                if flushed:
+                                    chunks.append(flushed)  # pragma: no cover
+                        finally:
+                            _close_stream_iter(self.stream, stream_iter)
                 finally:
                     self.close()
                 self._content = (
@@ -1367,10 +1393,17 @@ class Response:
                 self._num_bytes_downloaded = 0
                 try:
                     with request_context(request=self._request):
-                        for raw_stream_bytes in self.stream:
-                            self._num_bytes_downloaded += len(raw_stream_bytes)
-                            if raw_stream_bytes:
-                                yield raw_stream_bytes
+                        stream_iter = iter(self.stream)
+                        self._active_stream_iter = stream_iter
+                        try:
+                            for raw_stream_bytes in stream_iter:
+                                self._num_bytes_downloaded += len(raw_stream_bytes)
+                                if raw_stream_bytes:
+                                    yield raw_stream_bytes
+                        finally:
+                            if self._active_stream_iter is stream_iter:
+                                self._active_stream_iter = None
+                                _close_stream_iter(self.stream, stream_iter)
                 finally:
                     self.close()
                 return
@@ -1456,16 +1489,23 @@ class Response:
 
         try:
             with request_context(request=self._request):
-                if chunker is None:
-                    for raw_stream_bytes in self.stream:
-                        self._num_bytes_downloaded += len(raw_stream_bytes)
-                        if raw_stream_bytes:
-                            yield raw_stream_bytes
-                else:
-                    for raw_stream_bytes in self.stream:
-                        self._num_bytes_downloaded += len(raw_stream_bytes)
-                        for chunk in chunker.decode(raw_stream_bytes):
-                            yield chunk
+                stream_iter = iter(self.stream)
+                self._active_stream_iter = stream_iter
+                try:
+                    if chunker is None:
+                        for raw_stream_bytes in stream_iter:
+                            self._num_bytes_downloaded += len(raw_stream_bytes)
+                            if raw_stream_bytes:
+                                yield raw_stream_bytes
+                    else:
+                        for raw_stream_bytes in stream_iter:
+                            self._num_bytes_downloaded += len(raw_stream_bytes)
+                            for chunk in chunker.decode(raw_stream_bytes):
+                                yield chunk
+                finally:
+                    if self._active_stream_iter is stream_iter:
+                        self._active_stream_iter = None
+                        _close_stream_iter(self.stream, stream_iter)
 
             if chunker is not None:
                 for chunk in chunker.flush():
@@ -1483,8 +1523,19 @@ class Response:
 
         if not self.is_closed:
             self.is_closed = True
+            active_iter = self._active_stream_iter
+            if active_iter is not None and not getattr(
+                active_iter, "gi_running", False
+            ):
+                self._active_stream_iter = None
+            else:
+                active_iter = None
             with request_context(request=self._request):
-                self.stream.close()
+                try:
+                    if active_iter is not None:
+                        _close_stream_iter(self.stream, active_iter)
+                finally:
+                    self.stream.close()
 
     async def aread(self) -> bytes:
         """

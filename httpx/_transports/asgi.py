@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import collections.abc
+import functools
 import typing
 
 from .._content import AsyncIteratorByteStream
 from .._models import Request, Response, _shield_cancellation
 from .._types import AsyncByteStream
 from .base import AsyncBaseTransport
+from .default import _aclose_request_stream_on_error
 
 if typing.TYPE_CHECKING:  # pragma: no cover
     import asyncio
@@ -121,8 +123,9 @@ class ASGITransport(AsyncBaseTransport):
         }
 
         # Request.
-        request_body_chunks = request.stream.__aiter__()
+        request_body_chunks: typing.AsyncIterator[bytes] | None = None
         request_complete = False
+        body_read = False
 
         # Response.
         status_code = None
@@ -134,12 +137,14 @@ class ASGITransport(AsyncBaseTransport):
         # ASGI callables.
 
         async def receive() -> dict[str, typing.Any]:
-            nonlocal request_complete
+            nonlocal request_complete, body_read
 
             if request_complete:
                 await response_complete.wait()
                 return {"type": "http.disconnect"}
 
+            assert request_body_chunks is not None
+            body_read = True
             try:
                 body = await request_body_chunks.__anext__()
             except StopAsyncIteration:
@@ -170,38 +175,59 @@ class ASGITransport(AsyncBaseTransport):
 
         failed = False
         try:
-            await self.app(scope, receive, send)
-        except Exception:
-            failed = True
-            if self.raise_app_exceptions:
+            try:
+                request_body_chunks = request.stream.__aiter__()
+            except BaseException:
+                failed = True
                 raise
 
-            response_complete.set()
-            if status_code is None:
-                status_code = 500
-            if response_headers is None:
-                response_headers = {}
-        except BaseException:
-            failed = True
-            raise
+            try:
+                await self.app(scope, receive, send)
+            except Exception:
+                failed = True
+                if self.raise_app_exceptions:
+                    raise
+
+                response_complete.set()
+                if status_code is None:
+                    status_code = 500
+                if response_headers is None:
+                    response_headers = {}
+            except BaseException:
+                failed = True
+                raise
         finally:
             close_calls: list[typing.Callable[[], typing.Awaitable[typing.Any]]] = []
             chunks: object = request_body_chunks
-            if chunks is not request.stream:
+            if (
+                request_body_chunks is not None
+                and chunks is not request.stream
+                and not getattr(request_body_chunks, "ag_running", False)
+            ):
                 chunks_aclose = getattr(request_body_chunks, "aclose", None)
                 if chunks_aclose is not None:
                     close_calls.append(chunks_aclose)
-            if (
-                failed
-                or chunks is request.stream
+
+            preserve_unconsumed = (
+                not failed and not body_read and status_code in (307, 308, 401, 407)
+            )
+            if failed:
+                close_calls.append(
+                    functools.partial(_aclose_request_stream_on_error, request.stream)
+                )
+            elif not preserve_unconsumed and (
+                chunks is request.stream
                 or (
                     isinstance(request.stream, AsyncIteratorByteStream)
                     and request.stream._is_generator
+                    and request.stream._is_stream_consumed
                 )
             ):
                 close_calls.append(request.stream.aclose)
+
             if (
-                isinstance(request.stream, AsyncIteratorByteStream)
+                not preserve_unconsumed
+                and isinstance(request.stream, AsyncIteratorByteStream)
                 and not request.stream._is_generator
                 and isinstance(request.stream._stream, collections.abc.AsyncIterator)
             ):

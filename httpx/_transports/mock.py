@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import typing
 
 from .._models import Request, Response
@@ -22,7 +23,9 @@ class MockTransport(AsyncBaseTransport, BaseTransport):
     ) -> Response:
         request.read()
         response = self.handler(request)
-        if not isinstance(response, Response):  # pragma: no cover
+        if not isinstance(response, Response):
+            if inspect.iscoroutine(response):
+                response.close()
             raise TypeError("Cannot use an async handler in a sync Client")
         return response
 

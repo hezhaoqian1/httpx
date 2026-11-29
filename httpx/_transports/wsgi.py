@@ -29,7 +29,13 @@ def _skip_leading_empty_chunks(body: typing.Iterable[_T]) -> typing.Iterable[_T]
 
 
 class WSGIByteStream(SyncByteStream):
-    def __init__(self, result: typing.Iterable[bytes]) -> None:
+    def __init__(
+        self,
+        result: typing.Iterable[bytes],
+        *,
+        raise_app_exceptions: bool = True,
+    ) -> None:
+        self._raise_app_exceptions = raise_app_exceptions
         self._close = getattr(result, "close", None)
         self._iterator_close: typing.Callable[[], typing.Any] | None = None
         try:
@@ -42,8 +48,14 @@ class WSGIByteStream(SyncByteStream):
             raise
 
     def __iter__(self) -> typing.Iterator[bytes]:
-        for part in self._result:
-            yield part
+        try:
+            for part in self._result:
+                yield part
+        except Exception:
+            if self._raise_app_exceptions:
+                raise
+        finally:
+            self.close()
 
     def close(self) -> None:
         first_exc: BaseException | None = None
@@ -160,7 +172,9 @@ class WSGITransport(BaseTransport):
 
         try:
             result = self.app(environ, start_response)
-            stream = WSGIByteStream(result)
+            stream = WSGIByteStream(
+                result, raise_app_exceptions=self.raise_app_exceptions
+            )
         except Exception:
             if self.raise_app_exceptions:
                 raise

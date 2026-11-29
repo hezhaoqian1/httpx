@@ -140,6 +140,65 @@ def _has_explicit_port(location: str) -> bool:
     return bool(sep and port)
 
 
+def _validate_transport_and_mounts(
+    transport: object,
+    mounts: object,
+    *,
+    is_async: bool,
+) -> None:
+    if is_async:
+        client_name = "AsyncClient"
+        expected_type: type[BaseTransport] | type[AsyncBaseTransport] = (
+            AsyncBaseTransport
+        )
+        opposite_type: type[BaseTransport] | type[AsyncBaseTransport] = BaseTransport
+        expected_desc = "an AsyncBaseTransport"
+        opposite_desc = "a BaseTransport"
+    else:
+        client_name = "Client"
+        expected_type = BaseTransport
+        opposite_type = AsyncBaseTransport
+        expected_desc = "a BaseTransport"
+        opposite_desc = "an AsyncBaseTransport"
+
+    if transport is not None and not isinstance(transport, expected_type):
+        if isinstance(transport, opposite_type):
+            raise TypeError(
+                f"{client_name} 'transport' must be {expected_desc}, "
+                f"not {opposite_desc}."
+            )
+        raise TypeError(
+            f"Invalid type for 'transport'. Expected {expected_type.__name__} "
+            f"or None, got {type(transport).__name__}."
+        )
+
+    if mounts is not None:
+        if not isinstance(mounts, typing.Mapping):
+            raise TypeError(
+                "Invalid type for 'mounts'. Expected a mapping or None, "
+                f"got {type(mounts).__name__}."
+            )
+        for pattern, mount_transport in mounts.items():
+            if not isinstance(pattern, str):
+                raise TypeError(
+                    "Invalid type for mount pattern. Expected str, "
+                    f"got {type(pattern).__name__}."
+                )
+            if mount_transport is not None and not isinstance(
+                mount_transport, expected_type
+            ):
+                if isinstance(mount_transport, opposite_type):
+                    raise TypeError(
+                        f"{client_name} mount transport must be {expected_desc}, "
+                        f"not {opposite_desc}."
+                    )
+                raise TypeError(
+                    "Invalid type for mount transport. Expected "
+                    f"{expected_type.__name__} or None, "
+                    f"got {type(mount_transport).__name__}."
+                )
+
+
 class UseClientDefault:
     """
     For some parameters such as `auth=...` and `timeout=...` we need to be able
@@ -898,6 +957,8 @@ class Client(BaseClient):
                     "Using http2=True, but the 'h2' package is not installed. "
                     "Make sure to install httpx using `pip install httpx[http2]`."
                 ) from None
+
+        _validate_transport_and_mounts(transport, mounts, is_async=False)
 
         allow_env_proxies = trust_env and transport is None
         proxy_map = self._get_proxy_map(proxy, allow_env_proxies)
@@ -1714,6 +1775,8 @@ class AsyncClient(BaseClient):
                     "Using http2=True, but the 'h2' package is not installed. "
                     "Make sure to install httpx using `pip install httpx[http2]`."
                 ) from None
+
+        _validate_transport_and_mounts(transport, mounts, is_async=True)
 
         allow_env_proxies = trust_env and transport is None
         proxy_map = self._get_proxy_map(proxy, allow_env_proxies)

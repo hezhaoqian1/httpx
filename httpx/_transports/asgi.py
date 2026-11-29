@@ -4,8 +4,14 @@ import collections.abc
 import functools
 import typing
 
-from .._content import AsyncIteratorByteStream
+from .._content import (
+    AsyncIteratorByteStream,
+    ByteStream,
+    UnattachedStream,
+    _DualIteratorByteStream,
+)
 from .._models import Headers, Request, Response, _shield_cancellation
+from .._multipart import MultipartStream
 from .._types import AsyncByteStream
 from .base import AsyncBaseTransport
 from .default import _aclose_request_stream_on_error
@@ -253,13 +259,25 @@ class ASGITransport(AsyncBaseTransport):
                     close_calls.append(chunks_aclose)
 
             preserve_unconsumed = (
-                not failed and not body_read and status_code in (307, 308, 401, 407)
+                not failed
+                and not body_read
+                and (
+                    status_code in (307, 308, 401, 407)
+                    or (status_code == 301 and request.method != "POST")
+                )
             )
-            if failed:
+            closed_custom_stream = False
+            if failed or (not body_read and not preserve_unconsumed):
                 close_calls.append(
                     functools.partial(_aclose_request_stream_on_error, request.stream)
                 )
-            elif not preserve_unconsumed and (
+                closed_custom_stream = type(request.stream) not in (
+                    ByteStream,
+                    UnattachedStream,
+                    MultipartStream,
+                    _DualIteratorByteStream,
+                ) and not isinstance(request.stream, AsyncIteratorByteStream)
+            elif body_read and (
                 chunks is request.stream
                 or (
                     isinstance(request.stream, AsyncIteratorByteStream)
@@ -268,6 +286,7 @@ class ASGITransport(AsyncBaseTransport):
                 )
             ):
                 close_calls.append(request.stream.aclose)
+                closed_custom_stream = chunks is request.stream
 
             if (
                 not preserve_unconsumed
@@ -287,6 +306,8 @@ class ASGITransport(AsyncBaseTransport):
                 except BaseException as exc:  # pragma: no cover
                     if first_exc is None:
                         first_exc = exc
+            if closed_custom_stream:
+                request.stream = UnattachedStream()
             if first_exc is not None:  # pragma: no cover
                 raise first_exc
 

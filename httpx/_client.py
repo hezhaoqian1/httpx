@@ -978,9 +978,9 @@ class Client(BaseClient):
 
             response = self._send_single_request(request)
             try:
+                response.history = list(history)
                 for hook in self._event_hooks["response"]:
                     hook(response)
-                response.history = list(history)
 
                 if not response.has_redirect_location:
                     return response
@@ -1693,10 +1693,9 @@ class AsyncClient(BaseClient):
 
             response = await self._send_single_request(request)
             try:
+                response.history = list(history)
                 for hook in self._event_hooks["response"]:
                     await hook(response)
-
-                response.history = list(history)
 
                 if not response.has_redirect_location:
                     return response

@@ -1,3 +1,5 @@
+import typing
+
 import pytest
 
 import httpx
@@ -226,3 +228,115 @@ async def test_async_event_hooks_with_redirect():
             "headers": {"server": "testserver"},
         },
     ]
+
+
+class _Retry401Auth(httpx.Auth):
+    def auth_flow(
+        self, request: httpx.Request
+    ) -> typing.Generator[httpx.Request, httpx.Response, None]:
+        response = yield request
+        if response.status_code == 401:
+            retry_request = httpx.Request(
+                request.method,
+                request.url,
+                headers={"X-Authed": "1"},
+            )
+            yield retry_request
+
+
+def _history_app(request: httpx.Request) -> httpx.Response:
+    path = request.url.path
+    if path == "/start":
+        if "X-Authed" not in request.headers:
+            return httpx.Response(401)
+        return httpx.Response(302, headers={"Location": "/hop1"})
+    if path == "/hop1":
+        return httpx.Response(302, headers={"Location": "/final"})
+    if path == "/redirect-to-404":
+        return httpx.Response(302, headers={"Location": "/missing"})
+    if path == "/missing":
+        return httpx.Response(404)
+    return httpx.Response(200, text="ok")
+
+
+def test_sync_response_event_hooks_see_history_and_preserve_on_raise() -> None:
+    seen: list[tuple[int, list[int]]] = []
+
+    def on_response(response: httpx.Response) -> None:
+        seen.append((response.status_code, [r.status_code for r in response.history]))
+        # Mutating response.history inside a hook must not corrupt client's history.
+        response.history.append(httpx.Response(599))
+
+    with httpx.Client(
+        event_hooks={"response": [on_response]},
+        transport=httpx.MockTransport(_history_app),
+        follow_redirects=True,
+    ) as client:
+        response = client.get("https://example.org/start", auth=_Retry401Auth())
+        direct_ok = client.get("https://example.org/final", auth=_Retry401Auth())
+
+    assert response.status_code == 200
+    assert direct_ok.status_code == 200
+    assert seen == [
+        (401, []),
+        (302, [401]),
+        (302, [401, 302]),
+        (200, [401, 302, 302]),
+        (200, []),
+    ]
+
+    # Documented raise_for_status() hook preserves history and closes response on error.
+    def raise_on_error(response: httpx.Response) -> None:
+        if response.is_error:
+            response.raise_for_status()
+
+    with httpx.Client(
+        event_hooks={"response": [raise_on_error]},
+        transport=httpx.MockTransport(_history_app),
+        follow_redirects=True,
+    ) as client:
+        with pytest.raises(httpx.HTTPStatusError) as exc_info:
+            client.get("https://example.org/redirect-to-404")
+
+    assert [r.status_code for r in exc_info.value.response.history] == [302]
+    assert exc_info.value.response.is_closed is True
+
+
+@pytest.mark.anyio
+async def test_async_response_event_hooks_see_history_and_preserve_on_raise() -> None:
+    seen: list[tuple[int, list[int]]] = []
+
+    async def on_response(response: httpx.Response) -> None:
+        seen.append((response.status_code, [r.status_code for r in response.history]))
+        # Mutating response.history inside a hook must not corrupt client's history.
+        response.history.append(httpx.Response(599))
+
+    async with httpx.AsyncClient(
+        event_hooks={"response": [on_response]},
+        transport=httpx.MockTransport(_history_app),
+        follow_redirects=True,
+    ) as client:
+        response = await client.get("https://example.org/start", auth=_Retry401Auth())
+
+    assert response.status_code == 200
+    assert seen == [
+        (401, []),
+        (302, [401]),
+        (302, [401, 302]),
+        (200, [401, 302, 302]),
+    ]
+
+    async def raise_on_error(response: httpx.Response) -> None:
+        if response.is_error:
+            response.raise_for_status()
+
+    async with httpx.AsyncClient(
+        event_hooks={"response": [raise_on_error]},
+        transport=httpx.MockTransport(_history_app),
+        follow_redirects=True,
+    ) as client:
+        with pytest.raises(httpx.HTTPStatusError) as exc_info:
+            await client.get("https://example.org/redirect-to-404")
+
+    assert [r.status_code for r in exc_info.value.response.history] == [302]
+    assert exc_info.value.response.is_closed is True

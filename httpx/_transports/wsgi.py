@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import collections
 import io
 import itertools
+import re
 import sys
 import typing
 
+from .._content import ByteStream
 from .._models import Request, Response
 from .._types import SyncByteStream
 from .base import BaseTransport
@@ -18,6 +21,10 @@ _T = typing.TypeVar("_T")
 
 __all__ = ["WSGITransport"]
 
+_WSGI_STATUS_LINE_MATCH = re.compile(
+    r"\A[1-9][0-9]{2}(?: [\t \x21-\x7e\x80-\xff]*)?\Z"
+).match
+
 
 def _skip_leading_empty_chunks(body: typing.Iterable[_T]) -> typing.Iterable[_T]:
     body = iter(body)
@@ -27,18 +34,70 @@ def _skip_leading_empty_chunks(body: typing.Iterable[_T]) -> typing.Iterable[_T]
     return []
 
 
+def _parse_wsgi_status(status: object) -> int:
+    if not isinstance(status, str):
+        raise RuntimeError(
+            "WSGI application passed a non-str 'status' to 'start_response'."
+        )
+    if _WSGI_STATUS_LINE_MATCH(status) is None:
+        raise ValueError(f"Invalid WSGI status line: {status!r}")
+    return int(status[:3])
+
+
 class WSGIByteStream(SyncByteStream):
-    def __init__(self, result: typing.Iterable[bytes]) -> None:
+    def __init__(
+        self,
+        result: typing.Iterable[bytes],
+        *,
+        raise_app_exceptions: bool = True,
+        written_chunks: typing.Iterable[bytes] = (),
+    ) -> None:
+        self._raise_app_exceptions = raise_app_exceptions
         self._close = getattr(result, "close", None)
-        self._result = _skip_leading_empty_chunks(result)
+        self._iterator_close: typing.Callable[[], typing.Any] | None = None
+        self._written_chunks: collections.deque[bytes] = (
+            written_chunks
+            if isinstance(written_chunks, collections.deque)
+            else collections.deque(written_chunks)
+        )
+        try:
+            iterator = iter(result)
+            if iterator is not result:
+                self._iterator_close = getattr(iterator, "close", None)
+            self._result = _skip_leading_empty_chunks(iterator)
+        except BaseException:
+            self.close()
+            raise
 
     def __iter__(self) -> typing.Iterator[bytes]:
-        for part in self._result:
-            yield part
+        try:
+            while self._written_chunks:
+                yield self._written_chunks.popleft()
+            for part in self._result:
+                while self._written_chunks:
+                    yield self._written_chunks.popleft()
+                yield part
+            while self._written_chunks:
+                yield self._written_chunks.popleft()
+        except Exception:
+            if self._raise_app_exceptions:
+                raise
+        finally:
+            self.close()
 
     def close(self) -> None:
-        if self._close is not None:
-            self._close()
+        first_exc: BaseException | None = None
+        for attr in ("_iterator_close", "_close"):
+            close = getattr(self, attr)
+            if close is not None:
+                setattr(self, attr, None)
+                try:
+                    close()
+                except BaseException as exc:
+                    if first_exc is None:
+                        first_exc = exc
+        if first_exc is not None:
+            raise first_exc
 
 
 class WSGITransport(BaseTransport):
@@ -92,7 +151,11 @@ class WSGITransport(BaseTransport):
         request.read()
         wsgi_input = io.BytesIO(request.content)
 
-        port = request.url.port or {"http": 80, "https": 443}[request.url.scheme]
+        port = (
+            str(request.url.port)
+            if request.url.port is not None
+            else {"http": "80", "https": "443"}.get(request.url.scheme, "80")
+        )
         environ = {
             "wsgi.version": (1, 0),
             "wsgi.url_scheme": request.url.scheme,
@@ -106,19 +169,32 @@ class WSGITransport(BaseTransport):
             "PATH_INFO": request.url.path,
             "QUERY_STRING": request.url.query.decode("ascii"),
             "SERVER_NAME": request.url.host,
-            "SERVER_PORT": str(port),
+            "SERVER_PORT": port,
             "SERVER_PROTOCOL": "HTTP/1.1",
             "REMOTE_ADDR": self.remote_addr,
         }
         for header_key, header_value in request.headers.raw:
-            key = header_key.decode("ascii").upper().replace("-", "_")
+            key = header_key.decode("latin-1").upper().replace("-", "_")
+            value = header_value.decode("latin-1")
             if key not in ("CONTENT_TYPE", "CONTENT_LENGTH"):
                 key = "HTTP_" + key
-            environ[key] = header_value.decode("ascii")
+                if key in environ:
+                    separator = "; " if key == "HTTP_COOKIE" else ", "
+                    value = f"{environ[key]}{separator}{value}"
+            environ[key] = value
 
-        seen_status = None
-        seen_response_headers = None
-        seen_exc_info = None
+        seen_status: str | None = None
+        seen_response_headers: list[tuple[str, str]] | None = None
+        seen_exc_info: OptExcInfo | None = None
+        written_chunks: collections.deque[bytes] = collections.deque()
+        start_response_called = False
+        headers_sent = False
+
+        def write(data: bytes) -> None:
+            nonlocal headers_sent
+            headers_sent = True
+            if data:
+                written_chunks.append(bytes(data))
 
         def start_response(
             status: str,
@@ -126,24 +202,64 @@ class WSGITransport(BaseTransport):
             exc_info: OptExcInfo | None = None,
         ) -> typing.Callable[[bytes], typing.Any]:
             nonlocal seen_status, seen_response_headers, seen_exc_info
+            nonlocal start_response_called
+            if exc_info is not None and exc_info[1] is not None:
+                if headers_sent:
+                    raise exc_info[1].with_traceback(exc_info[2])
+            elif start_response_called:
+                raise RuntimeError(
+                    "WSGI application called 'start_response' more than once"
+                    " without 'exc_info'."
+                )
             seen_status = status
             seen_response_headers = response_headers
             seen_exc_info = exc_info
-            return lambda _: None
+            start_response_called = True
+            return write
 
-        result = self.app(environ, start_response)
+        try:
+            result = self.app(environ, start_response)
+            stream = WSGIByteStream(
+                result,
+                raise_app_exceptions=self.raise_app_exceptions,
+                written_chunks=written_chunks,
+            )
+        except Exception:
+            if self.raise_app_exceptions:
+                raise
+            return Response(500)
 
-        stream = WSGIByteStream(result)
+        try:
+            if not start_response_called:
+                raise RuntimeError(
+                    "WSGI application returned without calling 'start_response'."
+                )
+            if (
+                seen_exc_info
+                and seen_exc_info[1] is not None
+                and self.raise_app_exceptions
+            ):
+                raise seen_exc_info[1].with_traceback(seen_exc_info[2])
 
-        assert seen_status is not None
-        assert seen_response_headers is not None
-        if seen_exc_info and seen_exc_info[0] and self.raise_app_exceptions:
-            raise seen_exc_info[1]
+            status_code = _parse_wsgi_status(seen_status)
+            if seen_response_headers is None:
+                raise RuntimeError(
+                    "WSGI application passed invalid 'response_headers' to"
+                    " 'start_response'."
+                )
+            headers = [
+                (key.encode("latin-1"), value.encode("latin-1"))
+                for key, value in seen_response_headers
+            ]
 
-        status_code = int(seen_status.split()[0])
-        headers = [
-            (key.encode("ascii"), value.encode("ascii"))
-            for key, value in seen_response_headers
-        ]
+            if request.method == "HEAD":
+                stream.close()
+                return Response(status_code, headers=headers, stream=ByteStream(b""))
 
-        return Response(status_code, headers=headers, stream=stream)
+            headers_sent = True
+            return Response(status_code, headers=headers, stream=stream)
+        except BaseException as exc:
+            stream.close()
+            if isinstance(exc, Exception) and not self.raise_app_exceptions:
+                return Response(500)
+            raise

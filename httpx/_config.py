@@ -54,8 +54,13 @@ def create_ssl_context(
             ctx = ssl.create_default_context(capath=verify)
         else:
             ctx = ssl.create_default_context(cafile=verify)
-    else:
+    elif isinstance(verify, ssl.SSLContext):
         ctx = verify
+    else:
+        raise TypeError(
+            "Invalid type for 'verify'. Expected bool, str, or ssl.SSLContext, "
+            f"got {type(verify).__name__}."
+        )
 
     if cert:
         message = (

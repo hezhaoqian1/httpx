@@ -1,3 +1,4 @@
+import math
 import ssl
 import typing
 from pathlib import Path
@@ -182,3 +183,100 @@ def test_proxy_with_auth_from_url():
 def test_invalid_proxy_scheme():
     with pytest.raises(ValueError):
         httpx.Proxy("invalid://example.com")
+
+
+@pytest.mark.parametrize("field", ["max_connections", "max_keepalive_connections"])
+@pytest.mark.parametrize(
+    "bad_value",
+    [True, False, 1.5, float("nan"), math.inf, "10"],
+)
+def test_limits_int_fields_reject_non_int_types(
+    field: str, bad_value: typing.Any
+) -> None:
+    with pytest.raises(TypeError, match=f"Invalid type for {field!r}"):
+        httpx.Limits(**{field: bad_value})
+
+
+@pytest.mark.parametrize("field", ["max_connections", "max_keepalive_connections"])
+def test_limits_int_fields_reject_negative(field: str) -> None:
+    with pytest.raises(ValueError, match=f"{field!r} must be non-negative"):
+        httpx.Limits(**{field: -1})
+
+
+@pytest.mark.parametrize("bad_value", [True, False, "5.0"])
+def test_limits_keepalive_expiry_rejects_non_number(bad_value: typing.Any) -> None:
+    with pytest.raises(TypeError, match="Invalid type for 'keepalive_expiry'"):
+        httpx.Limits(keepalive_expiry=bad_value)
+
+
+@pytest.mark.parametrize(
+    ("bad_value", "match"),
+    [
+        (float("nan"), "'keepalive_expiry' must not be NaN"),
+        (-1, "'keepalive_expiry' must be non-negative"),
+        (-0.5, "'keepalive_expiry' must be non-negative"),
+        (-math.inf, "'keepalive_expiry' must be non-negative"),
+    ],
+)
+def test_limits_keepalive_expiry_rejects_nan_and_negative(
+    bad_value: float, match: str
+) -> None:
+    with pytest.raises(ValueError, match=match):
+        httpx.Limits(keepalive_expiry=bad_value)
+
+
+def test_limits_valid_boundary_values() -> None:
+    limits_zero = httpx.Limits(
+        max_connections=0, max_keepalive_connections=0, keepalive_expiry=0
+    )
+    assert limits_zero.max_connections == 0
+    assert limits_zero.max_keepalive_connections == 0
+    assert limits_zero.keepalive_expiry == 0
+
+    limits_none = httpx.Limits(
+        max_connections=None, max_keepalive_connections=None, keepalive_expiry=None
+    )
+    assert limits_none.max_connections is None
+    assert limits_none.max_keepalive_connections is None
+    assert limits_none.keepalive_expiry is None
+
+    limits_inf = httpx.Limits(keepalive_expiry=math.inf)
+    assert limits_inf.keepalive_expiry == math.inf
+
+
+@pytest.mark.parametrize("bad_value", [True, False, "5.0"])
+def test_timeout_rejects_non_number_types(bad_value: typing.Any) -> None:
+    with pytest.raises(TypeError, match="Invalid type for 'connect'"):
+        httpx.Timeout(bad_value)
+    with pytest.raises(TypeError, match="Invalid type for 'read'"):
+        httpx.Timeout(5.0, read=bad_value)
+    with pytest.raises(TypeError, match="Invalid type for 'write'"):
+        httpx.Timeout((5.0, 5.0, bad_value, 5.0))
+
+
+def test_timeout_rejects_nan() -> None:
+    with pytest.raises(ValueError, match="'connect' must not be NaN"):
+        httpx.Timeout(float("nan"))
+    with pytest.raises(ValueError, match="'read' must not be NaN"):
+        httpx.Timeout(5.0, read=float("nan"))
+    with pytest.raises(ValueError, match="'write' must not be NaN"):
+        httpx.Timeout(5.0, write=float("nan"))
+    with pytest.raises(ValueError, match="'pool' must not be NaN"):
+        httpx.Timeout((5.0, 5.0, 5.0, float("nan")))
+
+
+def test_timeout_preserves_valid_edge_values() -> None:
+    t = httpx.Timeout(connect=0, read=0.0, write=-1.0, pool=math.inf)
+    assert t.as_dict() == {
+        "connect": 0,
+        "read": 0.0,
+        "write": -1.0,
+        "pool": math.inf,
+    }
+    assert httpx.Timeout(t) == t
+    assert httpx.Timeout((None, 0.0, -2.5, math.inf)).as_dict() == {
+        "connect": None,
+        "read": 0.0,
+        "write": -2.5,
+        "pool": math.inf,
+    }

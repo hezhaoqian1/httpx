@@ -1,9 +1,11 @@
 import os
 import typing
 
+import pytest
 from click.testing import CliRunner
 
 import httpx
+import httpx._main
 
 
 def splitlines(output: str) -> typing.Iterable[str]:
@@ -185,3 +187,68 @@ def test_errors():
     assert splitlines(result.output) == [
         "UnsupportedProtocol: Request URL has an unsupported protocol 'invalid://'.",
     ]
+
+
+def test_query_params_preserved_when_option_omitted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen_urls: list[httpx.URL] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_urls.append(request.url)
+        return httpx.Response(200, content=b"ok")
+
+    real_client = httpx.Client
+
+    def fake_client(**kwargs: typing.Any) -> httpx.Client:
+        return real_client(
+            transport=httpx.MockTransport(handler),
+            trust_env=False,
+            **kwargs,
+        )
+
+    monkeypatch.setattr(httpx._main, "Client", fake_client)
+    runner = CliRunner()
+
+    # Without -p/--params, existing query string in URL must be preserved
+    result = runner.invoke(httpx.main, ["https://example.org/search?a=1&b=two&a=3"])
+    assert result.exit_code == 0
+    assert seen_urls[-1] == httpx.URL("https://example.org/search?a=1&b=two&a=3")
+
+    # With explicit -p/--params, provided query params are applied
+    result = runner.invoke(
+        httpx.main,
+        ["https://example.org/search?a=1", "-p", "x", "2", "-p", "y", "3"],
+    )
+    assert result.exit_code == 0
+    assert seen_urls[-1] == httpx.URL("https://example.org/search?x=2&y=3")
+
+
+def test_no_verify_flag(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen_verify: list[typing.Any] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=b"ok")
+
+    real_client = httpx.Client
+
+    def fake_client(**kwargs: typing.Any) -> httpx.Client:
+        seen_verify.append(kwargs.get("verify"))
+        return real_client(
+            transport=httpx.MockTransport(handler),
+            trust_env=False,
+            **kwargs,
+        )
+
+    monkeypatch.setattr(httpx._main, "Client", fake_client)
+    runner = CliRunner()
+
+    result_default = runner.invoke(httpx.main, ["https://example.org/"])
+    assert result_default.exit_code == 0
+    assert seen_verify[-1] is True
+
+    result_no_verify = runner.invoke(
+        httpx.main, ["https://example.org/", "--no-verify"]
+    )
+    assert result_no_verify.exit_code == 0
+    assert seen_verify[-1] is False

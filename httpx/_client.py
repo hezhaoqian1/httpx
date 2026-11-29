@@ -1368,6 +1368,7 @@ class Client(BaseClient):
     ) -> Response:
         while True:
             try:
+                self._set_timeout(request)
                 if self.max_redirects < 0 or (
                     history
                     and sum(1 for r in history if r.has_redirect_location)
@@ -2225,6 +2226,7 @@ class AsyncClient(BaseClient):
     ) -> Response:
         while True:
             try:
+                self._set_timeout(request)
                 if self.max_redirects < 0 or (
                     history
                     and sum(1 for r in history if r.has_redirect_location)

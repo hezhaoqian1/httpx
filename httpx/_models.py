@@ -1585,6 +1585,7 @@ class Response:
                 "extensions",
                 "stream",
                 "is_closed",
+                "_cookies",
                 "_decoder",
                 "_active_stream_iter",
                 "_active_stream_aiter",

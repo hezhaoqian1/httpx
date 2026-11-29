@@ -23,9 +23,9 @@ All candidates are **ordered strictly by severity** (`CRITICAL` → `HIGH` → `
 | D4 | **HIGH** | Perf + HoL (`encode/httpcore`) | HTTP/2 O(N²) upload slicing fix (`11.9x` faster 4 MiB POST), `_read_lock` FIFO HoL fix (`-80%` tail), empty-write storm (`99.2%`), `SETTINGS` window/frame tuning & mux coalescing | *(Verified Prototype)* | `httpcore/_async/http2.py`, `httpcore/_sync/http2.py`, `httpcore/_synchronization.py` | Verified (Paired Loopback) | Downstream Proposal |
 | D5 | **HIGH** | Perf (`python-hyper/h2`, `hyperframe`) | Eliminate eager `repr(frame)` in `H2Connection._receive_frame` (`connection.py:1543`) & O(N) `binascii.hexlify` in `_raw_data_repr` (`frame.py:913-919`) (`-12.0%` to `-13.9%` H2 stream) | `h2_lazy_trace_logging.patch`, `hyperframe_bounded_dataframe_repr.patch` | `h2/connection.py`, `hyperframe/frame.py` | 100.0% (`test_h2_and_hyperframe_patches.py`) | Downstream Proposal + Patches |
 
-## Standalone `origin/master@e347fb5` PR Branches Ready for Upstream Submission (16 Branches)
+## Standalone `origin/master@e347fb5` PR Branches Ready for Upstream Submission (20 Branches)
 
-All 16 branches below are cut directly on `encode/httpx@e347fb5` with zero lab docs, 100% modified-line coverage, `ruff` + `mypy --strict` green, upstream offline pytest green, and independent read-only `VERDICT: APPROVE`:
+All 20 branches below are cut directly on `encode/httpx@e347fb5` with zero lab docs, 100% modified-line coverage, `ruff` + `mypy --strict` green, upstream offline pytest green, and independent read-only `VERDICT: APPROVE`:
 
 | # | Branch | Commit | Scope | Upstream Pytest | `github` Fork Status |
 |---:|---|---|---|---|---|
@@ -45,8 +45,12 @@ All 16 branches below are cut directly on `encode/httpx@e347fb5` with zero lab d
 | 14 | `upstream/fix-response-elapsed-closed` | `634941b` | `httpx/_client.py`, `tests/client/test_client.py` | 105 passed | Local (pending GCM auth) |
 | 15 | `upstream/fix-response-cookies-pickle` | `5b5b042` | `httpx/_models.py`, `tests/models/test_responses.py` | 125 passed | Local (pending GCM auth) |
 | 16 | `upstream/fix-limits-and-timeout-validation` | `3517a1c` | `httpx/_config.py`, `tests/test_config.py` | 54 passed | Local (pending GCM auth) |
+| 17 | `upstream/fix-wsgi-pep3333-path-and-host` | `cdc0011` | `httpx/_transports/wsgi.py`, `tests/test_wsgi.py` | 19 passed | Local (pending GCM auth) |
+| 18 | `upstream/fix-headers-non-encodable-lookup` | `64a9a9c` | `httpx/_models.py`, `tests/models/test_headers.py` | 33 passed | Local (pending GCM auth) |
+| 19 | `upstream/fix-max-redirects-validation` | `1389681` | `httpx/_client.py`, `tests/client/test_redirects.py` | 49 passed | Local (pending GCM auth) |
+| 20 | `upstream/fix-auth-request-timeout` | `c2be2f6` | `httpx/_client.py`, `tests/client/test_auth.py` | 82 passed, 1 skipped | Local (pending GCM auth) |
 
-*(Additional high-value Wave 11/12 candidates verified on `ai-lab/httpx-hardening` ready to split into standalone `upstream/*` branches on demand: PR-35B/D/E/I request stream cleanup `2d70fc3`/`2482f53`/`b7d4bc5`/`7a25357`, PR-35F/36C WSGI polarity & PEP 3333 `PATH_INFO`/`SERVER_NAME` `22fc17d`/`2779d60`, PR-36A/B mutable `bytearray`/`memoryview` snapshot `677fbd9`/`68365bb`, PR-36D/E `Headers` re-normalization & lookup guards `3bf826d`/`8323875`, PR-36F `TextDecoder` disallowed codecs `e76848c`, PR-36I CLI hardening `bf53560`, PR-36J `max_redirects` validation `df351f0`, PR-34B `DigestAuth` thread safety `946373f`.)*
+*(Additional high-value Wave 11–13 candidates verified on `ai-lab/httpx-hardening` ready to split into standalone `upstream/*` branches on demand: PR-35B/D/E/I request stream cleanup `2d70fc3`/`2482f53`/`b7d4bc5`/`7a25357`, PR-35F WSGI polarity `22fc17d`, PR-36A/B mutable `bytearray`/`memoryview` snapshot `677fbd9`/`68365bb`, PR-36D `Headers` re-normalization `3bf826d`, PR-36F `TextDecoder` disallowed codecs `e76848c`, PR-36I CLI hardening `bf53560`, PR-34B `DigestAuth` thread safety `946373f`, PR-37A 4-way runtime `Timeout(inf/-1/0)` parity `d543b5d`, PR-37C explicit followed-redirect counter `430ddf6`, PR-37D symmetric IPv4-mapped IPv6 `URLPattern` `b888f5d`.)*
 
 ---
 

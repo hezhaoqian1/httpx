@@ -15,7 +15,7 @@ import rich.syntax
 import rich.table
 
 from ._client import Client
-from ._exceptions import RequestError
+from ._exceptions import InvalidURL, RequestError
 from ._models import Response, _scope_cookies_for_url
 from ._status_codes import codes
 
@@ -230,25 +230,28 @@ def trace(
     elif name == "connection.connect_tcp.complete" and verbose:
         stream = info["return_value"]
         server_addr = stream.get_extra_info("server_addr")
-        console.print(
-            f"* Connected to {rich.markup.escape(repr(server_addr[0]))}"
-            f" on port {server_addr[1]}"
-        )
+        if isinstance(server_addr, tuple) and len(server_addr) >= 2:
+            console.print(
+                f"* Connected to {rich.markup.escape(repr(server_addr[0]))}"
+                f" on port {server_addr[1]}"
+            )
     elif name == "connection.start_tls.complete" and verbose:
         stream = info["return_value"]
         ssl_object = stream.get_extra_info("ssl_object")
-        version = ssl_object.version()
-        cipher = ssl_object.cipher()
-        server_cert = ssl_object.getpeercert()
-        alpn = ssl_object.selected_alpn_protocol()
-        console.print(
-            f"* SSL established using {rich.markup.escape(repr(version))}"
-            f" / {rich.markup.escape(repr(cipher[0]))}"
-        )
-        console.print(f"* Selected ALPN protocol: {rich.markup.escape(repr(alpn))}")
-        if server_cert:
-            console.print("* Server certificate:")
-            console.print(rich.markup.escape(format_certificate(server_cert)))
+        if ssl_object is not None:
+            version = ssl_object.version()
+            cipher = ssl_object.cipher()
+            cipher_name = cipher[0] if cipher else None
+            server_cert = ssl_object.getpeercert()
+            alpn = ssl_object.selected_alpn_protocol()
+            console.print(
+                f"* SSL established using {rich.markup.escape(repr(version))}"
+                f" / {rich.markup.escape(repr(cipher_name))}"
+            )
+            console.print(f"* Selected ALPN protocol: {rich.markup.escape(repr(alpn))}")
+            if server_cert:
+                console.print("* Server certificate:")
+                console.print(rich.markup.escape(format_certificate(server_cert)))
     elif name == "http11.send_request_headers.started" and verbose:
         request = info["request"]
         print_request_headers(request, http2=False)
@@ -301,6 +304,10 @@ def download_response(response: Response, download: typing.BinaryIO) -> None:
             progress.update(download_task, completed=response.num_bytes_downloaded)
 
 
+def _reject_json_constant(constant: str) -> typing.NoReturn:
+    raise ValueError(f"Invalid JSON constant: {constant!r}")
+
+
 def validate_json(
     ctx: click.Context,
     param: click.Option | click.Parameter,
@@ -310,9 +317,9 @@ def validate_json(
         return _UNSET
 
     try:
-        return json.loads(value)
-    except json.JSONDecodeError:  # pragma: no cover
-        raise click.BadParameter("Not valid JSON")
+        return json.loads(value, parse_constant=_reject_json_constant)
+    except ValueError:
+        raise click.BadParameter("Not valid JSON") from None
 
 
 def _group_form_data(
@@ -566,7 +573,7 @@ def main(
                     if response.content:
                         print_response(response)
 
-    except RequestError as exc:
+    except (RequestError, InvalidURL, ValueError) as exc:
         console = rich.console.Console()
         console.print(
             f"[red]{type(exc).__name__}[/red]: {rich.markup.escape(str(exc))}"

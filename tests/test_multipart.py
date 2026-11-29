@@ -467,3 +467,171 @@ class TestHeaderParamHTML5Formatting:
         files = {"upload": (filename, b"<file content>")}
         request = httpx.Request("GET", "https://www.example.com", files=files)
         assert expected in request.read()
+
+
+class _ReusingBytearrayReader:
+    def __init__(self, payloads: list[bytes]) -> None:
+        self._payloads = payloads
+        self._index = 0
+        self._buf = bytearray()
+
+    def seek(self, offset: int) -> int:
+        self._index = offset
+        return offset
+
+    def read(self, size: int = -1) -> bytearray | bytes:
+        if self._index >= len(self._payloads):
+            return b""
+        chunk = self._payloads[self._index]
+        self._index += 1
+        self._buf[:] = chunk
+        return self._buf
+
+
+class _ReusingMemoryviewReader:
+    def __init__(self, payloads: list[bytes]) -> None:
+        self._payloads = payloads
+        self._index = 0
+        max_len = max((len(p) for p in payloads), default=0)
+        self._backing = bytearray(max_len)
+
+    def seek(self, offset: int) -> int:
+        self._index = offset
+        return offset
+
+    def read(self, size: int = -1) -> memoryview:
+        if self._index >= len(self._payloads):
+            return memoryview(self._backing)[:0]
+        chunk = self._payloads[self._index]
+        self._index += 1
+        n = len(chunk)
+        self._backing[:n] = chunk
+        return memoryview(self._backing)[:n]
+
+
+class _MixedChunkReader:
+    def __init__(self, chunks: list[typing.Any]) -> None:
+        self._chunks = chunks
+        self._index = 0
+
+    def read(self, size: int = -1) -> typing.Any:
+        if self._index >= len(self._chunks):
+            return b""
+        chunk = self._chunks[self._index]
+        self._index += 1
+        return chunk
+
+
+class _BytesSubclass(bytes):
+    pass
+
+
+@pytest.mark.anyio
+async def test_multipart_snapshots_direct_bytearray_and_memoryview() -> None:
+    ba = bytearray(b"original-ba")
+    mv_backing = bytearray(b"original-mv")
+    mv = memoryview(mv_backing)
+
+    req_sync = httpx.Request(
+        "POST",
+        "https://example.com/upload",
+        headers={"Content-Type": "multipart/form-data; boundary=SNAP"},
+        files={"f": ("a.bin", typing.cast(typing.Any, ba), "application/octet-stream")},
+    )
+    req_async = httpx.Request(
+        "POST",
+        "https://example.com/upload",
+        headers={"Content-Type": "multipart/form-data; boundary=SNAP"},
+        files={"f": ("m.bin", typing.cast(typing.Any, mv), "application/octet-stream")},
+    )
+
+    ba[:] = b"MUTATED-BA!"
+    mv_backing[:] = b"MUTATED-MV!"
+
+    body_sync = req_sync.read()
+    body_async = await req_async.aread()
+    assert b"\r\n\r\noriginal-ba\r\n" in body_sync
+    assert b"\r\n\r\noriginal-mv\r\n" in body_async
+    assert req_sync.headers["Content-Length"] == str(len(body_sync))
+    assert req_async.headers["Content-Length"] == str(len(body_async))
+
+
+@pytest.mark.anyio
+async def test_multipart_snapshots_reused_mutable_reader_chunks() -> None:
+    payloads = [b"AAAA", b"BBBB", b"CCCC"]
+    expected = b"AAAABBBBCCCC"
+
+    for reader_cls in (_ReusingBytearrayReader, _ReusingMemoryviewReader):
+        req_sync = httpx.Request(
+            "POST",
+            "https://example.com/upload",
+            headers={"Content-Type": "multipart/form-data; boundary=MUT"},
+            files={
+                "f": (
+                    "a.bin",
+                    typing.cast(typing.Any, reader_cls(payloads)),
+                    "application/octet-stream",
+                )
+            },
+        )
+        sync_chunks = list(typing.cast(httpx.SyncByteStream, req_sync.stream))
+        assert all(type(c) is bytes for c in sync_chunks)
+        assert b"\r\n\r\n" + expected + b"\r\n" in b"".join(sync_chunks)
+        assert b"\r\n\r\n" + expected + b"\r\n" in req_sync.read()
+
+        req_async = httpx.Request(
+            "POST",
+            "https://example.com/upload",
+            headers={"Content-Type": "multipart/form-data; boundary=MUT"},
+            files={
+                "f": (
+                    "a.bin",
+                    typing.cast(typing.Any, reader_cls(payloads)),
+                    "application/octet-stream",
+                )
+            },
+        )
+        async_chunks = [
+            c async for c in typing.cast(httpx.AsyncByteStream, req_async.stream)
+        ]
+        assert all(type(c) is bytes for c in async_chunks)
+        assert b"\r\n\r\n" + expected + b"\r\n" in b"".join(async_chunks)
+        assert b"\r\n\r\n" + expected + b"\r\n" in await req_async.aread()
+
+
+def test_multipart_reader_chunk_coercion_and_invalid_type() -> None:
+    mixed: list[typing.Any] = [
+        b"raw-",
+        _BytesSubclass(b"sub-"),
+        "utf8-é-",
+        bytearray(b"ba-"),
+        memoryview(b"mv"),
+    ]
+    req = httpx.Request(
+        "POST",
+        "https://example.com/upload",
+        files={
+            "f": (
+                "mix.bin",
+                typing.cast(typing.Any, _MixedChunkReader(mixed)),
+                "application/octet-stream",
+            )
+        },
+    )
+    chunks = list(typing.cast(httpx.SyncByteStream, req.stream))
+    assert all(type(c) is bytes for c in chunks)
+    assert "raw-sub-utf8-é-ba-mv".encode("utf-8") in b"".join(chunks)
+
+    req_bad = httpx.Request(
+        "POST",
+        "https://example.com/upload",
+        files={
+            "f": (
+                "bad.bin",
+                typing.cast(typing.Any, _MixedChunkReader([5])),
+                "application/octet-stream",
+            )
+        },
+    )
+    with pytest.raises(TypeError, match="Invalid type for file chunk"):
+        req_bad.read()

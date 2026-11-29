@@ -30,6 +30,17 @@ _HTML5_FORM_ENCODING_RE = re.compile(
 )
 
 
+def _chunk_to_bytes(chunk: typing.Any) -> bytes:
+    if isinstance(chunk, (bytes, bytearray, memoryview)):
+        return bytes(chunk)
+    if isinstance(chunk, str):
+        return chunk.encode("utf-8")
+    raise TypeError(
+        "Invalid type for file chunk. Expected bytes, bytearray, memoryview, "
+        f"or str, got {type(chunk)}: {chunk!r}"
+    )
+
+
 def _format_form_param(name: str, value: str) -> bytes:
     """
     Encode a name/value pair within a multipart form.
@@ -163,6 +174,8 @@ class FileField:
             raise TypeError(
                 "Multipart file uploads must be opened in binary mode, not text mode."
             )
+        if isinstance(fileobj, (bytearray, memoryview)):
+            fileobj = bytes(fileobj)
 
         self.filename = filename
         self.file = fileobj
@@ -213,7 +226,7 @@ class FileField:
 
         chunk = self.file.read(self.CHUNK_SIZE)
         while chunk:
-            yield to_bytes(chunk)
+            yield chunk if type(chunk) is bytes else _chunk_to_bytes(chunk)
             chunk = self.file.read(self.CHUNK_SIZE)
 
     def render(self) -> typing.Iterator[bytes]:

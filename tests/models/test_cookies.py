@@ -1,4 +1,7 @@
 import http
+import os
+import subprocess
+import sys
 
 import pytest
 
@@ -96,3 +99,115 @@ def test_cookies_repr():
         "<Cookies[<Cookie foo=bar for http://blah.com />,"
         " <Cookie fizz=buzz for http://hello.com />]>"
     )
+
+
+def test_cookies_delete_idempotent():
+    cookies = httpx.Cookies()
+    # Missing entries on an empty jar are no-ops across all argument combinations.
+    cookies.delete("missing")
+    cookies.delete("missing", domain="example.com")
+    cookies.delete("missing", path="/api")
+    cookies.delete("missing", domain="example.com", path="/api")
+    assert len(cookies) == 0
+
+    cookies.set("a", "1", domain="example.com", path="/api")
+    cookies.set("b", "2", domain="example.com", path="/web")
+    cookies.set("a", "3", domain="other.com", path="/api")
+
+    # Deleting missing domain/path/name combinations leaves existing cookies intact.
+    cookies.delete("a", domain="missing.com", path="/api")
+    cookies.delete("a", domain="example.com", path="/missing")
+    cookies.delete("missing", domain="example.com", path="/api")
+    assert len(cookies) == 3
+
+    # Repeated exact delete is idempotent.
+    cookies.delete("a", domain="example.com", path="/api")
+    cookies.delete("a", domain="example.com", path="/api")
+    assert cookies.get("a", domain="example.com", path="/api") is None
+    assert cookies.get("b", domain="example.com", path="/web") == "2"
+    assert cookies.get("a", domain="other.com", path="/api") == "3"
+
+    # Deleting by domain-only or path-only matches and is idempotent.
+    cookies.delete("b", domain="example.com")
+    cookies.delete("b", domain="example.com")
+    cookies.delete("a", path="/api")
+    cookies.delete("a", path="/api")
+    assert len(cookies) == 0
+
+
+def test_cookies_clear_idempotent():
+    cookies = httpx.Cookies()
+    cookies.clear()
+    cookies.clear(domain="missing.com")
+    cookies.clear(domain="missing.com", path="/api")
+    assert len(cookies) == 0
+
+    cookies.set("a", "1", domain="example.com", path="/api")
+    cookies.set("b", "2", domain="example.com", path="/web")
+    cookies.set("c", "3", domain="other.com", path="/")
+
+    # Missing domain or path leaves existing cookies untouched.
+    cookies.clear(domain="missing.com")
+    cookies.clear(domain="example.com", path="/missing")
+    assert len(cookies) == 3
+
+    # Repeated clear(domain=..., path=...) is idempotent.
+    cookies.clear(domain="example.com", path="/api")
+    cookies.clear(domain="example.com", path="/api")
+    assert cookies.get("a", domain="example.com", path="/api") is None
+    assert cookies.get("b", domain="example.com", path="/web") == "2"
+    assert cookies.get("c", domain="other.com", path="/") == "3"
+
+    # Repeated clear(domain=...) is idempotent.
+    cookies.clear(domain="example.com")
+    cookies.clear(domain="example.com")
+    assert len(cookies) == 1
+    assert cookies.get("c", domain="other.com", path="/") == "3"
+
+    # Full clear() empties the jar and is idempotent.
+    cookies.clear()
+    cookies.clear()
+    assert len(cookies) == 0
+
+
+def test_cookies_clear_path_without_domain_raises_value_error():
+    cookies = httpx.Cookies()
+    cookies.set("keep", "1", domain="/x", path="/")
+
+    with pytest.raises(ValueError, match="Cannot specify 'path' without 'domain'"):
+        cookies.clear(path="/x")
+    assert cookies.get("keep", domain="/x", path="/") == "1"
+
+    script = """
+import httpx
+
+if __debug__:
+    raise SystemExit("Expected python -O")
+
+cookies = httpx.Cookies()
+cookies.set("keep", "1", domain="/x", path="/")
+try:
+    cookies.clear(path="/x")
+except ValueError:
+    pass
+else:
+    raise SystemExit("Expected ValueError under python -O")
+
+if cookies.get("keep", domain="/x", path="/") != "1":
+    raise SystemExit("Cookie was unexpectedly deleted under python -O")
+
+print("OK")
+"""
+    env = os.environ.copy()
+    env["PYTHONPATH"] = os.path.dirname(
+        os.path.dirname(os.path.abspath(httpx.__file__))
+    )
+    proc = subprocess.run(
+        [sys.executable, "-O", "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stderr={proc.stderr!r}\nstdout={proc.stdout!r}"
+    assert proc.stdout.strip() == "OK"

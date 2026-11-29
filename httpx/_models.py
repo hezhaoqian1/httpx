@@ -1176,7 +1176,11 @@ class Cookies(typing.MutableMapping[str, str]):
         in order to specify exactly which cookie to delete.
         """
         if domain is not None and path is not None:
-            return self.jar.clear(domain, path, name)
+            try:
+                self.jar.clear(domain, path, name)
+            except KeyError:
+                pass
+            return
 
         remove = [
             cookie
@@ -1198,9 +1202,13 @@ class Cookies(typing.MutableMapping[str, str]):
         if domain is not None:
             args.append(domain)
         if path is not None:
-            assert domain is not None
+            if domain is None:
+                raise ValueError("Cannot specify 'path' without 'domain'.")
             args.append(path)
-        self.jar.clear(*args)
+        try:
+            self.jar.clear(*args)
+        except KeyError:
+            pass
 
     def update(self, cookies: CookieTypes | None = None) -> None:  # type: ignore
         cookies = Cookies(cookies)

@@ -63,6 +63,17 @@ __all__ = ["Cookies", "Headers", "Request", "Response"]
 
 SENSITIVE_HEADERS = {"authorization", "proxy-authorization"}
 _ASCII_COMPATIBLE_ENCODINGS = frozenset({"ascii", "utf-8", "iso-8859-1", "latin-1"})
+_RESPONSE_FAST_INIT_BLOCKED_ATTRS = frozenset(
+    {
+        "read",
+        "iter_bytes",
+        "iter_raw",
+        "close",
+        "_get_content_decoder",
+        "_content",
+        "_decoder",
+    }
+)
 _CONTENT_ENCODING_ALIASES = {"x-gzip": "gzip"}
 _LINK_OWS = " \t\r\n"
 _LINK_OWS_COMMA = _LINK_OWS + ","
@@ -972,12 +983,44 @@ class Response:
         self._active_stream_aiter: typing.AsyncIterator[bytes] | None = None
 
         if stream is None:
-            headers, stream = encode_response(content, text, html, json)
-            self._prepare(headers)
+            has_input_headers = headers is not None
+            default_headers, stream = encode_response(content, text, html, json)
+            self._prepare(default_headers)
             self.stream = stream
             if isinstance(stream, ByteStream):
                 # Load the response body, except for streaming content.
-                self.read()
+                can_fast_read = (
+                    type(stream) is ByteStream and type(stream._stream) is bytes
+                )
+                if can_fast_read and type(self) is not Response:
+                    cls = type(self)
+                    can_fast_read = (
+                        cls.read is Response.read
+                        and cls.iter_bytes is Response.iter_bytes
+                        and cls.iter_raw is Response.iter_raw
+                        and cls.close is Response.close
+                        and cls._get_content_decoder is Response._get_content_decoder
+                        and not (
+                            self.__dict__.keys() & _RESPONSE_FAST_INIT_BLOCKED_ATTRS
+                        )
+                    )
+                if can_fast_read and (has_input_headers or type(self) is not Response):
+                    if type(self.headers) is Headers and (
+                        not self.headers._explicit_encoding
+                        or self.headers._encoding in _ASCII_COMPATIBLE_ENCODINGS
+                    ):
+                        for _, header_key, _ in self.headers._list:
+                            if header_key == b"content-encoding":
+                                can_fast_read = False
+                                break
+                    elif "content-encoding" in self.headers:
+                        can_fast_read = False
+                if can_fast_read:
+                    self._content = stream._stream
+                    self.is_stream_consumed = True
+                    self.is_closed = True
+                else:
+                    self.read()
         else:
             # There's an important distinction between `Response(content=...)`,
             # and `Response(stream=...)`.
@@ -995,18 +1038,47 @@ class Response:
         self._num_bytes_downloaded = 0
 
     def _prepare(self, default_headers: dict[str, str]) -> None:
-        for key, value in default_headers.items():
-            # Ignore Transfer-Encoding if Content-Length is set explicitly, and
-            # ignore Content-Length if Transfer-Encoding is set explicitly
-            # (RFC 9112 §6.3).
-            lower_key = key.lower()
-            if (
-                lower_key == "transfer-encoding" and "content-length" in self.headers
-            ) or (
-                lower_key == "content-length" and "transfer-encoding" in self.headers
-            ):
-                continue
-            self.headers.setdefault(key, value)
+        if not default_headers:
+            return
+
+        if type(self.headers) is Headers and (
+            not self.headers._explicit_encoding
+            or self.headers._encoding in _ASCII_COMPATIBLE_ENCODINGS
+        ):
+            header_list = self.headers._list
+            existing_keys = {key for _, key, _ in header_list}
+            for key, value in default_headers.items():
+                raw_key = key.encode("ascii")
+                lower_key = raw_key.lower()
+                # Ignore Transfer-Encoding if Content-Length is set explicitly,
+                # and ignore Content-Length if Transfer-Encoding is set explicitly
+                # (RFC 9112 §6.3).
+                if (
+                    lower_key == b"transfer-encoding"
+                    and b"content-length" in existing_keys
+                ) or (
+                    lower_key == b"content-length"
+                    and b"transfer-encoding" in existing_keys
+                ):
+                    continue
+                if lower_key not in existing_keys:
+                    header_list.append((raw_key, lower_key, value.encode("utf-8")))
+                    existing_keys.add(lower_key)
+        else:
+            for key, value in default_headers.items():
+                # Ignore Transfer-Encoding if Content-Length is set explicitly,
+                # and ignore Content-Length if Transfer-Encoding is set explicitly
+                # (RFC 9112 §6.3).
+                lower_key_str = key.lower()
+                if (
+                    lower_key_str == "transfer-encoding"
+                    and "content-length" in self.headers
+                ) or (
+                    lower_key_str == "content-length"
+                    and "transfer-encoding" in self.headers
+                ):
+                    continue
+                self.headers.setdefault(key, value)
 
     @property
     def elapsed(self) -> datetime.timedelta:
@@ -1493,7 +1565,35 @@ class Response:
                 for chunk in chunker.flush():
                     yield chunk
 
+    def _decode_buffered_text(self) -> str:
+        content = self._content
+        if hasattr(self, "_text") and content:
+            return self._text
+        encoding = self.encoding or "utf-8"
+        if encoding in _ASCII_COMPATIBLE_ENCODINGS:
+            return content.decode(encoding, errors="replace") if content else ""
+        decoder = TextDecoder(encoding=encoding)
+        if not content:
+            return ""
+        return decoder.decode(content) + decoder.flush()
+
     def iter_lines(self) -> typing.Iterator[str]:
+        if (
+            hasattr(self, "_content")
+            and type(self).iter_text is Response.iter_text
+            and type(self).iter_bytes is Response.iter_bytes
+            and type(self).iter_raw is Response.iter_raw
+            and "iter_text" not in self.__dict__
+            and "iter_bytes" not in self.__dict__
+            and "iter_raw" not in self.__dict__
+        ):
+            with request_context(request=self._request):
+                text = self._decode_buffered_text()
+                if text:
+                    for line in text.splitlines():
+                        yield line
+            return
+
         decoder = LineDecoder()
         with request_context(request=self._request):
             with _closing_iter(self.iter_text()) as text_stream:
@@ -1719,6 +1819,22 @@ class Response:
                     yield chunk
 
     async def aiter_lines(self) -> typing.AsyncIterator[str]:
+        if (
+            hasattr(self, "_content")
+            and type(self).aiter_text is Response.aiter_text
+            and type(self).aiter_bytes is Response.aiter_bytes
+            and type(self).aiter_raw is Response.aiter_raw
+            and "aiter_text" not in self.__dict__
+            and "aiter_bytes" not in self.__dict__
+            and "aiter_raw" not in self.__dict__
+        ):
+            with request_context(request=self._request):
+                text = self._decode_buffered_text()
+                if text:
+                    for line in text.splitlines():
+                        yield line
+            return
+
         decoder = LineDecoder()
         with request_context(request=self._request):
             async with _aclosing_iter(self.aiter_text()) as text_stream:

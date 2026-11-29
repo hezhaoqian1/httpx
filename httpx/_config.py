@@ -76,9 +76,32 @@ def create_ssl_context(
     return ctx
 
 
-def _validate_non_nan(name: str, value: float | None) -> None:
+def _validate_optional_number(
+    name: str, value: object, *, allow_negative: bool = True
+) -> None:
+    if value is None:
+        return
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(
+            f"Invalid type for {name!r}. Expected float, int, or None, "
+            f"got {type(value).__name__}."
+        )
     if isinstance(value, float) and math.isnan(value):
         raise ValueError(f"{name!r} must not be NaN.")
+    if not allow_negative and value < 0:
+        raise ValueError(f"{name!r} must be non-negative.")
+
+
+def _validate_non_negative_int(name: str, value: object) -> None:
+    if value is None:
+        return
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(
+            f"Invalid type for {name!r}. Expected int or None, "
+            f"got {type(value).__name__}."
+        )
+    if value < 0:
+        raise ValueError(f"{name!r} must be non-negative.")
 
 
 class Timeout:
@@ -165,7 +188,7 @@ class Timeout:
             ("write", self.write),
             ("pool", self.pool),
         ):
-            _validate_non_nan(name, value)
+            _validate_optional_number(name, value)
 
     def as_dict(self) -> dict[str, float | None]:
         return {
@@ -215,11 +238,13 @@ class Limits:
         max_keepalive_connections: int | None = None,
         keepalive_expiry: float | None = 5.0,
     ) -> None:
-        if max_connections is not None and max_connections < 0:
-            raise ValueError("'max_connections' must be non-negative.")
-        if max_keepalive_connections is not None and max_keepalive_connections < 0:
-            raise ValueError("'max_keepalive_connections' must be non-negative.")
-        _validate_non_nan("keepalive_expiry", keepalive_expiry)
+        _validate_non_negative_int("max_connections", max_connections)
+        _validate_non_negative_int(
+            "max_keepalive_connections", max_keepalive_connections
+        )
+        _validate_optional_number(
+            "keepalive_expiry", keepalive_expiry, allow_negative=False
+        )
         self.max_connections = max_connections
         self.max_keepalive_connections = max_keepalive_connections
         self.keepalive_expiry = keepalive_expiry

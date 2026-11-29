@@ -328,10 +328,19 @@ def test_pr15a_d4_sync_text_decoder_bomless_utf16_utf32_and_non_utf_reraise() ->
         == "bom-32"
     )
 
-    # Non-utf-16/utf-32 UnicodeError is NOT swallowed
-    td_undef = TextDecoder("undefined")
-    with pytest.raises(UnicodeError):
-        td_undef.decode(b"abc")
+    # Disallowed 'undefined' codec raises LookupError eagerly in __init__(),
+    # and a non-utf-16/utf-32 decoder UnicodeError is NOT swallowed
+    with pytest.raises(LookupError):
+        TextDecoder("undefined")
+
+    class _RaisingIncrementalDecoder(codecs.IncrementalDecoder):
+        def decode(self, input: typing.Any, final: bool = False) -> str:
+            raise UnicodeError("custom codec failure")
+
+    td_custom = TextDecoder("latin-1")
+    td_custom.decoder = _RaisingIncrementalDecoder()
+    with pytest.raises(UnicodeError, match="custom codec failure"):
+        td_custom.decode(b"abc")
 
 
 @pytest.mark.anyio

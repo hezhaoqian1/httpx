@@ -460,6 +460,9 @@ class TextChunker:
         return [value]
 
 
+_DISALLOWED_TEXT_ENCODINGS = frozenset({"idna", "punycode", "undefined"})
+
+
 class TextDecoder:
     """
     Handles incrementally decoding bytes into text
@@ -469,12 +472,13 @@ class TextDecoder:
 
     def __init__(self, encoding: str = "utf-8") -> None:
         codec_info = codecs.lookup(encoding)
+        name = codec_info.name
         if (
             not getattr(codec_info, "_is_text_encoding", True)
+            or name in _DISALLOWED_TEXT_ENCODINGS
             or codec_info.incrementaldecoder is None
         ):
             raise LookupError(f"unknown text encoding: {encoding!r}")
-        name = codec_info.name
         self._encoding_name = name
         self._utf8_fast = name == "utf-8"
         self._needs_bom_fallback = name in ("utf-16", "utf-32")

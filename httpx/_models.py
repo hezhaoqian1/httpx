@@ -18,6 +18,7 @@ import idna
 
 from ._content import ByteStream, UnattachedStream, encode_request, encode_response
 from ._decoders import (
+    _DISALLOWED_TEXT_ENCODINGS,
     SUPPORTED_DECODERS,
     ByteChunker,
     ContentDecoder,
@@ -170,9 +171,6 @@ async def _aclose_stream_iter(
         if aclose is not None:
             with _shield_cancellation():
                 await aclose()
-
-
-_DISALLOWED_TEXT_ENCODINGS = frozenset({"idna", "punycode", "undefined"})
 
 
 def _is_known_encoding(encoding: str) -> bool:
@@ -1339,19 +1337,7 @@ class Response:
     @property
     def text(self) -> str:
         if not hasattr(self, "_text"):
-            content = self.content
-            if not content:
-                self._text = ""
-            else:
-                encoding = self.encoding or "utf-8"
-                if (
-                    encoding in _FAST_TEXT_ENCODINGS
-                    or encoding.lower() in _FAST_TEXT_ENCODINGS
-                ):
-                    self._text = content.decode(encoding, errors="replace")
-                else:
-                    decoder = TextDecoder(encoding=encoding)
-                    self._text = "".join([decoder.decode(content), decoder.flush()])
+            self._text = self._decode_text(self.content)
         return self._text
 
     @property
@@ -1825,9 +1811,11 @@ class Response:
                     yield chunk
 
     def _decode_buffered_text(self) -> str:
-        content = self._content
-        if hasattr(self, "_text") and content:
+        if hasattr(self, "_text"):
             return self._text
+        return self._decode_text(self._content)
+
+    def _decode_text(self, content: bytes) -> str:
         encoding = self.encoding or "utf-8"
         if encoding in _FAST_TEXT_ENCODINGS or encoding.lower() in _FAST_TEXT_ENCODINGS:
             return content.decode(encoding, errors="replace") if content else ""

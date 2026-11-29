@@ -279,14 +279,10 @@ def test_pr27c_text_decoder_utf8_fast_path_and_integrity_contracts() -> None:
     assert td_u16_flush_fallback.decode(b"\x3d\xd8") == ""
     assert td_u16_flush_fallback.flush() == "\ufffd"
 
-    # (e) Disallowed non-text codec raises LookupError; "undefined" raises UnicodeError
-    with pytest.raises(LookupError):
-        TextDecoder("base64")
-    td_undef = TextDecoder("undefined")
-    with pytest.raises(UnicodeError):
-        td_undef.decode(b"")
-    with pytest.raises(UnicodeError):
-        td_undef.decode(b"abc")
+    # (e) Disallowed non-text and transform codecs raise LookupError eagerly in __init__
+    for bad_codec in ("base64", "undefined", "idna", "punycode"):
+        with pytest.raises(LookupError):
+            TextDecoder(bad_codec)
 
     # (f) memoryview / bytearray inputs + truncated multi-byte state transitions
     emoji = "🌍".encode("utf-8")

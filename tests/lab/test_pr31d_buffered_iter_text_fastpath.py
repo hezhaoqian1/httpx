@@ -277,20 +277,23 @@ async def test_pr31d_chunk_size_validation_streaming_and_subclass_fallbacks() ->
 
 
 @pytest.mark.anyio
-async def test_pr31d_empty_content_flush_codecs_raise_unicode_error() -> None:
+async def test_pr31d_empty_content_disallowed_codecs_raise_lookup_error() -> None:
     """
-    Buffered iter_text()/aiter_text() must still flush TextDecoder on empty content
-    so error-raising codecs ('undefined', 'idna') never silently return [].
+    Buffered text / iter_text() / aiter_text() / iter_lines() / aiter_lines()
+    must reject disallowed codecs ('undefined', 'idna', 'punycode') with
+    LookupError on both empty and non-empty content.
     """
-    for codec in ("undefined", "idna"):
+    for codec in ("undefined", "idna", "punycode"):
         for payload in (b"", b"hello"):
             r = httpx.Response(200, content=payload)
             r.encoding = codec
-            with pytest.raises(UnicodeError):
+            with pytest.raises(LookupError):
+                _ = r.text
+            with pytest.raises(LookupError):
                 list(r.iter_text())
-            with pytest.raises(UnicodeError):
+            with pytest.raises(LookupError):
                 [c async for c in r.aiter_text()]
-            with pytest.raises(UnicodeError):
+            with pytest.raises(LookupError):
                 list(r.iter_lines())
-            with pytest.raises(UnicodeError):
+            with pytest.raises(LookupError):
                 [line async for line in r.aiter_lines()]

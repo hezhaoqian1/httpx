@@ -1151,7 +1151,7 @@ class Cookies(typing.MutableMapping[str, str]):
         Get a cookie by name. May optionally include domain and path
         in order to specify exactly which cookie to retrieve.
         """
-        value = None
+        value: str | None = None
         for cookie in self.jar:
             if cookie.name == name:
                 if domain is None or cookie.domain == domain:
@@ -1159,7 +1159,7 @@ class Cookies(typing.MutableMapping[str, str]):
                         if value is not None:
                             message = f"Multiple cookies exist with name={name}"
                             raise CookieConflict(message)
-                        value = cookie.value
+                        value = "" if cookie.value is None else cookie.value
 
         if value is None:
             return default

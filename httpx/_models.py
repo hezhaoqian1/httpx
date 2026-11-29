@@ -1065,7 +1065,7 @@ class Request:
                 finally:
                     await _aclose_stream_iter(stream, stream_iter)
             finally:
-                if not isinstance(stream, ByteStream):
+                if type(stream) is not ByteStream:
                     with _shield_cancellation():
                         await stream.aclose()
             if not isinstance(stream, ByteStream):

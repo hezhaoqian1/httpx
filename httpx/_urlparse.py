@@ -114,7 +114,7 @@ URL_REGEX = re.compile(
         r"(?:\?(?P<query>{query}))?"
         r"(?:#(?P<fragment>{fragment}))?"
     ).format(
-        scheme="([a-zA-Z][a-zA-Z0-9+.-]*)?",
+        scheme="(?:[a-zA-Z][a-zA-Z0-9+.-]*)?",
         authority="[^/?#]*",
         path="[^?#]*",
         query="[^#]*",
@@ -132,7 +132,7 @@ AUTHORITY_REGEX = re.compile(
         r"(?::(?P<port>{port}))?"
     ).format(
         userinfo=".*",  # Any character sequence.
-        host=r"(\[[^\[\]]*\]|[^:@\[\]]*)",  # Either an IPv6 address enclosed
+        host=r"(?:\[[^\[\]]*\]|[^:@\[\]]*)",  # Either an IPv6 address enclosed
         # within square brackets, or any character sequence excluding
         # ':', '@', '[', or ']'.
         port=".*",  # Any character sequence.
@@ -159,6 +159,20 @@ COMPONENT_REGEX = {
 # the stdlib 'ipaddress' module for IP address validation.
 IPv4_STYLE_HOSTNAME = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$")
 IPv6_STYLE_HOSTNAME = re.compile(r"^\[.*\]$")
+
+# See https://url.spec.whatwg.org/#url-miscellaneous
+_DEFAULT_PORTS: dict[str, int] = {
+    "ftp": 21,
+    "http": 80,
+    "https": 443,
+    "ws": 80,
+    "wss": 443,
+}
+_QUERY_FRAGMENT_KEYS = frozenset(("query", "fragment"))
+# Max UTF-8 percent-encoding expansion is 12x per char (4 bytes * 3 chars) plus
+# up to 253 bytes for IDNA host and 8 delimiter chars; 12 * 5000 + 261 < 65536.
+_SAFE_UNCHECKED_URL_LENGTH = 5000
+_tuple_new = tuple.__new__
 
 
 class ParseResult(typing.NamedTuple):
@@ -189,8 +203,55 @@ class ParseResult(typing.NamedTuple):
             ]
         )
 
+    def _copy_with_raw_path(self, raw_path: str | None) -> ParseResult:
+        if self.scheme and self.host:
+            raw_p, sep, raw_q = (raw_path or "").partition("?")
+            if len(raw_p) <= MAX_URL_LENGTH and _PATH_UNSAFE_SEARCH(raw_p) is None:
+                if raw_p and not raw_p.startswith("/"):
+                    raise InvalidURL(
+                        "For absolute URLs, path must be empty or begin with '/'"
+                    )
+                parsed_path = normalize_path(raw_p) if "." in raw_p else raw_p
+            else:
+                _validate_component("path", raw_p)
+                validate_path(raw_p, has_scheme=True, has_authority=True)
+                if "." in raw_p:
+                    raw_p = normalize_path(raw_p)
+                parsed_path = quote(raw_p, safe=PATH_SAFE)
+
+            if not sep:
+                parsed_query: str | None = None
+            elif len(raw_q) <= MAX_URL_LENGTH and _QUERY_UNSAFE_SEARCH(raw_q) is None:
+                parsed_query = raw_q
+            else:
+                parsed_query = _validate_and_quote(raw_q, "query", QUERY_SAFE)
+
+            return _check_url_length(
+                _tuple_new(
+                    ParseResult,
+                    (
+                        self.scheme,
+                        self.userinfo,
+                        self.host,
+                        self.port,
+                        parsed_path,
+                        parsed_query,
+                        self.fragment,
+                    ),
+                )
+            )
+        return urlparse(
+            "",
+            scheme=self.scheme,
+            authority=self.authority,
+            path=self.path,
+            query=self.query,
+            fragment=self.fragment,
+            raw_path=raw_path,
+        )
+
     def copy_with(self, **kwargs: str | None) -> ParseResult:
-        if kwargs.keys() <= {"query", "fragment"}:
+        if kwargs.keys() <= _QUERY_FRAGMENT_KEYS:
             query = self.query
             if "query" in kwargs:
                 query = _validate_and_quote(kwargs["query"], "query", QUERY_SAFE)
@@ -199,17 +260,49 @@ class ParseResult(typing.NamedTuple):
                 fragment = _validate_and_quote(
                     kwargs["fragment"], "fragment", FRAG_SAFE
                 )
-            return _check_url_length(self._replace(query=query, fragment=fragment))
-
-        if kwargs.keys() == {"raw_path"} and self.scheme and self.host:
-            raw_p, raw_q = _split_raw_path(kwargs["raw_path"])
-            _validate_component("path", raw_p)
-            validate_path(raw_p, has_scheme=True, has_authority=True)
-            parsed_path = quote(normalize_path(raw_p), safe=PATH_SAFE)
-            parsed_query = _validate_and_quote(raw_q, "query", QUERY_SAFE)
             return _check_url_length(
-                self._replace(path=parsed_path, query=parsed_query)
+                _tuple_new(
+                    ParseResult,
+                    (
+                        self.scheme,
+                        self.userinfo,
+                        self.host,
+                        self.port,
+                        self.path,
+                        query,
+                        fragment,
+                    ),
+                )
             )
+
+        if len(kwargs) == 1:
+            if "raw_path" in kwargs:
+                return self._copy_with_raw_path(kwargs["raw_path"])
+            if "path" in kwargs and self.scheme and self.host:
+                raw_p = kwargs["path"] or ""
+                _validate_component("path", raw_p)
+                validate_path(raw_p, has_scheme=True, has_authority=True)
+                if "." in raw_p:
+                    raw_p = normalize_path(raw_p)
+                parsed_path = (
+                    raw_p
+                    if _PATH_UNSAFE_SEARCH(raw_p) is None
+                    else quote(raw_p, safe=PATH_SAFE)
+                )
+                return _check_url_length(
+                    _tuple_new(
+                        ParseResult,
+                        (
+                            self.scheme,
+                            self.userinfo,
+                            self.host,
+                            self.port,
+                            parsed_path,
+                            self.query,
+                            self.fragment,
+                        ),
+                    )
+                )
 
         defaults = {
             "scheme": self.scheme,
@@ -243,9 +336,10 @@ def _check_url_length(result: ParseResult) -> ParseResult:
         + (len(result.query) if result.query is not None else 0)
         + (len(result.fragment) if result.fragment is not None else 0)
     )
-    if (result.port is not None or total + 8 > MAX_URL_LENGTH) and len(
-        str(result)
-    ) > MAX_URL_LENGTH:
+    if (
+        total + 14 > MAX_URL_LENGTH
+        or (result.port is not None and result.port >= 100000)
+    ) and len(str(result)) > MAX_URL_LENGTH:
         raise InvalidURL("URL too long")
     return result
 
@@ -271,7 +365,15 @@ def _validate_component(key: str, value: str) -> None:
     _validate_component_text(key, value)
 
     # Ensure that keyword arguments match as a valid regex.
-    if not COMPONENT_REGEX[key].fullmatch(value):
+    if key == "query":
+        if "#" in value:
+            raise InvalidURL("Invalid URL component 'query'")
+    elif key == "path":
+        if "?" in value or "#" in value:
+            raise InvalidURL("Invalid URL component 'path'")
+    elif key in ("fragment", "port"):
+        return
+    elif not COMPONENT_REGEX[key].fullmatch(value):
         raise InvalidURL(f"Invalid URL component '{key}'")
 
 
@@ -356,6 +458,64 @@ def _merge_userinfo_credentials(
     return userinfo
 
 
+def _parse_url_parts(
+    url: str,
+) -> tuple[str, str, str, str | None, str | None]:
+    if url.startswith("https://"):
+        scheme = "https"
+        rest = url[8:]
+    elif url.startswith("http://"):
+        scheme = "http"
+        rest = url[7:]
+    else:
+        url_match = URL_REGEX.match(url)
+        assert url_match is not None
+        raw_scheme: str | None = url_match.group(1)
+        raw_authority: str | None = url_match.group(2)
+        raw_path: str | None = url_match.group(3)
+        raw_query: str | None = url_match.group(4)
+        raw_frag: str | None = url_match.group(5)
+        return (
+            raw_scheme or "",
+            raw_authority or "",
+            raw_path or "",
+            raw_query,
+            raw_frag,
+        )
+
+    if "#" in rest:
+        rest, _, frag = rest.partition("#")
+    else:
+        frag = None
+    if "?" in rest:
+        rest, _, query = rest.partition("?")
+    else:
+        query = None
+    slash = rest.find("/")
+    if slash == -1:
+        return scheme, rest, "", query, frag
+    return scheme, rest[:slash], rest[slash:], query, frag
+
+
+def _parse_authority(authority: str) -> tuple[str | None, str, str | None]:
+    if not authority:
+        return None, "", None
+    if (
+        "@" not in authority
+        and ":" not in authority
+        and "[" not in authority
+        and "]" not in authority
+    ):
+        return None, authority, None
+    authority_match = AUTHORITY_REGEX.fullmatch(authority)
+    if authority_match is None:
+        raise InvalidURL(f"Invalid authority: {authority!r}")
+    auth_userinfo: str | None = authority_match.group(1)
+    auth_host: str | None = authority_match.group(2)
+    auth_port: str | None = authority_match.group(3)
+    return auth_userinfo, auth_host or "", auth_port
+
+
 def urlparse(url: str = "", **kwargs: str | None) -> ParseResult:
     # Initial basic checks on allowable URLs.
     # ---------------------------------------
@@ -363,6 +523,16 @@ def urlparse(url: str = "", **kwargs: str | None) -> ParseResult:
     # Hard limit the maximum allowable URL length.
     if len(url) > MAX_URL_LENGTH:
         raise InvalidURL("URL too long")
+
+    # Fast path for clean relative paths like "/v1/users/42" (no control chars,
+    # no '?', no '#', and no percent-encoding needed).
+    if (
+        not kwargs
+        and url.startswith("/")
+        and not url.startswith("//")
+        and _PATH_UNSAFE_SEARCH(url) is None
+    ):
+        return _tuple_new(ParseResult, ("", "", "", None, url, None, None))
 
     # If a URL includes any ASCII control characters including \t, \r, \n,
     # then treat it as invalid.
@@ -375,69 +545,129 @@ def urlparse(url: str = "", **kwargs: str | None) -> ParseResult:
         )
         raise InvalidURL(error)
 
-    has_username = "username" in kwargs
-    raw_username = kwargs.pop("username", None)
-    has_password = "password" in kwargs
-    raw_password = kwargs.pop("password", None)
+    if not kwargs:
+        if url.startswith("/") and not url.startswith("//"):
+            if "#" in url:
+                rest, _, frag = url.partition("#")
+            else:
+                rest, frag = url, None
+            if "?" in rest:
+                path, _, query = rest.partition("?")
+            else:
+                path, query = rest, None
 
-    if kwargs:
-        _normalize_and_validate_kwargs(kwargs)
+            parsed_path = (
+                path
+                if _PATH_UNSAFE_SEARCH(path) is None
+                else quote(path, safe=PATH_SAFE)
+            )
+            parsed_query = (
+                None
+                if query is None
+                else (
+                    query
+                    if _QUERY_UNSAFE_SEARCH(query) is None
+                    else quote(query, safe=QUERY_SAFE)
+                )
+            )
+            parsed_frag = (
+                None
+                if frag is None
+                else (
+                    frag
+                    if _FRAG_UNSAFE_SEARCH(frag) is None
+                    else quote(frag, safe=FRAG_SAFE)
+                )
+            )
+            result = _tuple_new(
+                ParseResult, ("", "", "", None, parsed_path, parsed_query, parsed_frag)
+            )
+            if len(url) > _SAFE_UNCHECKED_URL_LENGTH:
+                return _check_url_length(result)
+            return result
 
-    # The URL_REGEX will always match, but may have empty components.
-    url_match = URL_REGEX.match(url)
-    assert url_match is not None
-    url_dict = url_match.groupdict()
+        has_kwargs = False
+        scheme, authority, path, query, frag = _parse_url_parts(url)
+        auth_userinfo, host, port = _parse_authority(authority)
+        userinfo = auth_userinfo or ""
+    else:
+        has_kwargs = True
+        has_username = "username" in kwargs
+        raw_username = kwargs.pop("username", None)
+        has_password = "password" in kwargs
+        raw_password = kwargs.pop("password", None)
 
-    # * 'scheme', 'authority', and 'path' may be empty strings.
-    # * 'query' may be 'None', indicating no trailing "?" portion.
-    #   Any string including the empty string, indicates a trailing "?".
-    # * 'fragment' may be 'None', indicating no trailing "#" portion.
-    #   Any string including the empty string, indicates a trailing "#".
-    scheme = kwargs.get("scheme", url_dict["scheme"]) or ""
-    authority = kwargs.get("authority", url_dict["authority"]) or ""
-    path = kwargs.get("path", url_dict["path"]) or ""
-    query = kwargs.get("query", url_dict["query"])
-    frag = kwargs.get("fragment", url_dict["fragment"])
+        if kwargs:
+            _normalize_and_validate_kwargs(kwargs)
 
-    authority_match = AUTHORITY_REGEX.fullmatch(authority)
-    if authority_match is None:
-        raise InvalidURL(f"Invalid authority: {authority!r}")
-    authority_dict = authority_match.groupdict()
+        raw_scheme, raw_authority, raw_path, raw_query, raw_frag = _parse_url_parts(url)
 
-    # * 'userinfo' and 'host' may be empty strings.
-    # * 'port' may be 'None'.
-    userinfo = kwargs.get("userinfo", authority_dict["userinfo"]) or ""
-    if has_username or has_password:
-        userinfo = _merge_userinfo_credentials(
-            userinfo, has_username, raw_username, has_password, raw_password
-        )
-    host = kwargs.get("host", authority_dict["host"]) or ""
-    port = kwargs.get("port", authority_dict["port"])
+        # * 'scheme', 'authority', and 'path' may be empty strings.
+        # * 'query' may be 'None', indicating no trailing "?" portion.
+        #   Any string including the empty string, indicates a trailing "?".
+        # * 'fragment' may be 'None', indicating no trailing "#" portion.
+        #   Any string including the empty string, indicates a trailing "#".
+        scheme = kwargs.get("scheme", raw_scheme) or ""
+        authority = kwargs.get("authority", raw_authority) or ""
+        path = kwargs.get("path", raw_path) or ""
+        query = kwargs.get("query", raw_query)
+        frag = kwargs.get("fragment", raw_frag)
+
+        auth_userinfo, auth_host, auth_port = _parse_authority(authority)
+
+        # * 'userinfo' and 'host' may be empty strings.
+        # * 'port' may be 'None'.
+        userinfo = kwargs.get("userinfo", auth_userinfo) or ""
+        if has_username or has_password:
+            userinfo = _merge_userinfo_credentials(
+                userinfo, has_username, raw_username, has_password, raw_password
+            )
+        host = kwargs.get("host", auth_host) or ""
+        port = kwargs.get("port", auth_port)
 
     # Normalize and validate each component.
     # We end up with a parsed representation of the URL,
     # with components that are plain ASCII bytestrings.
     parsed_scheme: str = scheme.lower()
-    parsed_userinfo: str = quote(userinfo, safe=USERINFO_SAFE)
-    parsed_host: str = encode_host(host)
-    parsed_port: int | None = normalize_port(port, parsed_scheme)
+    parsed_userinfo: str = quote(userinfo, safe=USERINFO_SAFE) if userinfo else ""
+    parsed_host: str = encode_host(host) if host else ""
+    parsed_port: int | None = (
+        None if (port is None or port == "") else normalize_port(port, parsed_scheme)
+    )
 
     has_scheme = parsed_scheme != ""
     has_authority = (
         parsed_userinfo != "" or parsed_host != "" or parsed_port is not None
     )
     validate_path(path, has_scheme=has_scheme, has_authority=has_authority)
-    if has_scheme or has_authority:
+    if (has_scheme or has_authority) and "." in path:
         path = normalize_path(path)
 
-    parsed_path: str = quote(path, safe=PATH_SAFE)
-    parsed_query: str | None = None if query is None else quote(query, safe=QUERY_SAFE)
-    parsed_frag: str | None = None if frag is None else quote(frag, safe=FRAG_SAFE)
+    parsed_path = (
+        path if _PATH_UNSAFE_SEARCH(path) is None else quote(path, safe=PATH_SAFE)
+    )
+    parsed_query = (
+        None
+        if query is None
+        else (
+            query
+            if _QUERY_UNSAFE_SEARCH(query) is None
+            else quote(query, safe=QUERY_SAFE)
+        )
+    )
+    parsed_frag = (
+        None
+        if frag is None
+        else (
+            frag if _FRAG_UNSAFE_SEARCH(frag) is None else quote(frag, safe=FRAG_SAFE)
+        )
+    )
 
     # The parsed ASCII bytestrings are our canonical form.
     # All properties of the URL are derived from these.
-    return _check_url_length(
-        ParseResult(
+    result = _tuple_new(
+        ParseResult,
+        (
             parsed_scheme,
             parsed_userinfo,
             parsed_host,
@@ -445,8 +675,11 @@ def urlparse(url: str = "", **kwargs: str | None) -> ParseResult:
             parsed_path,
             parsed_query,
             parsed_frag,
-        )
+        ),
     )
+    if has_kwargs or len(url) > _SAFE_UNCHECKED_URL_LENGTH:
+        return _check_url_length(result)
+    return result
 
 
 _IDNA_LDH_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
@@ -478,7 +711,8 @@ def encode_host(host: str) -> str:
     if not host:
         return ""
 
-    elif IPv4_STYLE_HOSTNAME.match(host):
+    first = host[0]
+    if "0" <= first <= "9" and IPv4_STYLE_HOSTNAME.match(host):
         # Validate IPv4 hostnames like #.#.#.#
         #
         # From https://datatracker.ietf.org/doc/html/rfc3986/#section-3.2.2
@@ -490,7 +724,7 @@ def encode_host(host: str) -> str:
             raise InvalidURL(f"Invalid IPv4 address: {host!r}")
         return host
 
-    elif IPv6_STYLE_HOSTNAME.match(host):
+    elif first == "[" and IPv6_STYLE_HOSTNAME.match(host):
         # Validate IPv6 hostnames like [...]
         #
         # From https://datatracker.ietf.org/doc/html/rfc3986/#section-3.2.2
@@ -515,9 +749,15 @@ def encode_host(host: str) -> str:
         #
         # reg-name    = *( unreserved / pct-encoded / sub-delims )
         lower_host = host.lower()
-        if lower_host.startswith("xn--") or ".xn--" in lower_host:
+        if "xn--" in lower_host and (
+            lower_host.startswith("xn--") or ".xn--" in lower_host
+        ):
             return _encode_punycode_host(host, lower_host)
-        return quote(lower_host, safe=HOST_SAFE)
+        return (
+            lower_host
+            if _HOST_UNSAFE_SEARCH(lower_host) is None
+            else quote(lower_host, safe=HOST_SAFE)
+        )
 
     # IDNA hostnames
     try:
@@ -547,10 +787,7 @@ def normalize_port(port: str | int | None, scheme: str) -> int | None:
     except ValueError:
         raise InvalidURL(f"Invalid port: {port!r}")
 
-    # See https://url.spec.whatwg.org/#url-miscellaneous
-    default_port = {"ftp": 21, "http": 80, "https": 443, "ws": 80, "wss": 443}.get(
-        scheme.lower()
-    )
+    default_port = _DEFAULT_PORTS.get(scheme.lower())
     if port_as_int == default_port:
         return None
     return port_as_int
@@ -616,12 +853,12 @@ _ASCII_PERCENT = {chr(i): f"%{i:02X}" for i in range(128)}
 
 
 @functools.lru_cache(maxsize=32)
-def _build_safe_entry(safe: str) -> tuple[str, frozenset[str]]:
+def _build_safe_entry(safe: str) -> tuple[re.Pattern[str], frozenset[str]]:
     non_escaped = UNRESERVED_CHARACTERS + safe
-    return non_escaped, frozenset(non_escaped)
+    return re.compile(f"[^{re.escape(non_escaped)}]"), frozenset(non_escaped)
 
 
-_SAFE_CHARS_CACHE: dict[str, tuple[str, frozenset[str]]] = {
+_SAFE_CHARS_CACHE: dict[str, tuple[re.Pattern[str], frozenset[str]]] = {
     safe: _build_safe_entry(safe)
     for safe in (
         HOST_SAFE,
@@ -633,24 +870,17 @@ _SAFE_CHARS_CACHE: dict[str, tuple[str, frozenset[str]]] = {
         USERINFO_SAFE,
     )
 }
+_HOST_UNSAFE_SEARCH = _SAFE_CHARS_CACHE[HOST_SAFE][0].search
+_PATH_UNSAFE_SEARCH = _SAFE_CHARS_CACHE[PATH_SAFE][0].search
+_QUERY_UNSAFE_SEARCH = _SAFE_CHARS_CACHE[QUERY_SAFE][0].search
+_FRAG_UNSAFE_SEARCH = _SAFE_CHARS_CACHE[FRAG_SAFE][0].search
 
 
 def PERCENT(string: str) -> str:
     return "".join([f"%{byte:02X}" for byte in string.encode("utf-8")])
 
 
-def percent_encoded(string: str, safe: str) -> str:
-    """
-    Use percent-encoding to quote a string.
-    """
-    non_escaped_chars, non_escaped_set = _SAFE_CHARS_CACHE.get(
-        safe
-    ) or _build_safe_entry(safe)
-
-    # Fast path for strings that don't need escaping.
-    if not string.rstrip(non_escaped_chars):
-        return string
-
+def _escape_chars(string: str, non_escaped_set: frozenset[str]) -> str:
     return "".join(
         [
             char
@@ -659,6 +889,19 @@ def percent_encoded(string: str, safe: str) -> str:
             for char in string
         ]
     )
+
+
+def percent_encoded(string: str, safe: str) -> str:
+    """
+    Use percent-encoding to quote a string.
+    """
+    unsafe_re, non_escaped_set = _SAFE_CHARS_CACHE.get(safe) or _build_safe_entry(safe)
+
+    # Fast path for strings that don't need escaping.
+    if unsafe_re.search(string) is None:
+        return string
+
+    return _escape_chars(string, non_escaped_set)
 
 
 def quote(string: str, safe: str) -> str:
@@ -674,8 +917,12 @@ def quote(string: str, safe: str) -> str:
     """
     if not string:
         return ""
+
+    unsafe_re, non_escaped_set = _SAFE_CHARS_CACHE.get(safe) or _build_safe_entry(safe)
+    if unsafe_re.search(string) is None:
+        return string
     if "%" not in string:
-        return percent_encoded(string, safe=safe)
+        return _escape_chars(string, non_escaped_set)
 
     parts = []
     current_position = 0

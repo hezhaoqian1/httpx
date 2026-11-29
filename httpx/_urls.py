@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import typing
-from urllib.parse import parse_qs, unquote, urlencode
+from urllib.parse import parse_qs, quote_plus, unquote
 
 import idna
 
@@ -9,7 +9,9 @@ from ._exceptions import InvalidURL
 from ._types import QueryParamTypes
 from ._urlparse import (
     MAX_URL_LENGTH,
+    UNRESERVED_CHARACTERS,
     ParseResult,
+    _check_url_length,
     normalize_port,
     urlparse,
     validate_path,
@@ -17,6 +19,22 @@ from ._urlparse import (
 from ._utils import primitive_value_to_str
 
 __all__ = ["URL", "QueryParams"]
+
+_URL_ALLOWED_KWARGS: dict[str, type[typing.Any]] = {
+    "scheme": str,
+    "username": str,
+    "password": str,
+    "userinfo": bytes,
+    "host": str,
+    "port": int,
+    "netloc": bytes,
+    "path": str,
+    "query": bytes,
+    "raw_path": bytes,
+    "fragment": str,
+    "params": object,
+}
+_tuple_new = tuple.__new__
 
 
 def _remove_dot_segments(path: str) -> str:
@@ -124,34 +142,28 @@ class URL:
     """
 
     def __init__(self, url: URL | str = "", **kwargs: typing.Any) -> None:
-        if kwargs:
-            allowed = {
-                "scheme": str,
-                "username": str,
-                "password": str,
-                "userinfo": bytes,
-                "host": str,
-                "port": int,
-                "netloc": bytes,
-                "path": str,
-                "query": bytes,
-                "raw_path": bytes,
-                "fragment": str,
-                "params": object,
-            }
-
+        if not kwargs:
+            if isinstance(url, str):
+                self._uri_reference = urlparse(url)
+                return
+            if isinstance(url, URL):
+                self._uri_reference = url._uri_reference
+                return
+        else:
             # Perform type checking for all supported keyword arguments.
             for key, value in kwargs.items():
-                if key not in allowed:
+                expected_type = _URL_ALLOWED_KWARGS.get(key)
+                if expected_type is None:
                     message = f"{key!r} is an invalid keyword argument for URL()"
                     raise TypeError(message)
-                if value is not None and not isinstance(value, allowed[key]):
-                    expected = allowed[key].__name__
-                    seen = type(value).__name__
-                    message = f"Argument {key!r} must be {expected} but got {seen}"
-                    raise TypeError(message)
-                if isinstance(value, bytes):
-                    kwargs[key] = value.decode("ascii")
+                if value is not None:
+                    if not isinstance(value, expected_type):
+                        expected = expected_type.__name__
+                        seen = type(value).__name__
+                        message = f"Argument {key!r} must be {expected} but got {seen}"
+                        raise TypeError(message)
+                    if isinstance(value, bytes):
+                        kwargs[key] = value.decode("ascii")
 
             if "params" in kwargs:
                 # Replace any "params" keyword with the raw "query" instead.
@@ -160,22 +172,23 @@ class URL:
                 # than `kwargs["query"] = ""`, so that generated URLs do not
                 # include an empty trailing "?".
                 params = kwargs.pop("params")
-                query_params = QueryParams(params) if params else None
+                if type(params) is QueryParams:
+                    query_params: QueryParams | None = params if params else None
+                else:
+                    query_params = QueryParams(params) if params else None
                 kwargs["query"] = str(query_params) if query_params else None
 
-        if isinstance(url, str):
-            self._uri_reference = urlparse(url, **kwargs)
-        elif isinstance(url, URL):
-            self._uri_reference = (
-                url._uri_reference
-                if not kwargs
-                else url._uri_reference.copy_with(**kwargs)
-            )
-        else:
-            raise TypeError(
-                "Invalid type for url.  Expected str or httpx.URL,"
-                f" got {type(url)}: {url!r}"
-            )
+            if isinstance(url, str):
+                self._uri_reference = urlparse(url, **kwargs)
+                return
+            if isinstance(url, URL):
+                self._uri_reference = url._uri_reference.copy_with(**kwargs)
+                return
+
+        raise TypeError(
+            "Invalid type for url.  Expected str or httpx.URL,"
+            f" got {type(url)}: {url!r}"
+        )
 
     @property
     def scheme(self) -> str:
@@ -241,7 +254,7 @@ class URL:
         """
         host: str = self._uri_reference.host
 
-        if host.startswith("xn--") or ".xn--" in host:
+        if "xn--" in host and (host.startswith("xn--") or ".xn--" in host):
             try:
                 host = idna.decode(host)
             except idna.IDNAError:
@@ -394,6 +407,52 @@ class URL:
         )
         assert url == "https://jo%40email.com:a%20secret@www.example.com"
         """
+        if not kwargs:
+            result = URL.__new__(URL)
+            result._uri_reference = self._uri_reference
+            return result
+        if len(kwargs) == 1:
+            if "params" in kwargs:
+                params = kwargs["params"]
+                if type(params) is QueryParams:
+                    query_str: str | None = None
+                    if params._dict:
+                        query_str = str(params)
+                        if len(query_str) > MAX_URL_LENGTH:
+                            raise InvalidURL("URL component 'query' too long")
+                    ref = self._uri_reference
+                    result = URL.__new__(URL)
+                    result._uri_reference = _check_url_length(
+                        _tuple_new(
+                            ParseResult,
+                            (
+                                ref.scheme,
+                                ref.userinfo,
+                                ref.host,
+                                ref.port,
+                                ref.path,
+                                query_str,
+                                ref.fragment,
+                            ),
+                        )
+                    )
+                    return result
+            elif "raw_path" in kwargs:
+                raw_path = kwargs["raw_path"]
+                if raw_path is None:
+                    raw_path_str: str | None = None
+                elif isinstance(raw_path, bytes):
+                    raw_path_str = raw_path.decode("ascii")
+                else:
+                    raise TypeError(
+                        "Argument 'raw_path' must be bytes"
+                        f" but got {type(raw_path).__name__}"
+                    )
+                result = URL.__new__(URL)
+                result._uri_reference = self._uri_reference._copy_with_raw_path(
+                    raw_path_str
+                )
+                return result
         return URL(self, **kwargs)
 
     def copy_set_param(self, key: str, value: typing.Any = None) -> URL:
@@ -418,9 +477,16 @@ class URL:
         url = url.join("/new/path")
         assert url == "https://www.example.com/new/path"
         """
-        target = url if isinstance(url, URL) else URL(url)
+        if isinstance(url, str):
+            ref = urlparse(url)
+        elif isinstance(url, URL):
+            ref = url._uri_reference
+        else:
+            raise TypeError(
+                "Invalid type for url.  Expected str or httpx.URL,"
+                f" got {type(url)}: {url!r}"
+            )
         base_ref = self._uri_reference
-        ref = target._uri_reference
 
         # RFC 3986 Section 5.2.2 reference resolution directly on ParseResult
         # components to avoid string round-trip authority/scheme hijacks and
@@ -465,17 +531,20 @@ class URL:
         has_authority = bool(userinfo or host or port is not None)
         validate_path(path, has_scheme=bool(scheme), has_authority=has_authority)
 
-        parsed = ParseResult(
-            scheme=scheme,
-            userinfo=userinfo,
-            host=host,
-            port=port,
-            path=path,
-            query=query,
-            fragment=ref.fragment,
+        parsed = _check_url_length(
+            _tuple_new(
+                ParseResult,
+                (
+                    scheme,
+                    userinfo,
+                    host,
+                    port,
+                    path,
+                    query,
+                    ref.fragment,
+                ),
+            )
         )
-        if len(str(parsed)) > MAX_URL_LENGTH:
-            raise InvalidURL("URL too long")
 
         result = URL.__new__(URL)
         result._uri_reference = parsed
@@ -562,9 +631,14 @@ class QueryParams(typing.Mapping[str, str]):
 
         value = args[0] if args else kwargs
 
-        if value is None or isinstance(value, (str, bytes)):
-            value = value.decode("ascii") if isinstance(value, bytes) else value
-            self._dict = parse_qs(value, keep_blank_values=True)
+        if value is None:
+            self._dict: dict[str, list[str]] = {}
+        elif isinstance(value, (str, bytes)):
+            if not value:
+                self._dict = {}
+            else:
+                value_str = value.decode("ascii") if isinstance(value, bytes) else value
+                self._dict = parse_qs(value_str, keep_blank_values=True)
         elif isinstance(value, QueryParams):
             self._dict = {k: list(v) for k, v in value._dict.items()}
         else:
@@ -679,7 +753,7 @@ class QueryParams(typing.Mapping[str, str]):
         q = q.set("a", "456")
         assert q == httpx.QueryParams("a=456")
         """
-        q = QueryParams()
+        q = QueryParams.__new__(QueryParams)
         q._dict = dict(self._dict)
         q._dict[str(key)] = [primitive_value_to_str(value)]
         return q
@@ -694,9 +768,10 @@ class QueryParams(typing.Mapping[str, str]):
         q = q.add("a", "456")
         assert q == httpx.QueryParams("a=123&a=456")
         """
-        q = QueryParams()
+        q = QueryParams.__new__(QueryParams)
         q._dict = dict(self._dict)
-        q._dict[str(key)] = q.get_list(key) + [primitive_value_to_str(value)]
+        k = str(key)
+        q._dict[k] = [*self._dict.get(k, ()), primitive_value_to_str(value)]
         return q
 
     def remove(self, key: str) -> QueryParams:
@@ -709,7 +784,7 @@ class QueryParams(typing.Mapping[str, str]):
         q = q.remove("a")
         assert q == httpx.QueryParams("")
         """
-        q = QueryParams()
+        q = QueryParams.__new__(QueryParams)
         q._dict = dict(self._dict)
         q._dict.pop(str(key), None)
         return q
@@ -728,6 +803,10 @@ class QueryParams(typing.Mapping[str, str]):
         q = q.merge({"a": "456", "b": "789"})
         assert q == httpx.QueryParams("a=456&b=789")
         """
+        if type(params) is QueryParams:
+            q = QueryParams.__new__(QueryParams)
+            q._dict = {**self._dict, **params._dict}
+            return q
         q = QueryParams(params)
         q._dict = {**self._dict, **q._dict}
         return q
@@ -756,7 +835,13 @@ class QueryParams(typing.Mapping[str, str]):
         return sorted(self.multi_items()) == sorted(other.multi_items())
 
     def __str__(self) -> str:
-        return urlencode(self.multi_items())
+        parts: list[str] = []
+        for k, vals in self._dict.items():
+            ek = k if not k.rstrip(UNRESERVED_CHARACTERS) else quote_plus(k)
+            for v in vals:
+                ev = v if not v.rstrip(UNRESERVED_CHARACTERS) else quote_plus(v)
+                parts.append(f"{ek}={ev}")
+        return "&".join(parts)
 
     def __repr__(self) -> str:
         class_name = self.__class__.__name__

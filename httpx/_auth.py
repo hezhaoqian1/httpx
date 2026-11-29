@@ -7,6 +7,7 @@ import re
 import time
 import typing
 from base64 import b64encode
+from urllib.parse import quote_from_bytes
 
 import idna
 
@@ -34,11 +35,16 @@ _DEFAULT_PORTS = {"ftp": 21, "http": 80, "https": 443, "ws": 80, "wss": 443}
 _TOKEN_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
 _TOKEN68_RE = re.compile(r"[0-9A-Za-z\-._~+/]+=*")
 _QUOTED_PAIR_RE = re.compile(r"\\(.)", re.DOTALL)
+_RFC8187_ATTR_SAFE = b"!#$&+-.^_`|~"
 
 
 def _url_origin(url: URL) -> tuple[str, bytes, int | None]:
     port = url.port if url.port is not None else _DEFAULT_PORTS.get(url.scheme)
     return (url.scheme, canonical_host(url.raw_host), port)
+
+
+def _has_control_bytes(value: bytes) -> bool:
+    return any(byte < 0x20 or byte == 0x7F for byte in value)
 
 
 def _has_invalid_header_bytes(value: bytes) -> bool:
@@ -71,25 +77,30 @@ def _parse_quoted_string(text: str, pos: int) -> tuple[str, int]:
     raise ValueError("Unterminated quoted string")
 
 
-def _extract_digest_params(header: str) -> dict[str, str] | None:
+def _extract_digest_challenges(header: str) -> list[dict[str, str]]:
     """
-    Extract the first Digest challenge's lowercased auth-params from a
-    WWW-Authenticate header value, or return None if no Digest challenge
-    is present. Raises ValueError if a Digest challenge is malformed.
+    Extract all Digest challenges' lowercased auth-params from a
+    WWW-Authenticate header value in server preference order.
+    Raises ValueError if a Digest challenge is malformed.
     """
+    challenges: list[dict[str, str]] = []
     n = len(header)
     pos = 0
     while pos < n:
         while pos < n and header[pos] in (" ", "\t", ","):
             pos += 1
+        if pos >= n:
+            break
         scheme_match = _TOKEN_RE.match(header, pos)
         if scheme_match is None:
-            return None
+            break
         scheme = scheme_match.group(0).lower()
         pos = _skip_ws(header, scheme_match.end())
 
         if scheme == "digest":
-            return _parse_digest_params(header, pos)
+            params, pos = _parse_digest_params(header, pos)
+            challenges.append(params)
+            continue
 
         # Skip non-Digest challenge until a comma that begins a new challenge.
         while pos < n:
@@ -98,7 +109,7 @@ def _extract_digest_params(header: str) -> dict[str, str] | None:
                 try:
                     _, pos = _parse_quoted_string(header, pos)
                 except ValueError:
-                    return None
+                    return challenges
             elif ch == ",":
                 next_pos = _skip_ws(header, pos + 1)
                 tok = _TOKEN_RE.match(header, next_pos)
@@ -111,14 +122,14 @@ def _extract_digest_params(header: str) -> dict[str, str] | None:
             else:
                 pos += 1
 
-    return None
+    return challenges
 
 
-def _parse_digest_params(header: str, pos: int) -> dict[str, str]:
+def _parse_digest_params(header: str, pos: int) -> tuple[dict[str, str], int]:
     """
     Parse RFC 9110/7616 Digest auth-params starting at `pos`.
-    Stops cleanly if a subsequent challenge starts after a comma.
-    Raises ValueError on malformed syntax.
+    Stops cleanly if a subsequent challenge starts after a comma, returning
+    `(params, next_pos)`. Raises ValueError on malformed syntax.
     """
     n = len(header)
     params: dict[str, str] = {}
@@ -169,7 +180,7 @@ def _parse_digest_params(header: str, pos: int) -> dict[str, str]:
                 raise ValueError("Expected ',' between Digest auth parameters")
             pos += 1
 
-    return params
+    return params, pos
 
 
 def _cookie_path_matches(request_path: str, cookie_path: str) -> bool:
@@ -521,36 +532,45 @@ class DigestAuth(Auth):
             target_request = response._request
             target_origin = response_origin
 
-        header_dict: dict[str, str] | None = None
+        challenges: list[dict[str, str]] = []
         for auth_header in response.headers.get_list("www-authenticate"):
             try:
-                header_dict = _extract_digest_params(auth_header)
+                challenges.extend(_extract_digest_challenges(auth_header))
             except ValueError as exc:
                 raise ProtocolError(
                     "Malformed Digest WWW-Authenticate header", request=target_request
                 ) from exc
-            if header_dict is not None:
-                break
-        else:
+        if not challenges:
             # If the response does not include a 'WWW-Authenticate: Digest ...'
             # header, then we don't need to build an authenticated request.
             return
 
-        challenge = self._parse_challenge(target_request, header_dict)
-        authorization = self._build_auth_header(
-            target_request, challenge, nonce_count=1
-        )
+        errors: list[ProtocolError | NotImplementedError] = []
+        for header_dict in challenges:
+            try:
+                challenge = self._parse_challenge(target_request, header_dict)
+                authorization, cnonce = self._build_auth_header_with_cnonce(
+                    target_request, challenge, nonce_count=1
+                )
+            except (ProtocolError, NotImplementedError) as exc:
+                errors.append(exc)
+            else:
+                # Assign header and commit challenge state only after parsing,
+                # validation, and Authorization header construction all succeed.
+                target_request.headers["Authorization"] = authorization
+                self._last_challenge = challenge._replace(session_cnonce=cnonce)
+                self._last_challenge_origin = target_origin
+                self._nonce_count = 2
 
-        # Assign header and commit challenge state only after parsing,
-        # validation, and Authorization header construction all succeed.
-        target_request.headers["Authorization"] = authorization
-        self._last_challenge = challenge
-        self._last_challenge_origin = target_origin
-        self._nonce_count = 2
+                if (
+                    "set-cookie" in response.headers
+                    or "set-cookie2" in response.headers
+                ):
+                    _merge_response_cookies(target_request, response)
+                yield target_request
+                return
 
-        if "set-cookie" in response.headers or "set-cookie2" in response.headers:
-            _merge_response_cookies(target_request, response)
-        yield target_request
+        raise errors[0]
 
     def _parse_challenge(
         self, request: Request, header_dict: dict[str, str]
@@ -565,6 +585,9 @@ class DigestAuth(Auth):
             algorithm = header_dict.get("algorithm", "MD5")
             opaque = header_dict["opaque"].encode() if "opaque" in header_dict else None
             qop = header_dict["qop"].encode() if "qop" in header_dict else None
+            charset = (
+                header_dict["charset"].lower() if "charset" in header_dict else None
+            )
         except KeyError as exc:
             message = "Malformed Digest WWW-Authenticate header"
             raise ProtocolError(message, request=request) from exc
@@ -574,28 +597,54 @@ class DigestAuth(Auth):
             raise ProtocolError(message, request=request)
 
         return _DigestAuthChallenge(
-            realm=realm, nonce=nonce, algorithm=algorithm, opaque=opaque, qop=qop
+            realm=realm,
+            nonce=nonce,
+            algorithm=algorithm,
+            opaque=opaque,
+            qop=qop,
+            charset=charset,
         )
 
     def _build_auth_header(
         self, request: Request, challenge: _DigestAuthChallenge, nonce_count: int
     ) -> str:
+        authorization, _ = self._build_auth_header_with_cnonce(
+            request, challenge, nonce_count
+        )
+        return authorization
+
+    def _build_auth_header_with_cnonce(
+        self, request: Request, challenge: _DigestAuthChallenge, nonce_count: int
+    ) -> tuple[str, bytes]:
         hash_func = self._ALGORITHM_TO_HASH_FUNCTION[challenge.algorithm.upper()]
 
         def digest(data: bytes) -> bytes:
             return hash_func(data).hexdigest().encode()
 
         path = request.url.raw_path
+        use_username_star = False
+        if _has_invalid_header_bytes(self._username):
+            if challenge.charset == "utf-8" and not _has_control_bytes(self._username):
+                try:
+                    self._username.decode("utf-8")
+                except UnicodeDecodeError as exc:
+                    raise ProtocolError(
+                        "Invalid character in Digest auth field", request=request
+                    ) from exc
+                use_username_star = True
+            else:
+                raise ProtocolError(
+                    "Invalid character in Digest auth field", request=request
+                )
+
         if any(
             _has_invalid_header_bytes(field)
             for field in (
-                self._username,
                 challenge.realm,
                 challenge.nonce,
                 path,
                 challenge.algorithm.encode(),
                 challenge.opaque or b"",
-                challenge.qop or b"",
             )
         ):
             raise ProtocolError(
@@ -610,10 +659,14 @@ class DigestAuth(Auth):
 
         nc_value = b"%08x" % nonce_count
         cnonce = self._get_client_nonce(nonce_count, challenge.nonce)
+        is_sess = challenge.algorithm.lower().endswith("-sess")
 
         HA1 = digest(A1)
-        if challenge.algorithm.lower().endswith("-sess"):
-            HA1 = digest(b":".join((HA1, challenge.nonce, cnonce)))
+        ha1_cnonce = cnonce
+        if is_sess:
+            if challenge.session_cnonce is not None:
+                ha1_cnonce = challenge.session_cnonce
+            HA1 = digest(b":".join((HA1, challenge.nonce, ha1_cnonce)))
 
         qop = self._resolve_qop(challenge.qop, request=request)
         if qop is None:
@@ -623,22 +676,29 @@ class DigestAuth(Auth):
             # Following RFC 2617/7616
             digest_data = [HA1, challenge.nonce, nc_value, cnonce, qop, HA2]
 
-        format_args = {
-            "username": self._username,
-            "realm": challenge.realm,
-            "nonce": challenge.nonce,
-            "uri": path,
-            "response": digest(b":".join(digest_data)),
-            "algorithm": challenge.algorithm.encode(),
-        }
-        if challenge.opaque:
+        format_args: dict[str, bytes] = {}
+        if use_username_star:
+            encoded_user = quote_from_bytes(
+                self._username, safe=_RFC8187_ATTR_SAFE
+            ).encode("ascii")
+            format_args["username*"] = b"UTF-8''" + encoded_user
+        else:
+            format_args["username"] = self._username
+        format_args["realm"] = challenge.realm
+        format_args["nonce"] = challenge.nonce
+        format_args["uri"] = path
+        format_args["response"] = digest(b":".join(digest_data))
+        format_args["algorithm"] = challenge.algorithm.encode()
+        if challenge.opaque is not None:
             format_args["opaque"] = challenge.opaque
         if qop:
             format_args["qop"] = b"auth"
             format_args["nc"] = nc_value
             format_args["cnonce"] = cnonce
+        elif is_sess:
+            format_args["cnonce"] = ha1_cnonce
 
-        return "Digest " + self._get_header_value(format_args)
+        return "Digest " + self._get_header_value(format_args), cnonce
 
     def _get_client_nonce(self, nonce_count: int, nonce: bytes) -> bytes:
         s = str(nonce_count).encode()
@@ -649,7 +709,7 @@ class DigestAuth(Auth):
         return hashlib.sha1(s).hexdigest()[:16].encode()
 
     def _get_header_value(self, header_fields: dict[str, bytes]) -> str:
-        NON_QUOTED_FIELDS = ("algorithm", "qop", "nc")
+        NON_QUOTED_FIELDS = ("algorithm", "qop", "nc", "username*")
         QUOTED_TEMPLATE = '{}="{}"'
         NON_QUOTED_TEMPLATE = "{}={}"
 
@@ -669,7 +729,11 @@ class DigestAuth(Auth):
     def _resolve_qop(self, qop: bytes | None, request: Request) -> bytes | None:
         if qop is None:
             return None
-        qops = [item.strip().lower() for item in qop.split(b",")]
+        if any((byte < 0x20 and byte != 0x09) or byte >= 0x7F for byte in qop):
+            raise ProtocolError(
+                "Invalid character in Digest auth field", request=request
+            )
+        qops = [item.strip(b" \t").lower() for item in qop.split(b",")]
         if b"auth" in qops:
             return b"auth"
 
@@ -686,3 +750,5 @@ class _DigestAuthChallenge(typing.NamedTuple):
     algorithm: str
     opaque: bytes | None
     qop: bytes | None
+    charset: str | None = None
+    session_cnonce: bytes | None = None

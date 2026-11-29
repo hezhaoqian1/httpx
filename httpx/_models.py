@@ -580,7 +580,10 @@ class Headers(typing.MutableMapping[str, str]):
         if key.isascii() and ascii_compat:
             normalized_key = key.encode("ascii").lower()
         else:
-            normalized_key = key.lower().encode(self.encoding)
+            try:
+                normalized_key = key.lower().encode(self.encoding)
+            except UnicodeEncodeError:
+                return default
 
         first_value: bytes | None = None
         items: list[bytes] | None = None
@@ -615,7 +618,10 @@ class Headers(typing.MutableMapping[str, str]):
         ):
             get_header_key = key.lower().encode("ascii")
         else:
-            get_header_key = key.lower().encode(self.encoding)
+            try:
+                get_header_key = key.lower().encode(self.encoding)
+            except UnicodeEncodeError:
+                return []
 
         raw_values = [
             item_value
@@ -724,7 +730,10 @@ class Headers(typing.MutableMapping[str, str]):
         if key.isascii() and ascii_compat:
             normalized_key = key.lower().encode("ascii")
         else:
-            normalized_key = key.lower().encode(self.encoding)
+            try:
+                normalized_key = key.lower().encode(self.encoding)
+            except UnicodeEncodeError:
+                raise KeyError(key) from None
 
         first_value: bytes | None = None
         items: list[bytes] | None = None
@@ -819,7 +828,10 @@ class Headers(typing.MutableMapping[str, str]):
         ):
             del_key = key.lower().encode("ascii")
         else:
-            del_key = key.lower().encode(self.encoding)
+            try:
+                del_key = key.lower().encode(self.encoding)
+            except UnicodeEncodeError:
+                raise KeyError(key) from None
 
         pop_indexes = [
             idx

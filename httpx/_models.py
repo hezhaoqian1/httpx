@@ -6,6 +6,7 @@ import datetime
 import email.message
 import ipaddress
 import json as jsonlib
+import re
 import threading
 import typing
 import urllib.parse
@@ -63,6 +64,25 @@ __all__ = ["Cookies", "Headers", "Request", "Response"]
 
 SENSITIVE_HEADERS = {"authorization", "proxy-authorization"}
 _ASCII_COMPATIBLE_ENCODINGS = frozenset({"ascii", "utf-8", "iso-8859-1", "latin-1"})
+_FAST_TEXT_ENCODINGS = frozenset(
+    {
+        "utf-8",
+        "utf8",
+        "utf_8",
+        "ascii",
+        "us-ascii",
+        "iso-8859-1",
+        "iso8859-1",
+        "latin-1",
+        "latin1",
+    }
+)
+_SIMPLE_CONTENT_TYPE_CHARSET_RE = re.compile(
+    r"^[A-Za-z0-9!#$%&*+\-.^_`|~]+/[A-Za-z0-9!#$%&*+\-.^_`|~]+"
+    r"[ \t]*;[ \t]*[Cc][Hh][Aa][Rr][Ss][Ee][Tt][ \t]*=[ \t]*"
+    r"(?:([A-Za-z0-9._+\-:]+)|([\"'])([ \t]*[A-Za-z0-9._+\-:]+[ \t]*)\2)"
+    r"[ \t]*\Z"
+)
 _RESPONSE_FAST_INIT_BLOCKED_ATTRS = frozenset(
     {
         "read",
@@ -189,6 +209,18 @@ def _normalize_header_value(value: str | bytes, encoding: str | None = None) -> 
 
 
 def _parse_content_type_charset(content_type: str) -> str | None:
+    if "=" not in content_type:
+        return None
+    match = _SIMPLE_CONTENT_TYPE_CHARSET_RE.match(content_type)
+    if match is not None:
+        unquoted: str | None = match.group(1)
+        if unquoted is not None:
+            return unquoted.lower()
+        quoted: str = match.group(3)
+        return quoted.strip(" \t").lower()
+    if "charset" not in content_type.lower():
+        return None
+
     # We used to use `cgi.parse_header()` here, but `cgi` became a dead battery.
     # See: https://peps.python.org/pep-0594/#cgi
     msg = email.message.Message()
@@ -1150,8 +1182,15 @@ class Response:
             if not content:
                 self._text = ""
             else:
-                decoder = TextDecoder(encoding=self.encoding or "utf-8")
-                self._text = "".join([decoder.decode(self.content), decoder.flush()])
+                encoding = self.encoding or "utf-8"
+                if (
+                    encoding in _FAST_TEXT_ENCODINGS
+                    or encoding.lower() in _FAST_TEXT_ENCODINGS
+                ):
+                    self._text = content.decode(encoding, errors="replace")
+                else:
+                    decoder = TextDecoder(encoding=encoding)
+                    self._text = "".join([decoder.decode(content), decoder.flush()])
         return self._text
 
     @property
@@ -1168,13 +1207,22 @@ class Response:
         """
         if not hasattr(self, "_encoding"):
             encoding = self.charset_encoding
-            if encoding is None or not _is_known_encoding(encoding):
+            if encoding is None or (
+                encoding not in _FAST_TEXT_ENCODINGS
+                and not _is_known_encoding(encoding)
+            ):
                 if isinstance(self.default_encoding, str):
                     encoding = self.default_encoding
                 elif hasattr(self, "_content"):
                     detected = self.default_encoding(self._content)
                     encoding = (
-                        detected if detected and _is_known_encoding(detected) else None
+                        detected
+                        if detected
+                        and (
+                            detected in _FAST_TEXT_ENCODINGS
+                            or _is_known_encoding(detected)
+                        )
+                        else None
                     )
                 else:
                     return "utf-8"
@@ -1200,7 +1248,25 @@ class Response:
         """
         Return the encoding, as specified by the Content-Type header.
         """
-        for content_type in self.headers.get_list("content-type"):
+        headers = self.headers
+        if type(headers) is Headers and (
+            not headers._explicit_encoding
+            or headers._encoding in _ASCII_COMPATIBLE_ENCODINGS
+        ):
+            for _, header_key, header_value in headers._list:
+                if header_key == b"content-type":
+                    if header_value.isascii():
+                        if b"=" not in header_value:
+                            continue
+                        content_type = header_value.decode("ascii")
+                    else:
+                        content_type = header_value.decode(headers.encoding)
+                    charset = _parse_content_type_charset(content_type)
+                    if charset is not None:
+                        return charset
+            return None
+
+        for content_type in headers.get_list("content-type"):
             charset = _parse_content_type_charset(content_type)
             if charset is not None:
                 return charset
@@ -1570,7 +1636,7 @@ class Response:
         if hasattr(self, "_text") and content:
             return self._text
         encoding = self.encoding or "utf-8"
-        if encoding in _ASCII_COMPATIBLE_ENCODINGS:
+        if encoding in _FAST_TEXT_ENCODINGS or encoding.lower() in _FAST_TEXT_ENCODINGS:
             return content.decode(encoding, errors="replace") if content else ""
         decoder = TextDecoder(encoding=encoding)
         if not content:

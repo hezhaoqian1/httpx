@@ -820,11 +820,11 @@ def validate_path(path: str, has_scheme: bool, has_authority: bool) -> None:
 
 def normalize_path(path: str) -> str:
     """
-    Drop "." and ".." segments from a URL path.
+    Drop "." and ".." segments from a URL path per RFC 3986 Section 5.2.4.
 
     For example:
 
-        normalize_path("/path/./to/somewhere/..") == "/path/to"
+        normalize_path("/path/./to/somewhere/..") == "/path/to/"
     """
     # Fast return when no '.' characters in the path.
     if "." not in path:
@@ -838,15 +838,39 @@ def normalize_path(path: str) -> str:
 
     # https://datatracker.ietf.org/doc/html/rfc3986#section-5.2.4
     output: list[str] = []
-    for component in components:
-        if component == ".":
-            pass
-        elif component == "..":
-            if output and output != [""]:
+    i = 0
+    n = len(path)
+    while i < n:
+        if path.startswith("../", i):
+            i += 3
+        elif path.startswith("./", i):
+            i += 2
+        elif path.startswith("/./", i):
+            i += 2
+        elif i + 2 == n and path.startswith("/.", i):
+            output.append("/")
+            break
+        elif path.startswith("/../", i):
+            i += 3
+            if output:
                 output.pop()
+        elif i + 3 == n and path.startswith("/..", i):
+            if output:
+                output.pop()
+            output.append("/")
+            break
+        elif (i + 1 == n and path[i] == ".") or (
+            i + 2 == n and path.startswith("..", i)
+        ):
+            break
         else:
-            output.append(component)
-    return "/".join(output)
+            next_slash = path.find("/", i + 1)
+            if next_slash == -1:
+                output.append(path[i:])
+                break
+            output.append(path[i:next_slash])
+            i = next_slash
+    return "".join(output)
 
 
 _ASCII_PERCENT = {chr(i): f"%{i:02X}" for i in range(128)}

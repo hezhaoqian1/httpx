@@ -189,6 +189,36 @@ def _is_known_encoding(encoding: str) -> bool:
     return codec_info.incrementaldecoder is not None
 
 
+def _mask_malformed_location_credentials(raw_location: str) -> str:
+    stripped = raw_location.lstrip()
+    lead_len = len(raw_location) - len(stripped)
+    if stripped.startswith("//"):
+        auth_start = lead_len + 2
+    else:
+        sep_idx = stripped.find("://")
+        if sep_idx <= 0 or any(ch in "/?#" for ch in stripped[:sep_idx]):
+            return raw_location
+        auth_start = lead_len + sep_idx + 3
+
+    auth_end = len(raw_location)
+    for delim in ("/", "?", "#"):
+        idx = raw_location.find(delim, auth_start)
+        if idx != -1 and idx < auth_end:
+            auth_end = idx
+
+    authority = raw_location[auth_start:auth_end]
+    userinfo, at_sep, hostport = authority.rpartition("@")
+    if not at_sep or ":" not in userinfo:
+        return raw_location
+
+    username, _, _ = userinfo.partition(":")
+    return (
+        f"{raw_location[:auth_start]}"
+        f"{username}:[secure]@{hostport}"
+        f"{raw_location[auth_end:]}"
+    )
+
+
 def _normalize_header_key(key: str | bytes, encoding: str | None = None) -> bytes:
     """
     Coerce str/bytes into a strictly byte-wise HTTP header key.
@@ -1594,7 +1624,7 @@ class Response:
                 try:
                     parsed_location = URL(raw_location.strip())
                 except InvalidURL:
-                    pass
+                    masked_location = _mask_malformed_location_credentials(raw_location)
                 else:
                     if ":" in parsed_location._uri_reference.userinfo:
                         masked_location = parsed_location._masked_str()

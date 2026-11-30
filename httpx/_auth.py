@@ -558,6 +558,13 @@ class DigestAuth(Auth):
                 return
             target_request = response._request
             target_origin = response_origin
+        if any(
+            hist._request is None or _url_origin(hist._request.url) != request_origin
+            for hist in response.history
+        ):
+            # Never answer or cache Digest challenges if any intermediate
+            # redirect hop crossed origins or lacks an attributable request.
+            return
 
         challenges: list[dict[str, str]] = []
         for auth_header in response.headers.get_list("www-authenticate"):

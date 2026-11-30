@@ -17,6 +17,7 @@ if typing.TYPE_CHECKING:  # pragma: no cover
 
 _DEFAULT_PORTS = {"ftp": 21, "http": 80, "https": 443, "ws": 80, "wss": 443}
 _IPV4_MAPPED_IPV6_NETWORK = ipaddress.IPv6Network("::ffff:0:0/96")
+_MAX_STREAM_WRAPPER_DEPTH = 32
 
 
 def primitive_value_to_str(value: PrimitiveData) -> str:
@@ -136,26 +137,31 @@ def _is_seekable_filelike(stream: typing.Any) -> bool:
     is safe to probe via `tell()`/`seek()` without exhausting non-seekable I/O
     such as pipes, sockets, or `gzip.GzipFile` over a non-seekable source.
     """
-    seen: set[int] = set()
+    seen: dict[int, typing.Any] = {}
     cur: typing.Any = stream
     prev_regular_fd: int | None = None
     while cur is not None and id(cur) not in seen:
-        seen.add(id(cur))
+        if len(seen) >= _MAX_STREAM_WRAPPER_DEPTH:
+            return False
+        seen[id(cur)] = cur
         if type(cur) is io.BytesIO:
             return True
         is_regular_fd = False
-        try:
-            fd = cur.fileno()
-            if prev_regular_fd is not None and fd == prev_regular_fd:
-                is_regular_fd = True
-            else:
-                st = os.fstat(fd)
-                if not stat.S_ISREG(st.st_mode):
-                    return False
-                is_regular_fd = True
-                prev_regular_fd = fd
-        except (AttributeError, OSError):
-            pass
+        fileno_fn = getattr(cur, "fileno", None)
+        if callable(fileno_fn):
+            try:
+                fd = fileno_fn()
+                if isinstance(fd, int) and not isinstance(fd, bool):
+                    if prev_regular_fd is not None and fd == prev_regular_fd:
+                        is_regular_fd = True
+                    else:
+                        st = os.fstat(fd)
+                        if not stat.S_ISREG(st.st_mode):
+                            return False
+                        is_regular_fd = True
+                        prev_regular_fd = fd
+            except (AttributeError, OSError):
+                pass
         seekable_fn = getattr(cur, "seekable", None)
         if callable(seekable_fn):
             try:
@@ -207,12 +213,16 @@ def peek_filelike_length(stream: typing.Any, *, from_start: bool = False) -> int
 
     try:
         # Go to end of stream to figure out its length, then restore position.
-        offset: int = stream.tell()
+        offset = stream.tell()
+        if not isinstance(offset, int) or isinstance(offset, bool):
+            return None
         stream.seek(0, os.SEEK_END)
-        length: int = stream.tell()
+        length = stream.tell()
         stream.seek(offset)
     except (AttributeError, OSError):
         # Not seekable? Sorry, we're doomed...
+        return None
+    if not isinstance(length, int) or isinstance(length, bool):
         return None
     return length if from_start else max(length - offset, 0)
 

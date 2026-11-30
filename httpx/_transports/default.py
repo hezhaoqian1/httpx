@@ -46,7 +46,15 @@ else:
     _SyncStreamBase = object
     _SyncBackendBase = object
 
-from .._config import DEFAULT_LIMITS, Limits, Proxy, create_ssl_context
+from .._config import (
+    _HTTP_TOKEN_BYTES,
+    _VALID_HEADER_VALUE_BYTES,
+    DEFAULT_LIMITS,
+    Limits,
+    Proxy,
+    _validate_proxy_headers,
+    create_ssl_context,
+)
 from .._content import (
     AsyncIteratorByteStream,
     ByteStream,
@@ -233,13 +241,7 @@ _HTTP_TOKEN_STR_MATCH = re.compile(
     r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+\Z",
     re.ASCII,
 ).match
-_HTTP_TOKEN_BYTES = (
-    b"!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
-)
 _HTTP_TARGET_BYTES = bytes(range(0x21, 0x7F))
-_VALID_HEADER_VALUE_BYTES = bytes(
-    b for b in range(256) if not (0x00 <= b <= 0x08 or 0x0A <= b <= 0x1F or b == 0x7F)
-)
 _VALID_HOST_BYTES = bytes(
     b
     for b in range(256)
@@ -585,6 +587,7 @@ class HTTPTransport(BaseTransport):
                 if proxy.url.scheme == "https" and proxy.ssl_context is None
                 else proxy.ssl_context
             )
+            proxy_headers = _validate_proxy_headers(proxy.headers.raw)
             proxy_auth = (
                 None if "proxy-authorization" in proxy.headers else proxy.raw_auth
             )
@@ -596,7 +599,7 @@ class HTTPTransport(BaseTransport):
                     target=proxy.url.raw_path,
                 ),
                 proxy_auth=proxy_auth,
-                proxy_headers=proxy.headers.raw,
+                proxy_headers=proxy_headers,
                 ssl_context=ssl_context,
                 proxy_ssl_context=proxy_ssl_context,
                 max_connections=limits.max_connections,
@@ -812,6 +815,7 @@ class AsyncHTTPTransport(AsyncBaseTransport):
                 and getattr(network_backend, "_is_httpx_asyncio_backend", False)
                 else network_backend
             )
+            proxy_headers = _validate_proxy_headers(proxy.headers.raw)
             proxy_auth = (
                 None if "proxy-authorization" in proxy.headers else proxy.raw_auth
             )
@@ -823,7 +827,7 @@ class AsyncHTTPTransport(AsyncBaseTransport):
                     target=proxy.url.raw_path,
                 ),
                 proxy_auth=proxy_auth,
-                proxy_headers=proxy.headers.raw,
+                proxy_headers=proxy_headers,
                 proxy_ssl_context=proxy_ssl_context,
                 ssl_context=ssl_context,
                 max_connections=limits.max_connections,

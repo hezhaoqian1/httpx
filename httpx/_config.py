@@ -266,6 +266,36 @@ class Limits:
         )
 
 
+_HTTP_TOKEN_BYTES = (
+    b"!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+)
+_VALID_HEADER_VALUE_BYTES = bytes(
+    b for b in range(256) if not (0x00 <= b <= 0x08 or 0x0A <= b <= 0x1F or b == 0x7F)
+)
+_FORBIDDEN_PROXY_HEADER_NAMES = frozenset(
+    (b"host", b"content-length", b"transfer-encoding")
+)
+
+
+def _validate_proxy_headers(
+    raw_headers: list[tuple[bytes, bytes]],
+) -> list[tuple[bytes, bytes]]:
+    for name, value in raw_headers:
+        if not name or name.translate(None, _HTTP_TOKEN_BYTES):
+            raise ValueError(f"Invalid proxy header name: {name!r}.")
+        if name.lower() in _FORBIDDEN_PROXY_HEADER_NAMES:
+            raise ValueError(f"Proxy header {name.decode('ascii')!r} is not allowed.")
+        if value and (
+            value[0] <= 0x20
+            or value[-1] <= 0x20
+            or value.translate(None, _VALID_HEADER_VALUE_BYTES)
+        ):
+            raise ValueError(
+                f"Invalid proxy header value for {name.decode('ascii')!r}."
+            )
+    return list(raw_headers)
+
+
 class Proxy:
     def __init__(
         self,
@@ -301,6 +331,9 @@ class Proxy:
                     "Proxy 'ssl_context' is only supported for 'https' proxies, "
                     f"not '{url.scheme}'."
                 )
+
+        if url.scheme in ("http", "https"):
+            _validate_proxy_headers(headers.raw)
 
         has_proxy_auth_header = (
             url.scheme in ("http", "https") and "proxy-authorization" in headers

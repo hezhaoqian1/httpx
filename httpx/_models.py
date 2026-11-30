@@ -2489,6 +2489,15 @@ def _cookie_path_matches(request_path: str, cookie_path: str) -> bool:
     return cookie_path.endswith("/") or request_path[len(cookie_path)] == "/"
 
 
+def _cookie_default_path(request_path: str) -> str:
+    if not request_path or not request_path.startswith("/"):
+        return "/"
+    last_slash = request_path.rfind("/")
+    if last_slash <= 0:
+        return "/"
+    return request_path[:last_slash]
+
+
 class _StrictCookiePolicy(DefaultCookiePolicy):
     """
     Hardened cookie policy enforcing host-only isolation, exact IP literal
@@ -2578,7 +2587,8 @@ class _StrictCookieJar(CookieJar):
         tup: tuple[str, str | None, dict[str, typing.Any], dict[str, typing.Any]],
         request: urllib.request.Request,
     ) -> Cookie | None:
-        name, _, standard, _ = tup
+        name, value, standard, rest = tup
+        lower_name = name.lower()
         expires = standard.get("expires")
         now: int = self.__dict__["_now"]
         if isinstance(expires, (int, float)) and expires <= now:
@@ -2587,7 +2597,6 @@ class _StrictCookieJar(CookieJar):
             if is_secure_attr and not is_https:
                 return None
             domain_attr: str | None = standard.get("domain")
-            lower_name = name.lower()
             if lower_name.startswith("__secure-"):
                 if not (is_https and is_secure_attr):
                     return None
@@ -2603,6 +2612,21 @@ class _StrictCookieJar(CookieJar):
                 _raw_request_cookie_host(request), domain_attr
             ):
                 return None
+
+        path_attr: str | None = standard.get("path")
+        if path_attr is not None and not path_attr.startswith("/"):
+            if lower_name.startswith("__host-"):
+                return None
+            req_path = urllib.parse.urlsplit(request.get_full_url()).path
+            standard = dict(standard)
+            standard["path"] = _cookie_default_path(req_path)
+            cookie = _STDLIB_COOKIE_FROM_TUPLE(
+                self, (name, value, standard, rest), request
+            )
+            if cookie is not None:
+                cookie.path_specified = False
+            return cookie
+
         return _STDLIB_COOKIE_FROM_TUPLE(self, tup, request)
 
     def extract_cookies(

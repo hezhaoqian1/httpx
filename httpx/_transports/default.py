@@ -226,14 +226,44 @@ _ASCII_SNI_HOSTNAME_MATCH = re.compile(
     r"[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63})*\.?\Z",
     re.ASCII,
 ).match
+_COMMON_HTTP_METHODS = frozenset(
+    ("GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS")
+)
 _HTTP_TOKEN_STR_MATCH = re.compile(
     r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+\Z",
     re.ASCII,
 ).match
-_HTTP_TOKEN_BYTES_MATCH = re.compile(rb"[!#$%&'*+\-.^_`|~0-9A-Za-z]+\Z").match
-_HTTP_TARGET_BYTES_MATCH = re.compile(rb"[\x21-\x7e]+\Z").match
-_INVALID_HEADER_VALUE_BYTES_SEARCH = re.compile(rb"[\x00-\x08\x0a-\x1f\x7f]").search
-_INVALID_HOST_BYTES_SEARCH = re.compile(rb"[ \t@/?#\\]").search
+_HTTP_TOKEN_BYTES = (
+    b"!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+)
+_HTTP_TARGET_BYTES = bytes(range(0x21, 0x7F))
+_VALID_HEADER_VALUE_BYTES = bytes(
+    b for b in range(256) if not (0x00 <= b <= 0x08 or 0x0A <= b <= 0x1F or b == 0x7F)
+)
+_VALID_HOST_BYTES = bytes(
+    b
+    for b in range(256)
+    if b not in b" \t@/?#\\"
+    and not (0x00 <= b <= 0x08 or 0x0A <= b <= 0x1F or b == 0x7F)
+)
+_SAFE_NON_FRAMING_HEADER_NAMES = frozenset(
+    (
+        b"Accept",
+        b"Accept-Encoding",
+        b"Connection",
+        b"User-Agent",
+        b"Authorization",
+        b"Content-Type",
+        b"Cookie",
+        b"accept",
+        b"accept-encoding",
+        b"connection",
+        b"user-agent",
+        b"authorization",
+        b"content-type",
+        b"cookie",
+    )
+)
 
 
 def _validate_outbound_http_request(
@@ -241,7 +271,7 @@ def _validate_outbound_http_request(
     target: typing.Any,
     raw_headers: list[tuple[bytes, bytes]],
 ) -> None:
-    if _HTTP_TOKEN_STR_MATCH(method) is None:
+    if method not in _COMMON_HTTP_METHODS and _HTTP_TOKEN_STR_MATCH(method) is None:
         raise LocalProtocolError(f"Invalid HTTP method: {method!r}")
     if isinstance(target, bytes):
         target_bytes = target
@@ -254,39 +284,75 @@ def _validate_outbound_http_request(
             ) from exc
     else:
         raise LocalProtocolError(f"Invalid HTTP request target: {target!r}")
-    if _HTTP_TARGET_BYTES_MATCH(target_bytes) is None:
+    if not target_bytes or target_bytes.translate(None, _HTTP_TARGET_BYTES):
         raise LocalProtocolError(f"Invalid HTTP request target: {target!r}")
 
     host_count = 0
     content_length: bytes | None = None
     has_transfer_encoding = False
-    token_match = _HTTP_TOKEN_BYTES_MATCH
-    bad_val_search = _INVALID_HEADER_VALUE_BYTES_SEARCH
-    bad_host_search = _INVALID_HOST_BYTES_SEARCH
+    values: list[bytes] = []
+    extra_names: list[bytes] = []
+    append_value = values.append
+    append_name = extra_names.append
+    safe_names = _SAFE_NON_FRAMING_HEADER_NAMES
+    valid_host_bytes = _VALID_HOST_BYTES
     for name, value in raw_headers:
-        if token_match(name) is None:
-            raise LocalProtocolError(f"Invalid HTTP header name: {name!r}")
-        if (
-            value and (value[0] in (0x20, 0x09) or value[-1] in (0x20, 0x09))
-        ) or bad_val_search(value) is not None:
-            raise LocalProtocolError(
-                f"Invalid HTTP header value for {name!r}: {value!r}"
-            )
-        lower_name = name.lower()
-        if lower_name == b"host":
+        if name in safe_names:
+            if value:
+                if value[0] <= 0x20 or value[-1] <= 0x20:
+                    raise LocalProtocolError(
+                        f"Invalid HTTP header value for {name!r}: {value!r}"
+                    )
+                append_value(value)
+            continue
+        if name == b"Host" or name == b"host":
             host_count += 1
             if host_count > 1:
                 raise LocalProtocolError("Duplicate Host header.")
-            if bad_host_search(value) is not None:
+            if value and value.translate(None, valid_host_bytes):
                 raise LocalProtocolError(f"Invalid Host header value: {value!r}")
-        elif lower_name == b"content-length":
-            if not value.isdigit():
-                raise LocalProtocolError(f"Invalid Content-Length header: {value!r}")
-            if content_length is not None and value != content_length:
-                raise LocalProtocolError("Conflicting Content-Length headers.")
-            content_length = value
-        elif lower_name == b"transfer-encoding":
-            has_transfer_encoding = True
+            continue
+        if not name:
+            raise LocalProtocolError(f"Invalid HTTP header name: {name!r}")
+        append_name(name)
+        if value:
+            if value[0] <= 0x20 or value[-1] <= 0x20:
+                raise LocalProtocolError(
+                    f"Invalid HTTP header value for {name!r}: {value!r}"
+                )
+            append_value(value)
+        name_len = len(name)
+        if name_len == 4 or name_len == 14 or name_len == 17:
+            lower_name = name.lower()
+            if lower_name == b"host":
+                host_count += 1
+                if host_count > 1:
+                    raise LocalProtocolError("Duplicate Host header.")
+                if value and value.translate(None, valid_host_bytes):
+                    raise LocalProtocolError(f"Invalid Host header value: {value!r}")
+            elif lower_name == b"content-length":
+                if not value.isdigit():
+                    raise LocalProtocolError(
+                        f"Invalid Content-Length header: {value!r}"
+                    )
+                if content_length is not None and value != content_length:
+                    raise LocalProtocolError("Conflicting Content-Length headers.")
+                content_length = value
+            elif lower_name == b"transfer-encoding":
+                has_transfer_encoding = True
+    if extra_names and b"".join(extra_names).translate(None, _HTTP_TOKEN_BYTES):
+        bad_names = [n for n in extra_names if n.translate(None, _HTTP_TOKEN_BYTES)]
+        raise LocalProtocolError(f"Invalid HTTP header name: {bad_names[0]!r}")
+    if values and b"".join(values).translate(None, _VALID_HEADER_VALUE_BYTES):
+        bad_vals = [
+            (n, v)
+            for n, v in raw_headers
+            if v.translate(None, _VALID_HEADER_VALUE_BYTES)
+        ]
+        bad_name, bad_val = bad_vals[0]
+        raise LocalProtocolError(
+            f"Invalid HTTP header value for {bad_name!r}: {bad_val!r}"
+        )
     if host_count == 0:
         raise LocalProtocolError("Missing mandatory Host header.")
     if has_transfer_encoding and content_length is not None:

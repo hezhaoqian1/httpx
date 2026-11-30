@@ -171,6 +171,12 @@ def _build_invalid_requests(
             httpx.Request("GET", "https://example.com/", headers={"X-A": " leading"}),
         ),
         (
+            "leading_space_safe_header_value",
+            httpx.Request(
+                "GET", "https://example.com/", headers={"Accept": " leading"}
+            ),
+        ),
+        (
             "trailing_tab_header_value",
             httpx.Request("GET", "https://example.com/", headers={"X-A": "trailing\t"}),
         ),
@@ -220,6 +226,22 @@ def _build_invalid_requests(
                 "GET",
                 "https://example.com/",
                 headers=[("Host", "a.example"), ("Host", "b.example")],
+            ),
+        ),
+        (
+            "duplicate_mixed_case_host",
+            httpx.Request(
+                "GET",
+                "https://example.com/",
+                headers=[("Host", "a.example"), ("HOST", "b.example")],
+            ),
+        ),
+        (
+            "mixed_case_host_invalid_delimiter",
+            httpx.Request(
+                "GET",
+                "https://example.com/",
+                headers=[("HOST", "evil.example/admin")],
             ),
         ),
         (
@@ -398,6 +420,14 @@ def test_pr43a_valid_outbound_headers_and_methods_pass_validation() -> None:
         "*",
         [
             (b"Host", b""),
+            (b"Accept", b""),
+            (b"Accept", b"application/json"),
+            (b"Date", b"Tue, 01 Dec 2026 00:00:00 GMT"),
             (b"Transfer-Encoding", b"chunked"),
         ],
+    )
+    _validate_outbound_http_request(
+        "GET",
+        b"/",
+        [(b"HOST", b"example.com")],
     )

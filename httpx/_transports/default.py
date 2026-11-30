@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import inspect
 import math
+import re
 import sys
 import typing
 from types import TracebackType
@@ -216,6 +217,12 @@ def _normalize_timeout_extension(
     return normalized
 
 
+_ASCII_SNI_HOSTNAME_MATCH = re.compile(
+    r"[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63})*\.?\Z",
+    re.ASCII,
+).match
+
+
 def _normalize_request_extensions(
     extensions: typing.MutableMapping[str, typing.Any],
     *,
@@ -239,7 +246,9 @@ def _normalize_request_extensions(
         decoded_sni = sni_hostname
     else:
         raise ConnectError(f"Invalid sni_hostname type: {type(sni_hostname).__name__}")
-    if decoded_sni:
+    if decoded_sni and not (
+        len(decoded_sni) <= 255 and _ASCII_SNI_HOSTNAME_MATCH(decoded_sni) is not None
+    ):
         if "\x00" in decoded_sni:
             raise ConnectError("Invalid sni_hostname: embedded null byte")
         try:

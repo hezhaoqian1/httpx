@@ -8,7 +8,10 @@ import pytest
 
 import httpx
 from httpx._transports._asyncio_backend import _AsyncIONetworkBackend
-from httpx._transports.default import _normalize_request_extensions
+from httpx._transports.default import (
+    _ASCII_SNI_HOSTNAME_MATCH,
+    _normalize_request_extensions,
+)
 
 _INVALID_SNI_CASES: tuple[typing.Any, ...] = (
     ".example.com",
@@ -111,3 +114,52 @@ def test_pr41b_normalize_request_extensions_sni_hostname_contracts() -> None:
         with pytest.raises(httpx.ConnectError, match="Invalid sni_hostname"):
             _normalize_request_extensions(orig, clamp_negative=False)
         assert orig["sni_hostname"] == bad_sni
+
+
+def test_pr41b_ascii_sni_fast_path_skips_idna_and_preserves_edges() -> None:
+    encode_calls: list[str] = []
+
+    class _TrackingStr(str):
+        def encode(self, encoding: str = "utf-8", errors: str = "strict") -> bytes:
+            encode_calls.append(encoding)
+            return super().encode(encoding, errors)
+
+    # 1. Valid ASCII hostnames (including trailing dot, 63-byte label, 255-byte total)
+    # skip decoded_sni.encode("idna") completely
+    for ascii_sni in (
+        "example.com",
+        "api-1.v2.example.com.",
+        "127.0.0.1",
+        "a" * 63 + ".com",
+        ("a" * 50 + ".") * 4 + "b" * 51,  # 255 bytes
+    ):
+        ext: dict[str, typing.Any] = {"sni_hostname": _TrackingStr(ascii_sni)}
+        assert _normalize_request_extensions(ext, clamp_negative=True) is ext
+    assert encode_calls == []
+
+    # 2. Trailing newline must NOT match the ASCII fast path (\Z vs $)
+    assert _ASCII_SNI_HOSTNAME_MATCH("example.com\n") is None
+    ext_nl: dict[str, typing.Any] = {"sni_hostname": _TrackingStr("example.com\n")}
+    assert _normalize_request_extensions(ext_nl, clamp_negative=True) is ext_nl
+    assert "idna" in encode_calls
+
+    # 3. Non-ASCII IDN and invalid ASCII fall through to full IDNA validation
+    encode_calls.clear()
+    ext_idn: dict[str, typing.Any] = {"sni_hostname": _TrackingStr("münchen.de")}
+    assert _normalize_request_extensions(ext_idn, clamp_negative=True) is ext_idn
+    assert "idna" in encode_calls
+
+    encode_calls.clear()
+    with pytest.raises(httpx.ConnectError, match="Invalid sni_hostname"):
+        _normalize_request_extensions(
+            {"sni_hostname": _TrackingStr("a" * 64 + ".com")}, clamp_negative=True
+        )
+    assert "idna" in encode_calls
+
+    encode_calls.clear()
+    with pytest.raises(httpx.ConnectError, match="Invalid sni_hostname"):
+        _normalize_request_extensions(
+            {"sni_hostname": _TrackingStr(("a" * 50 + ".") * 5 + "b")},
+            clamp_negative=True,
+        )
+    assert "idna" in encode_calls

@@ -638,7 +638,7 @@ class BaseClient:
                     merge_raw_path = base_path + rel_path.lstrip("/")
                     if rel_sep:
                         merge_raw_path = f"{merge_raw_path}?{rel_query}"
-                    elif base_ref.query:
+                    elif base_ref.query is not None:
                         merge_raw_path = f"{merge_raw_path}?{base_ref.query}"
                     result = URL.__new__(URL)
                     result._uri_reference = base_ref._copy_with_raw_path(merge_raw_path)
@@ -665,12 +665,12 @@ class BaseClient:
             # URL('https://www.example.com/subpath/')
             # >>> client.build_request("GET", "/path").url
             # URL('https://www.example.com/subpath/path')
-            base_path_b, _, base_query_b = base_url.raw_path.partition(b"?")
+            base_path_b, base_sep_b, base_query_b = base_url.raw_path.partition(b"?")
             rel_path_b, rel_sep_b, rel_query_b = merge_url.raw_path.partition(b"?")
             merge_raw_path_b = base_path_b + rel_path_b.lstrip(b"/")
             if rel_sep_b:
                 merge_raw_path_b = merge_raw_path_b + b"?" + rel_query_b
-            elif base_query_b:
+            elif base_sep_b:
                 merge_raw_path_b = merge_raw_path_b + b"?" + base_query_b
             fragment = ref.fragment
             if fragment is None and base_url._uri_reference.fragment is None:

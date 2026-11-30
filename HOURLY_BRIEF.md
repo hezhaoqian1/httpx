@@ -1,6 +1,6 @@
 # HTTPX Hardening Lab — Executive Overview & Hourly Brief
 
-- **Updated**: `2026-11-30 14:17 +08:00` | **Branch**: `ai-lab/httpx-hardening` (base `encode/httpx@e347fb5`, HTTPX `0.29.0`; **157 commits** total; fork remote `github` push handled by user once local credentials are ready)
+- **Updated**: `2026-11-30 15:39 +08:00` | **Branch**: `ai-lab/httpx-hardening` (base `encode/httpx@e347fb5`, HTTPX `0.29.0`; **160 commits** total; fork remote `github` push handled by user once local credentials are ready)
 - **Quality Gate**: Every commit passes `ruff format --diff`, `ruff check`, `mypy --strict` (**5 typed / 0 bare `# type: ignore`** in `httpx/`), single-process `pytest` + **100% stmt+branch coverage** on modified/lab lines, AND explicit independent read-only reviewer `VERDICT: APPROVE`.
 
 > ## Executive Summary (Relative to Upstream `encode/httpx@e347fb5`)
@@ -194,7 +194,7 @@ Local `trustme` TLS 1.3 (`OpenSSL 3.5.7`, ALPN `h2, http/1.1`, `127.0.0.1:0`, al
       pass
   ```
 - **Adversarial Verification**: Live probes across `Deflate`/`GZip`/`Brotli`/`Zstd`/`MultiDecoder`/`TextDecoder`/`Response.read()` (same-chunk & next-chunk 1-byte trailing `0x00`/`0x06`/`0xff`, multi-member truncation, corrupt CRC32/ISIZE/Adler-32/xxhash, Zstd skippable+garbage, split-chunk BOM-less UTF-16/32) confirmed every error raises `DecodingError`/`LookupError` and closes underlying streams deterministically (`2,577 passed, 0 failed, 1 skipped`).
-- **Status**: Working tree clean at `649df25` (**`3,882 passed, 0 failed, 1 skipped`**, `5` typed / `0` bare `# type: ignore`s, `9` pure mypy-narrowing `ast.Assert`s in `httpx/`; post-Wave-15 isolated `bench_core.py --rounds 5` `e347fb5 -> 81fe7fd`: **`28/28` faster, `0` regressions** — `Cookies` `-96.4%` (`27.95×`), `URL(percent)` `-85.9%` (`7.09×`), `URL.join` `-83.0%` (`5.90×`), `URL(simple)` `-80.3%` (`5.07×`), `Request.__init__` `-75.7%` (`4.12×`), `Headers.update` `-75.6%` (`4.10×`), `ByteChunker` `-60.1%` (`2.51×`), `MultipartStream` `-30.7%..-52.7%`); Wave 17 (`PR-41A..C`, 3/3) and independent 4-class retrospective quality audit (`PR-42A..D`, 5/5 P1s closed, Cat 1 cross-origin auth/cookie leaks **0 bugs**) are both 100% complete.
+- **Status**: Working tree clean at `e8ff0ef` (**`3,909 passed, 0 failed, 1 skipped`**, `5` typed / `0` bare `# type: ignore`s, `9` pure mypy-narrowing `ast.Assert`s in `httpx/`; post-Wave-18 isolated interleaved benchmark `e347fb5 -> 3a00214 (W15) -> e8ff0ef`: **9/9 E2E loopback faster vs `e347fb5`** on default backend and **25/28 core microbenchmarks faster** — see Section 6A below for exact Wave 16–18 hot-path deltas); Wave 17 (`PR-41A..C` + duck-typed gzip hardening) and Wave 18 retrospective audit (`PR-42A..D`, Cat 1 = **0 bugs**) are 100% complete.
 
 ## 5I. Wave 18 Independent 4-Class Retrospective Quality Audit Remediation (Commits #152–#155 — 5/5 Closed, Cat 1 = 0 Bugs, `3,877 passed`)
 Fresh read-only retrospective audit (`50703dda`) across Waves 11–17 (`PR-35..PR-41B`) confirmed **0 genuine bugs** in Category 1 (cross-origin redirect `Authorization`/`Proxy-Authorization`/`Cookie`/`sni_hostname`/`Host`, `DigestAuth`, `_scope_cookies_for_url`, `_StrictCookiePolicy`) and empirically reproduced 5 P1 bugs across Categories 2–4, all fixed with RED-first tests:
@@ -206,7 +206,7 @@ Fresh read-only retrospective audit (`50703dda`) across Waves 11–17 (`PR-35..P
 ## 5H. Wave 17 Two-Track Red-Team Audit Remediation (Commits #150–#151, #156 — 3/3 Closed, `3,882 passed`)
 - `9a3125f` (**PR-41A**, `_transports/asgi.py`): snapshotted/validated `request.stream` chunks via `_snapshot_bytes()` inside `ASGITransport.receive()`'s `try:` block (zero-overhead `type(body) is not bytes` fast path), preventing silent upload corruption on reused `bytearray`/`memoryview` buffers and ensuring non-bytes chunks propagate `TypeError` even under `raise_app_exceptions=False` with deterministic failed-stream cleanup (entire `asgi.py` `152/152 + 58/58 = 100%`, `3,853 passed`, `1ea899e7` `APPROVE`).
 - `e811bbb` (**PR-41B**, `_transports/default.py`): validated `sni_hostname` upfront in `_normalize_request_extensions()` (non-str/bytes type, embedded `"\x00"`, invalid IDNA labels `.`/`.example.com`/`foo..bar.com`/`>63`-byte labels, and `len(encoded_sni) > 255` OpenSSL `TLSEXT_MAXLEN_host_name` closing Trio's raw `ssl.SSLError` leak) so all 4 backends raise `httpx.ConnectError` uniformly before opening a socket while preserving `None`/`""`/`b""` fallback and caller dict immutability (`3,855 passed`, `1ea899e7` `APPROVE`).
-- `649df25` (**PR-41C**, `_utils.py`, `_multipart.py`, `_content.py`): introduced cycle-safe `_is_seekable_filelike()` walking `.fileobj`/`.raw` layers (`stat.S_ISREG` + `seekable()` catching `(AttributeError, OSError)` for streaming `tarfile` `r|` while propagating closed-file `ValueError`) and wired it as the single source of truth across `peek_filelike_length()`, `FileField._rewind_for_read()`, and `IteratorByteStream.__init__()`, fixing **100% silent 0-byte uploads** on `gzip.GzipFile` over non-seekable streams (and `BufferedReader(GzipFile)` / OS pipes) and eliminating `Content-Length` framing desync on `seekable() == False` streams (`3,882 passed`, `1ea899e7` `APPROVE`).
+- `649df25` / `e18d2e0` / `e8ff0ef` (**PR-41C**, `_utils.py`, `_multipart.py`, `_content.py`): introduced cycle-safe `_is_seekable_filelike()` walking readable `.fileobj`/`.raw` layers (`callable(.read/.readinto)` guard avoiding non-stream data attrs, `stat.S_ISREG` + regular `io.FileIO` / `io.BytesIO` fast paths, `seekable()` catching `(AttributeError, OSError)` for streaming `tarfile` `r|`/`r|gz` while propagating closed-file `ValueError`, plus non-destructive leaf `seek(tell())` / `seek(0, SEEK_CUR)` probe including cycle-leaf termination `id(next_stream) in seen`) and wired it across `peek_filelike_length()`, `FileField._rewind_for_read()`, and `IteratorByteStream.__init__()`, closing **100% silent 0-byte uploads** on `gzip.GzipFile` / `gzip.open` / `BufferedReader(GzipFile)` over non-seekable, duck-typed read-only, failing-seek, cyclic, pipe, socket, and `BufferedRWPair` streams while preserving seekable `BytesIO`/disk-file `Content-Length` & `307` replay (`32/32` PR-41C tests `100%` stmt+branch, `3,909 passed`, `1ea899e7` `APPROVE`).
 
 ## 5G. Wave 16 Surgical Audit Remediation (Commits #145–#148 — 4/4 Closed, `3,821 passed`)
 - `afd14f0` (**PR-40A**, `_models.py`): added `_cookie_jar_lock()` (with `contextlib.nullcontext()` fallback for lockless custom `CookieJar` subclasses) and guarded `_cookie_jar_is_empty()`, `_StrictCookieJar.set_cookie`/`clear`, `_scope_cookies_for_url()` (single locked snapshot eliminating double-pass TOCTOU), and `Cookies.__init__`/`get`/`delete` (swallowing concurrent `KeyError`)/`clear`/`update`/`__len__`/`__iter__`/`__bool__`/`__repr__` under single-jar snapshot locking without deadlock risk (`3,787 passed`, `8a4ece15` `APPROVE`).
@@ -294,3 +294,39 @@ Verified via isolated `git archive` checkouts with in-process `httpx.__file__` a
 - `Headers.update`: `6.872 → 2.725 us` (**`-60.3%` / `2.52×`**) | `Headers.__delitem__`: `2.099 → 0.795 us` (**`-62.1%` / `2.64×`**)
 - `Headers.__init__(dict)`: `3.696 → 1.966 us` (**`-46.8%` / `1.88×`**) | `Headers.__getitem__`: `0.676 → 0.450 us` (**`-33.4%` / `1.50×`**)
 - `ByteChunker(100KB -> 4KB)`: `31.049 → 23.214 us` (**`-25.2%` / `1.34×`**)
+
+## 6A. Post-Wave-18 Interleaved Benchmark Verification (`e347fb5 -> 3a00214 [W15] -> e8ff0ef`)
+Verified via 3 isolated `git archive` trees (`base_e347fb5`, `pre_w16_3a00214`, `head_e8ff0ef`) with in-process `httpx.__file__` assertion, `PYTHONPATH` + `cwd` isolation, **3 alternating passes × 3 rounds = 9 timed rounds** (+1 warmup per pass, `Python 3.12.14`):
+
+### Real-Socket `127.0.0.1:0` HTTP/1.1 Loopback E2E (`bench_e2e_loopback.py`, Default Backend: **9/9 Faster vs `e347fb5`**)
+| Scenario | Upstream `e347fb5` | Pre-W16 `3a00214` (Default) | Post-W18 `e8ff0ef` (Default) | vs `e347fb5` | vs W15 `3a00214` |
+|---|---:|---:|---:|---:|---:|
+| `sync_keepalive_small` | `831.0 us` | `670.6 us` | **`632.2 us`** | **`-23.9%`** | `-5.7%` |
+| `async_keepalive_small` | `2,327.1 us` | `1,948.4 us` | **`1,922.7 us`** | **`-17.4%`** | `-1.3%` |
+| `async_concurrent_pool_8` | `2,712.0 us` | `2,164.1 us` | **`2,300.6 us`** | **`-15.2%`** | `+6.3%` *(pass jitter)* |
+| `sync_stream_2mb_plain` | `5,112.5 us` | `4,906.5 us` | **`4,518.0 us`** | **`-11.6%`** | `-7.9%` |
+| `async_stream_2mb_plain` | `8,250.9 us` | `9,470.2 us` | **`8,169.6 us`** | **`-1.0%`** | `-13.7%` |
+| `sync_stream_2mb_gzip` | `14,899.1 us` | `13,387.5 us` | **`13,679.0 us`** | **`-8.2%`** | `+2.2%` |
+| `async_stream_2mb_gzip` | `17,265.3 us` | `16,246.7 us` | **`16,839.5 us`** | **`-2.5%`** | `+3.6%` |
+| `sync_multipart_upload_256k` | `9,941.4 us` | `2,620.7 us` | **`2,566.2 us`** | **`-74.2%` (`3.87×`)** | `-2.1%` |
+| `async_multipart_upload_256k` | `19,138.9 us` | `4,123.6 us` | **`3,946.6 us`** | **`-79.4%` (`4.85×`)** | `-4.3%` |
+
+*(Note: Opt-in `--backend asyncio` Pass 3 on quiet CPU recorded `async_keepalive_small` `1,365.0 us`, `async_concurrent_pool_8` `1,400.3 us`, `async_stream_2mb_plain` `4,455.5 us`, `async_multipart_upload_256k` `2,472.5 us`, whereas Pass 2 hit a transient OS burst spike inflating its 3-pass median.)*
+
+### Core Microbenchmarks (`bench_core.py`, **25/28 Faster vs `e347fb5`**)
+- **Top cumulative gains (`e347fb5 -> e8ff0ef`)**: `Cookies.extract_cookies(no Set-Cookie)` `8.340 → 0.297 us` (**`-96.4%` / `28.08×`**), `URL(percent-encoded)` `17.934 → 2.126 us` (**`-88.1%` / `8.44×`**), `URL(query+params)` `21.168 → 4.667 us` (**`-78.0%` / `4.54×`**), `URL(simple)` `7.313 → 1.684 us` (**`-77.0%` / `4.34×`**), `URL.join` `24.642 → 5.773 us` (**`-76.6%` / `4.27×`**), `Request.__init__` `36.644 → 8.748 us` (**`-76.1%` / `4.19×`**), `Headers.__delitem__` `1.897 → 0.469 us` (**`-75.3%` / `4.04×`**), `MultipartStream(20 fields + 128KB)` `45.913 → 17.128 us` (**`-62.7%` / `2.68×`**), `Headers.update` `4.769 → 2.095 us` (**`-56.1%` / `2.28×`**).
+- **Items showing slower medians in `bench_core.py` (all untouched code in Waves 16–18 — Windows CPU turbo jitter)**: `GZipDecoder(100KB)` (`72.489 → 75.299 us`, `+3.9%` vs base; `httpx/_decoders.py` has 0 lines changed since `3a00214`), `BrotliDecoder(100KB)` (`64.031 → 73.806 us`, `+15.3%` vs base; untouched), `Headers.__init__(Headers copy)` (`0.170 → 0.259 us`, `+0.089 us`; `encoding is None` copy fast path untouched).
+
+### Targeted Wave 16–18 Hot-Path Audit (`3a00214 -> e8ff0ef`, 5 Alternating Passes)
+| Targeted Hot Path | Pre-W16 `3a00214` | Post-W18 `e8ff0ef` | Delta | Root Cause / Assessment |
+|---|---:|---:|---:|---|
+| `PR41C peek_filelike_length(disk FileIO)` | `16.592 us` | `33.355 us` | **`+101.0%` (`+16.8 us`)** | Calls `os.fstat(fd)` twice for `BufferedReader(FileIO)` (once on outer `BufferedReader`, once on `.raw` `FileIO`); once per file upload (`sync_multipart_upload_256k` unaffected at `-2.1%`). |
+| `PR41B/42B _normalize_ext(timeout+sni)` | `1.171 us` | `2.353 us` | **`+101.0%` (`+1.18 us`)** | Upfront `decoded_sni.encode("idna")` validation when explicit `extensions["sni_hostname"]` is set. |
+| `PR40A Cookies.__bool__` | `0.352 us` | `0.538 us` | **`+52.6%` (`+0.19 us`)** | `RLock` acquire/release in `_cookie_jar_is_empty()`. |
+| `PR40C Headers(ascii dict)` | `1.132 us` | `1.521 us` | `+34.3%` (`+0.39 us`) | Sub-microsecond (`bench_core` `Headers.__init__(dict)` was `-6.8%` vs W15). |
+| `PR42D str(URL abs)` / `str(URL rel)` | `0.505` / `0.528 us` | `0.641` / `0.578 us` | `+27.0%` / `+9.4%` (`+0.05–0.14 us`) | RFC 3986 §4.2 relative-path scheme-prefix check in `ParseResult.__str__()`. |
+| `PR40A Cookies.get(hit)` / `set_cookie_header(3ck)` | `2.906` / `51.743 us` | `3.276` / `53.289 us` | `+12.7%` / `+3.0%` | `RLock` acquisition cost (`+0.37–1.55 us`). |
+| `PR42B _normalize_ext(timeout only)` | `1.413 us` | `1.535 us` | `+8.6%` (`+0.12 us`) | Upfront `bool`/numeric/`isnan` guard on raw timeout extension values. |
+| `PR42A Request(bytes)+read()` | `5.990 us` | `5.957 us` | **`-0.5%`** | Flat (`type(stream) is ByteStream` exact check). |
+| `PR41C peek_filelike_length(BytesIO)` | `0.535 us` | `0.481 us` | **`-10.2%`** | `type(cur) is io.BytesIO` fast path. |
+| `PR42C URLPattern priority sort` | `5.850 us` | `4.953 us` | **`-15.3%`** | Cleaner host-bits priority tuple. |

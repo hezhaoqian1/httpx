@@ -361,6 +361,13 @@ def _iter_unshadowed_proxies(
     ]
 
 
+def _is_digest_authorization(value: str) -> bool:
+    stripped = value.lstrip(" \t")
+    if len(stripped) < 6 or stripped[:6].lower() != "digest":
+        return False
+    return len(stripped) == 6 or stripped[6] in " \t"
+
+
 class BaseClient:
     def __init__(
         self,
@@ -905,6 +912,22 @@ class BaseClient:
             "Host"
         ) == request.url.netloc.decode("ascii"):
             headers["Host"] = url.netloc.decode("ascii")
+
+        # RFC 7616 §3.4.6: Digest credentials bind HA2 to (method, uri) and a
+        # single-use (nonce, nc) pair, so they must never be replayed verbatim
+        # on a redirected request (even same-origin or HTTP->HTTPS upgrades).
+        auth_values = headers.get_list("Authorization")
+        if auth_values and any(_is_digest_authorization(val) for val in auth_values):
+            header_encoding = headers.encoding
+            auth_key = "authorization".encode(header_encoding)
+            headers._list = [
+                item
+                for item in headers._list
+                if item[1] != auth_key
+                or not _is_digest_authorization(item[2].decode(header_encoding))
+            ]
+            if not headers._explicit_encoding:
+                headers._encoding = None
 
         if method != request.method and method == "GET":
             # If we've switched to a 'GET' request, then strip any headers which

@@ -53,6 +53,28 @@ def _has_invalid_header_bytes(value: bytes) -> bool:
     return any(byte < 0x20 or byte >= 0x7F for byte in value)
 
 
+def _resolve_digest_target(request: Request) -> bytes:
+    target = request.extensions.get("target")
+    if target is None:
+        return request.url.raw_path
+    if isinstance(target, bytes):
+        path = target
+    elif isinstance(target, str):
+        try:
+            path = target.encode("ascii")
+        except UnicodeEncodeError as exc:
+            raise ProtocolError(
+                "Invalid character in Digest auth field", request=request
+            ) from exc
+    else:
+        raise ProtocolError("Invalid character in Digest auth field", request=request)
+    if not path or any(
+        byte <= 0x20 or byte >= 0x7F or byte in (0x22, 0x5C) for byte in path
+    ):
+        raise ProtocolError("Invalid character in Digest auth field", request=request)
+    return path
+
+
 def _skip_ws(text: str, pos: int) -> int:
     while pos < len(text) and text[pos] in (" ", "\t"):
         pos += 1
@@ -657,7 +679,7 @@ class DigestAuth(Auth):
         def digest(data: bytes) -> bytes:
             return hash_func(data).hexdigest().encode()
 
-        path = request.url.raw_path
+        path = _resolve_digest_target(request)
         use_username_star = False
         if _has_invalid_header_bytes(self._username):
             if challenge.charset == "utf-8" and not _has_control_bytes(self._username):

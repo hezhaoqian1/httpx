@@ -419,7 +419,7 @@ class Request:
             self._prepare(headers)
             self.stream = stream
             # Load the request body, except for streaming content.
-            if isinstance(stream, ByteStream):
+            if type(stream) is ByteStream:
                 self.read()
         else:
             # There's an important distinction between `Request(content=...)`,
@@ -470,9 +470,15 @@ class Request:
         Read and return the request content.
         """
         if not hasattr(self, "_content"):
-            assert isinstance(self.stream, typing.Iterable)
-            self._content = b"".join(self.stream)
-            if not isinstance(self.stream, ByteStream):
+            if not isinstance(self.stream, SyncByteStream):
+                raise RuntimeError("Attempted to call a sync read on an async stream.")
+            stream = self.stream
+            try:
+                self._content = b"".join(stream)
+            finally:
+                if type(stream) is not ByteStream:
+                    stream.close()
+            if type(stream) is not ByteStream:
                 # If a streaming request has been read entirely into memory, then
                 # we can replace the stream with a raw bytes implementation,
                 # to ensure that any non-replayable streams can still be used.
@@ -484,9 +490,15 @@ class Request:
         Read and return the request content.
         """
         if not hasattr(self, "_content"):
-            assert isinstance(self.stream, typing.AsyncIterable)
-            self._content = b"".join([part async for part in self.stream])
-            if not isinstance(self.stream, ByteStream):
+            if not isinstance(self.stream, AsyncByteStream):
+                raise RuntimeError("Attempted to call an async read on a sync stream.")
+            stream = self.stream
+            try:
+                self._content = b"".join([part async for part in stream])
+            finally:
+                if type(stream) is not ByteStream:
+                    await stream.aclose()
+            if type(stream) is not ByteStream:
                 # If a streaming request has been read entirely into memory, then
                 # we can replace the stream with a raw bytes implementation,
                 # to ensure that any non-replayable streams can still be used.

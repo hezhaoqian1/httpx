@@ -581,21 +581,15 @@ def test_url_copy_with_injection_vectors_cve_2021_41945() -> None:
         with pytest.raises(httpx.InvalidURL):
             base.copy_with(**kwargs)
 
-    # Host injection strings containing '/', '?', '#' MUST NOT escape host boundary
+    # Host injection strings containing '/', '?', '#', '\\' MUST fail closed (PR-44A)
     for hostile_host in (
         "evil.test/steal",
         "evil.test?x=1",
         "evil.test#frag",
+        "evil.test\\back",
     ):
-        mutated = base.copy_with(host=hostile_host)
-        assert mutated.path == "/api/v1"
-        assert mutated.query == b""
-        assert mutated.fragment == ""
-        assert mutated.userinfo == b""
-        assert "/" not in mutated.raw_host.decode("ascii")
-        assert "?" not in mutated.raw_host.decode("ascii")
-        assert "#" not in mutated.raw_host.decode("ascii")
-        assert "@" not in mutated.raw_host.decode("ascii")
+        with pytest.raises(httpx.InvalidURL):
+            base.copy_with(host=hostile_host)
 
 
 def test_fuzz_url_parser_and_redirect_locations() -> None:

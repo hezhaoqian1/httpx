@@ -37,9 +37,8 @@ def test_pr38e_encode_host_percent_escapes_lowercase_and_roundtrips(
 @pytest.mark.parametrize(
     ("new_host", "expected_host"),
     [
-        ("evil.com/path", "evil.com%2fpath"),
-        ("host?query", "host%3fquery"),
-        ("host#frag", "host%23frag"),
+        ("host space", "host%20space"),
+        ("host^caret", "host%5ecaret"),
         ("host<tag>", "host%3ctag%3e"),
         ("host%2Fupper", "host%2fupper"),
     ],

@@ -221,6 +221,8 @@ def _normalize_request_extensions(
     if not normalized:
         return normalized
     sni_hostname = normalized.get("sni_hostname")
+    if sni_hostname is None:
+        return normalized
     if isinstance(sni_hostname, (bytes, bytearray, memoryview)):
         try:
             decoded_sni = bytes(sni_hostname).decode("ascii")
@@ -229,6 +231,19 @@ def _normalize_request_extensions(
         if normalized is extensions:
             normalized = dict(extensions)
         normalized["sni_hostname"] = decoded_sni
+    elif isinstance(sni_hostname, str):
+        decoded_sni = sni_hostname
+    else:
+        raise ConnectError(f"Invalid sni_hostname type: {type(sni_hostname).__name__}")
+    if decoded_sni:
+        if "\x00" in decoded_sni:
+            raise ConnectError("Invalid sni_hostname: embedded null byte")
+        try:
+            encoded_sni = decoded_sni.encode("idna")
+        except UnicodeError as exc:
+            raise ConnectError(f"Invalid sni_hostname: {exc}") from exc
+        if len(encoded_sni) > 255:
+            raise ConnectError("Invalid sni_hostname: encoded length exceeds 255 bytes")
     return normalized
 
 

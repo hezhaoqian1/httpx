@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import codecs
 import io
 import ipaddress
 import os
@@ -118,19 +119,26 @@ def unquote(value: str) -> str:
     return value[1:-1] if len(value) >= 2 and value[0] == value[-1] == '"' else value
 
 
+_TEXT_STREAM_TYPES = (
+    io.TextIOBase,
+    codecs.StreamReader,
+    codecs.StreamReaderWriter,
+)
+
+
 def _is_text_mode_stream(stream: typing.Any) -> bool:
     if type(stream) in (io.BytesIO, io.BufferedReader, io.FileIO):
         return False
-    if isinstance(stream, io.TextIOBase):
+    if isinstance(stream, _TEXT_STREAM_TYPES):
         return True
     inner = (
         getattr(stream, "_file", None)
         if isinstance(stream, tempfile.SpooledTemporaryFile)
         else stream
     )
-    if isinstance(inner, io.TextIOBase):
+    if isinstance(inner, _TEXT_STREAM_TYPES):
         return True
-    return isinstance(getattr(inner, "file", None), io.TextIOBase)
+    return isinstance(getattr(inner, "file", None), _TEXT_STREAM_TYPES)
 
 
 def _is_seekable_filelike(stream: typing.Any) -> bool:

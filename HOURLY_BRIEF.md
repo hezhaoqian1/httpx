@@ -1,6 +1,6 @@
 # HTTPX Hardening Lab — Executive Overview & Hourly Brief
 
-- **Updated**: `2026-11-30 15:39 +08:00` | **Branch**: `ai-lab/httpx-hardening` (base `encode/httpx@e347fb5`, HTTPX `0.29.0`; **160 commits** total; fork remote `github` push handled by user once local credentials are ready)
+- **Updated**: `2026-11-30 16:16 +08:00` | **Branch**: `ai-lab/httpx-hardening` (base `encode/httpx@e347fb5`, HTTPX `0.29.0`; **163 commits** total; fork remote `github` push handled by user once local credentials are ready)
 - **Quality Gate**: Every commit passes `ruff format --diff`, `ruff check`, `mypy --strict` (**5 typed / 0 bare `# type: ignore`** in `httpx/`), single-process `pytest` + **100% stmt+branch coverage** on modified/lab lines, AND explicit independent read-only reviewer `VERDICT: APPROVE`.
 
 > ## Executive Summary (Relative to Upstream `encode/httpx@e347fb5`)
@@ -194,7 +194,7 @@ Local `trustme` TLS 1.3 (`OpenSSL 3.5.7`, ALPN `h2, http/1.1`, `127.0.0.1:0`, al
       pass
   ```
 - **Adversarial Verification**: Live probes across `Deflate`/`GZip`/`Brotli`/`Zstd`/`MultiDecoder`/`TextDecoder`/`Response.read()` (same-chunk & next-chunk 1-byte trailing `0x00`/`0x06`/`0xff`, multi-member truncation, corrupt CRC32/ISIZE/Adler-32/xxhash, Zstd skippable+garbage, split-chunk BOM-less UTF-16/32) confirmed every error raises `DecodingError`/`LookupError` and closes underlying streams deterministically (`2,577 passed, 0 failed, 1 skipped`).
-- **Status**: Working tree clean at `e8ff0ef` (**`3,909 passed, 0 failed, 1 skipped`**, `5` typed / `0` bare `# type: ignore`s, `9` pure mypy-narrowing `ast.Assert`s in `httpx/`; post-Wave-18 isolated interleaved benchmark `e347fb5 -> 3a00214 (W15) -> e8ff0ef`: **9/9 E2E loopback faster vs `e347fb5`** on default backend and **25/28 core microbenchmarks faster** — see Section 6A below for exact Wave 16–18 hot-path deltas); Wave 17 (`PR-41A..C` + duck-typed gzip hardening) and Wave 18 retrospective audit (`PR-42A..D`, Cat 1 = **0 bugs**) are 100% complete.
+- **Status**: Working tree clean at `98d9c5f` (**`3,911 passed, 0 failed, 1 skipped`**, `5` typed / `0` bare `# type: ignore`s, `9` pure mypy-narrowing `ast.Assert`s in `httpx/`; post-Wave-18 isolated interleaved verification: **9/9 E2E loopback faster vs `e347fb5`** on default backend, 11-pass decoder check confirmed `BrotliDecoder` **`-2.0%`** vs upstream / **`-0.2%`** vs W15 with zero regression, and post-tune `053eea3` + `98d9c5f` cut disk `peek_filelike_length` by **`-40.9%`** and `GzipFile(disk)` by **`-36.7%`** — see Section 6A); Wave 17 (`PR-41A..C`) and Wave 18 retrospective audit (`PR-42A..D`, Cat 1 = **0 bugs**) are 100% complete.
 
 ## 5I. Wave 18 Independent 4-Class Retrospective Quality Audit Remediation (Commits #152–#155 — 5/5 Closed, Cat 1 = 0 Bugs, `3,877 passed`)
 Fresh read-only retrospective audit (`50703dda`) across Waves 11–17 (`PR-35..PR-41B`) confirmed **0 genuine bugs** in Category 1 (cross-origin redirect `Authorization`/`Proxy-Authorization`/`Cookie`/`sni_hostname`/`Host`, `DigestAuth`, `_scope_cookies_for_url`, `_StrictCookiePolicy`) and empirically reproduced 5 P1 bugs across Categories 2–4, all fixed with RED-first tests:
@@ -330,3 +330,9 @@ Verified via 3 isolated `git archive` trees (`base_e347fb5`, `pre_w16_3a00214`, 
 | `PR42A Request(bytes)+read()` | `5.990 us` | `5.957 us` | **`-0.5%`** | Flat (`type(stream) is ByteStream` exact check). |
 | `PR41C peek_filelike_length(BytesIO)` | `0.535 us` | `0.481 us` | **`-10.2%`** | `type(cur) is io.BytesIO` fast path. |
 | `PR42C URLPattern priority sort` | `5.850 us` | `4.953 us` | **`-15.3%`** | Cleaner host-bits priority tuple. |
+
+### Post-Tune Micro-Optimizations & 11-Pass Decoder Confirmation (`053eea3`, `98d9c5f`)
+- **11-Pass (33-Round) Alternating Decoder Confirmation (`e347fb5 -> 3a00214 -> e8ff0ef`)**: Confirmed earlier 3-pass `BrotliDecoder` `+15%` was pure Windows CPU noise — **`BrotliDecoder(100KB)` `76.370 → 75.029 → 74.846 us` (`-2.0%` vs upstream, `-0.2%` vs W15)**, `GZipDecoder(100KB)` `76.079 → 76.801 us` (`+0.9%`), `ByteChunker` `-44.1%`, `LineDecoder` `-18.2%`, `ZStandardDecoder` `-18.1%`.
+- **9-Pass (45-Round) Alternating Post-Tune Hot-Path Verification (`3a00214 [W15] -> e8ff0ef [Pre] -> 98d9c5f [Tuned]`)**:
+  - `053eea3` (`perf(utils): deduplicate os.fstat calls in _is_seekable_filelike`, `3,910 passed`, `1ea899e7` `APPROVE`): `peek_filelike_length(disk BufferedReader)` **`21.990 → 13.000 us` (`-40.9%` / `1.69×`, within `+4.2%` of pre-W16 `12.474 us`)**; `peek_filelike_length(GzipFile(disk))` **`51.274 → 32.470 us` (`-36.7%` / `1.58×`, 3 `fstat`s → 1)**.
+  - `98d9c5f` (`perf(transports): add ASCII fast path for sni_hostname validation`, `3,911 passed`, `1ea899e7` `APPROVE`): `_normalize_ext(timeout+ascii sni)` **`1.688 → 1.607 us` (`-4.8%`)** via O(n) `re.ASCII` + `\Z` matcher skipping `decode/encode("idna")` completely on valid ASCII hostnames; `_normalize_ext(timeout only)` **`0.965 → 0.907 us` (`-6.0%` vs W15)**.

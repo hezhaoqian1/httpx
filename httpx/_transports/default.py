@@ -189,6 +189,29 @@ async def _aclose_request_stream_on_error(stream: AsyncByteStream) -> None:
             await stream.aclose()
 
 
+def _close_httpcore_response_on_error(resp: typing.Any) -> None:
+    close = getattr(resp, "close", None)
+    if not callable(close):
+        close = getattr(getattr(resp, "stream", None), "close", None)
+    if callable(close):
+        try:
+            close()
+        except Exception:
+            pass
+
+
+async def _aclose_httpcore_response_on_error(resp: typing.Any) -> None:
+    aclose = getattr(resp, "aclose", None)
+    if not callable(aclose):
+        aclose = getattr(getattr(resp, "stream", None), "aclose", None)
+    if callable(aclose):
+        try:
+            with _shield_cancellation():
+                await aclose()
+        except Exception:
+            pass
+
+
 # Signed 32-bit millisecond ceiling of poll(2) / Winsock timeval (2**31 - 1 ms);
 # strictly below threading.TIMEOUT_MAX on all supported platforms.
 _MAX_FINITE_TIMEOUT = 2_147_483.0
@@ -721,14 +744,23 @@ class HTTPTransport(BaseTransport):
                 raise ConnectError(str(exc)) from exc
             raise
 
-        assert isinstance(resp.stream, typing.Iterable)
-
-        return Response(
-            status_code=resp.status,
-            headers=resp.headers,
-            stream=ResponseStream(resp.stream),
-            extensions=resp.extensions,
-        )
+        try:
+            if not isinstance(resp.stream, typing.Iterable):
+                raise RuntimeError(
+                    "Expected a sync iterable response stream from pool."
+                )
+            return Response(
+                status_code=resp.status,
+                headers=resp.headers,
+                stream=ResponseStream(resp.stream),
+                extensions=resp.extensions,
+            )
+        except BaseException:
+            try:
+                _close_httpcore_response_on_error(resp)
+            finally:
+                _close_request_stream_on_error(request.stream)
+            raise
 
     def close(self) -> None:
         with _MAP_HTTPCORE_EXCEPTIONS:
@@ -959,14 +991,23 @@ class AsyncHTTPTransport(AsyncBaseTransport):
                 ) from exc
             raise
 
-        assert isinstance(resp.stream, typing.AsyncIterable)
-
-        return Response(
-            status_code=resp.status,
-            headers=resp.headers,
-            stream=AsyncResponseStream(resp.stream),
-            extensions=resp.extensions,
-        )
+        try:
+            if not isinstance(resp.stream, typing.AsyncIterable):
+                raise RuntimeError(
+                    "Expected an async iterable response stream from pool."
+                )
+            return Response(
+                status_code=resp.status,
+                headers=resp.headers,
+                stream=AsyncResponseStream(resp.stream),
+                extensions=resp.extensions,
+            )
+        except BaseException:
+            try:
+                await _aclose_httpcore_response_on_error(resp)
+            finally:
+                await _aclose_request_stream_on_error(request.stream)
+            raise
 
     async def aclose(self) -> None:
         with _shield_cancellation(), _MAP_HTTPCORE_EXCEPTIONS:

@@ -242,12 +242,7 @@ _HTTP_TOKEN_STR_MATCH = re.compile(
     re.ASCII,
 ).match
 _HTTP_TARGET_BYTES = bytes(range(0x21, 0x7F))
-_VALID_HOST_BYTES = bytes(
-    b
-    for b in range(256)
-    if b not in b" \t@/?#\\"
-    and not (0x00 <= b <= 0x08 or 0x0A <= b <= 0x1F or b == 0x7F)
-)
+_VALID_HOST_BYTES = bytes(b for b in range(0x21, 0x7F) if b not in b"@/?#\\")
 _SAFE_NON_FRAMING_HEADER_NAMES = frozenset(
     (
         b"Accept",

@@ -1329,20 +1329,26 @@ class Client(BaseClient):
 
         [0]: /advanced/clients/#request-instances
         """
-        if self._state == ClientState.CLOSED:
-            raise RuntimeError("Cannot send a request, as the client has been closed.")
+        try:
+            if self._state == ClientState.CLOSED:
+                raise RuntimeError(
+                    "Cannot send a request, as the client has been closed."
+                )
 
-        self._state = ClientState.OPENED
-        follow_redirects = (
-            self.follow_redirects
-            if follow_redirects is USE_CLIENT_DEFAULT
-            or isinstance(follow_redirects, UseClientDefault)
-            else follow_redirects
-        )
+            self._state = ClientState.OPENED
+            follow_redirects = (
+                self.follow_redirects
+                if follow_redirects is USE_CLIENT_DEFAULT
+                or isinstance(follow_redirects, UseClientDefault)
+                else follow_redirects
+            )
 
-        self._set_timeout(request)
+            self._set_timeout(request)
 
-        auth = self._build_request_auth(request, auth)
+            auth = self._build_request_auth(request, auth)
+        except BaseException:
+            _close_sync_request_streams_on_error(request)
+            raise
 
         response = self._send_handling_auth(
             request,
@@ -2213,20 +2219,26 @@ class AsyncClient(BaseClient):
 
         [0]: /advanced/clients/#request-instances
         """
-        if self._state == ClientState.CLOSED:
-            raise RuntimeError("Cannot send a request, as the client has been closed.")
+        try:
+            if self._state == ClientState.CLOSED:
+                raise RuntimeError(
+                    "Cannot send a request, as the client has been closed."
+                )
 
-        self._state = ClientState.OPENED
-        follow_redirects = (
-            self.follow_redirects
-            if follow_redirects is USE_CLIENT_DEFAULT
-            or isinstance(follow_redirects, UseClientDefault)
-            else follow_redirects
-        )
+            self._state = ClientState.OPENED
+            follow_redirects = (
+                self.follow_redirects
+                if follow_redirects is USE_CLIENT_DEFAULT
+                or isinstance(follow_redirects, UseClientDefault)
+                else follow_redirects
+            )
 
-        self._set_timeout(request)
+            self._set_timeout(request)
 
-        auth = self._build_request_auth(request, auth)
+            auth = self._build_request_auth(request, auth)
+        except BaseException:
+            await _aclose_async_request_streams_on_error(request)
+            raise
 
         response = await self._send_handling_auth(
             request,

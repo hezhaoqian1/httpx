@@ -576,6 +576,19 @@ def _validate_http_versions(http1: bool, http2: bool) -> None:
         raise ValueError("At least one of 'http1' or 'http2' must be enabled.")
 
 
+def _validate_local_address(local_address: str | None) -> str | None:
+    if local_address is None:
+        return None
+    if not isinstance(local_address, str):
+        raise TypeError(
+            "Invalid type for 'local_address'. Expected str,"
+            f" got {type(local_address).__name__}."
+        )
+    if "\x00" in local_address:
+        raise ValueError("Invalid 'local_address': must not contain NUL bytes.")
+    return local_address
+
+
 class HTTPTransport(BaseTransport):
     def __init__(
         self,
@@ -594,6 +607,7 @@ class HTTPTransport(BaseTransport):
         retries = _validate_retries(retries)
         _validate_http_versions(http1, http2)
         proxy = _validate_proxy(proxy)
+        local_address = _validate_local_address(local_address)
 
         import httpcore
 
@@ -823,6 +837,7 @@ class AsyncHTTPTransport(AsyncBaseTransport):
         retries = _validate_retries(retries)
         _validate_http_versions(http1, http2)
         proxy = _validate_proxy(proxy)
+        local_address = _validate_local_address(local_address)
 
         import httpcore
 

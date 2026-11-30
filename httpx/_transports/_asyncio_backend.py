@@ -527,6 +527,10 @@ class _AsyncIONetworkBackend(httpcore.AsyncNetworkBackend):
 
         if not (0 <= port <= 65535):
             raise httpcore.ConnectError(f"Invalid port: {port!r}")
+        if "\x00" in host:
+            raise httpcore.ConnectError(f"Invalid host: {host!r}")
+        if local_address is not None and "\x00" in local_address:
+            raise httpcore.ConnectError(f"Invalid local_address: {local_address!r}")
 
         family = 0
         local_addr: tuple[str, int] | None = None

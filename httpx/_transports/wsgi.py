@@ -49,6 +49,59 @@ def _parse_wsgi_status(status: object) -> int:
     return int(parts[0])
 
 
+def _parse_wsgi_response_headers(
+    response_headers: object,
+) -> list[tuple[bytes, bytes]]:
+    if (
+        response_headers is None
+        or isinstance(
+            response_headers, (str, bytes, bytearray, memoryview, typing.Mapping)
+        )
+        or not isinstance(response_headers, typing.Iterable)
+    ):
+        raise RuntimeError(
+            "WSGI application passed invalid 'response_headers' to 'start_response'."
+        )
+    headers: list[tuple[bytes, bytes]] = []
+    for item in response_headers:
+        if isinstance(item, tuple):
+            if len(item) != 2:
+                raise RuntimeError(
+                    "WSGI application passed invalid header item in 'response_headers'."
+                )
+            key, value = item
+        elif isinstance(
+            item, (str, bytes, bytearray, memoryview, typing.Mapping)
+        ) or not isinstance(item, typing.Iterable):
+            raise RuntimeError(
+                "WSGI application passed invalid header item in 'response_headers'."
+            )
+        else:
+            pair = list(item)
+            if len(pair) != 2:
+                raise RuntimeError(
+                    "WSGI application passed invalid header item in 'response_headers'."
+                )
+            key, value = pair
+        encoded_key = key.encode("latin-1")
+        encoded_value = value.encode("latin-1")
+        if (
+            not encoded_key
+            or b"\r" in encoded_key
+            or b"\n" in encoded_key
+            or b"\x00" in encoded_key
+            or b"\r" in encoded_value
+            or b"\n" in encoded_value
+            or b"\x00" in encoded_value
+        ):
+            raise RuntimeError(
+                "WSGI application passed invalid header name or value in"
+                " 'response_headers'."
+            )
+        headers.append((encoded_key, encoded_value))
+    return headers
+
+
 class WSGIByteStream(SyncByteStream):
     def __init__(
         self,
@@ -171,7 +224,7 @@ class WSGITransport(BaseTransport):
             if request.url.port is not None
             else {"http": "80", "https": "443"}.get(request.url.scheme, "80")
         )
-        environ = {
+        environ: dict[str, typing.Any] = {
             "wsgi.version": (1, 0),
             "wsgi.url_scheme": request.url.scheme,
             "wsgi.input": wsgi_input,
@@ -190,15 +243,48 @@ class WSGITransport(BaseTransport):
             "SERVER_PROTOCOL": "HTTP/1.1",
             "REMOTE_ADDR": self.remote_addr,
         }
+        transfer_encodings: list[str] = []
+        literal_transfer_encodings: list[str] = []
         for header_key, header_value in request.headers.raw:
-            key = header_key.decode("latin-1").upper().replace("-", "_")
+            lower_key = header_key.lower()
             value = header_value.decode("latin-1")
-            if key not in ("CONTENT_TYPE", "CONTENT_LENGTH"):
-                key = "HTTP_" + key
-                if key in environ:
+            if lower_key == b"content-type":
+                environ["CONTENT_TYPE"] = value
+            elif lower_key == b"content-length":
+                environ["CONTENT_LENGTH"] = value
+            elif lower_key == b"transfer-encoding":
+                transfer_encodings.append(value)
+            else:
+                key = "HTTP_" + header_key.decode("latin-1").upper().replace("-", "_")
+                if key == "HTTP_TRANSFER_ENCODING":
+                    literal_transfer_encodings.append(value)
+                elif key in environ:
                     separator = "; " if key == "HTTP_COOKIE" else ", "
-                    value = f"{environ[key]}{separator}{value}"
-            environ[key] = value
+                    environ[key] = f"{environ[key]}{separator}{value}"
+                else:
+                    environ[key] = value
+
+        stripped_chunked = False
+        remaining_transfer_encodings: list[str] = []
+        if transfer_encodings:
+            codings = [
+                part.strip()
+                for raw in transfer_encodings
+                for part in raw.split(",")
+                if part.strip()
+            ]
+            while codings and codings[-1].lower() == "chunked":
+                codings.pop()
+                stripped_chunked = True
+            if codings:
+                remaining_transfer_encodings.append(", ".join(codings))
+
+        remaining_transfer_encodings.extend(literal_transfer_encodings)
+        if remaining_transfer_encodings:
+            environ["HTTP_TRANSFER_ENCODING"] = ", ".join(remaining_transfer_encodings)
+
+        if "CONTENT_LENGTH" not in environ and (stripped_chunked or request.content):
+            environ["CONTENT_LENGTH"] = str(len(request.content))
 
         seen_status: str | None = None
         seen_response_headers: list[tuple[str, str]] | None = None
@@ -260,15 +346,7 @@ class WSGITransport(BaseTransport):
                 raise seen_exc_info[1].with_traceback(seen_exc_info[2])
 
             status_code = _parse_wsgi_status(seen_status)
-            if seen_response_headers is None:
-                raise RuntimeError(
-                    "WSGI application passed invalid 'response_headers' to"
-                    " 'start_response'."
-                )
-            headers = [
-                (key.encode("latin-1"), value.encode("latin-1"))
-                for key, value in seen_response_headers
-            ]
+            headers = _parse_wsgi_response_headers(seen_response_headers)
 
             if request.method == "HEAD":
                 stream.close()

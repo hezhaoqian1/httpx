@@ -509,6 +509,11 @@ class HTTPTransport(BaseTransport):
                 network_backend=sync_network_backend,
             )
         elif proxy.url.scheme in ("http", "https"):
+            proxy_ssl_context = (
+                create_ssl_context(verify=True, trust_env=trust_env)
+                if proxy.url.scheme == "https" and proxy.ssl_context is None
+                else proxy.ssl_context
+            )
             self._pool = httpcore.HTTPProxy(
                 proxy_url=httpcore.URL(
                     scheme=proxy.url.raw_scheme,
@@ -519,7 +524,7 @@ class HTTPTransport(BaseTransport):
                 proxy_auth=proxy.raw_auth,
                 proxy_headers=proxy.headers.raw,
                 ssl_context=ssl_context,
-                proxy_ssl_context=proxy.ssl_context,
+                proxy_ssl_context=proxy_ssl_context,
                 max_connections=limits.max_connections,
                 max_keepalive_connections=limits.max_keepalive_connections,
                 keepalive_expiry=limits.keepalive_expiry,
@@ -721,6 +726,11 @@ class AsyncHTTPTransport(AsyncBaseTransport):
                 network_backend=network_backend,
             )
         elif proxy.url.scheme in ("http", "https"):
+            proxy_ssl_context = (
+                create_ssl_context(verify=True, trust_env=trust_env)
+                if proxy.url.scheme == "https" and proxy.ssl_context is None
+                else proxy.ssl_context
+            )
             proxy_network_backend = (
                 None
                 if proxy.url.scheme == "https"
@@ -737,7 +747,7 @@ class AsyncHTTPTransport(AsyncBaseTransport):
                 ),
                 proxy_auth=proxy.raw_auth,
                 proxy_headers=proxy.headers.raw,
-                proxy_ssl_context=proxy.ssl_context,
+                proxy_ssl_context=proxy_ssl_context,
                 ssl_context=ssl_context,
                 max_connections=limits.max_connections,
                 max_keepalive_connections=limits.max_keepalive_connections,

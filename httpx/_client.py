@@ -260,6 +260,16 @@ def _validate_auth_yielded_request(value: object) -> Request:
     raise TypeError(f"Auth flow must yield a Request, got {type(value).__name__}.")
 
 
+def _invoke_sync_event_hook(
+    hook: typing.Callable[..., typing.Any], arg: Request | Response
+) -> None:
+    result = hook(arg)
+    if inspect.isawaitable(result):
+        if inspect.iscoroutine(result):
+            result.close()
+        raise TypeError("Cannot use an async event hook in a sync Client.")
+
+
 class UseClientDefault:
     """
     For some parameters such as `auth=...` and `timeout=...` we need to be able
@@ -1472,7 +1482,7 @@ class Client(BaseClient):
                     )
 
                 for hook in self._event_hooks["request"]:
-                    hook(request)
+                    _invoke_sync_event_hook(hook, request)
             except BaseException:
                 if isinstance(request.stream, SyncByteStream):
                     _close_request_stream_on_error(request.stream)
@@ -1483,7 +1493,7 @@ class Client(BaseClient):
             try:
                 response.history = list(history)
                 for hook in self._event_hooks["response"]:
-                    hook(response)
+                    _invoke_sync_event_hook(hook, response)
 
                 if not response.has_redirect_location:
                     return response

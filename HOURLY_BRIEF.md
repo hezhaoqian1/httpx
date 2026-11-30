@@ -1,6 +1,6 @@
 # HTTPX Hardening Lab — Executive Overview & Hourly Brief
 
-- **Updated**: `2026-11-30 16:16 +08:00` | **Branch**: `ai-lab/httpx-hardening` (base `encode/httpx@e347fb5`, HTTPX `0.29.0`; **163 commits** total; fork remote `github` push handled by user once local credentials are ready)
+- **Updated**: `2026-11-30 17:26 +08:00` | **Branch**: `ai-lab/httpx-hardening` (base `encode/httpx@e347fb5`, HTTPX `0.29.0`; **164 commits** total; fork remote `github` push handled by user once local credentials are ready)
 - **Quality Gate**: Every commit passes `ruff format --diff`, `ruff check`, `mypy --strict` (**5 typed / 0 bare `# type: ignore`** in `httpx/`), single-process `pytest` + **100% stmt+branch coverage** on modified/lab lines, AND explicit independent read-only reviewer `VERDICT: APPROVE`.
 
 > ## Executive Summary (Relative to Upstream `encode/httpx@e347fb5`)
@@ -13,11 +13,11 @@
 > - **Static Typing & Complexity (`PR-11`)**: Eliminated 5 of 10 `# type: ignore`s (**0 bare ignores** in `httpx/`), fixed CLI empty-`cookies` `DeprecationWarning` (`tests/test_main.py` 10/10 green), slashed `urlparse` cyclomatic complexity **`50 → 16 (-68%)`**.
 > - **Decoder Exception-Swallowing Audit — Final Conclusion (CLOSED, 0 Remaining Paths)**: Exhaustive audit of `httpx/_decoders.py`, `httpx/_models.py`, and all 155 `except`/`errors=` sites across `httpx/` plus adversarial live probes (1-byte same/next-chunk trailing `0x00`/`0x06`/`0xff`, multi-member truncation, corrupt CRC/ISIZE/Adler-32/xxhash, Zstd skippable+garbage, split-chunk BOM-less UTF-16/32, non-text/disallowed codecs) confirmed **all discovered swallowing/silent-degradation paths are fixed and closed** across PR-15A (`86bba3a`), PR-15B (`131339b`), and PR-17B (`5e39b75`); every corrupt/truncated stream raises `DecodingError`/`LookupError` and closes the underlying stream deterministically.
 > - **Ready to Submit Upstream Right Now**:
->   - **30 standalone `encode/httpx` PR branches cut cleanly from `origin/master@e347fb5`** (3 already pushed to `github` fork + 27 locally verified & `APPROVE`d, ready to push once GCM re-auth completes): see Section 1 below and [UPSTREAM_CANDIDATES.md](file:///D:/oss-labs/httpx/UPSTREAM_CANDIDATES.md).
+>   - **33 standalone `encode/httpx` PR branches cut cleanly from `origin/master@e347fb5`** (3 already pushed to `github` fork + 30 locally verified & `APPROVE`d, ready to push once GCM re-auth completes): see Section 1 below and [UPSTREAM_CANDIDATES.md](file:///D:/oss-labs/httpx/UPSTREAM_CANDIDATES.md).
 >   - **Full upstream candidate catalogue + `encode/httpcore` unified patch (`D3`) & `agronholm/anyio` proposal (`D2`)**: documented with reproducers, risk matrices, and benchmarks in [UPSTREAM_CANDIDATES.md](file:///D:/oss-labs/httpx/UPSTREAM_CANDIDATES.md).
 
 ## 1. Standalone Upstream PR Branches Cut on `origin/master@e347fb5` (Ready for `encode/httpx` PRs)
-All **30** branches are cut directly from latest upstream `origin/master` (`e347fb5`), contain zero lab docs, passed `ruff`, `mypy --strict`, 100% modified-line coverage, upstream offline pytest, and independent read-only reviewer `VERDICT: APPROVE` (never pushed to `origin`):
+All **33** branches are cut directly from latest upstream `origin/master` (`e347fb5`), contain zero lab docs, passed `ruff`, `mypy --strict`, 100% modified-line coverage, upstream offline pytest, and independent read-only reviewer `VERDICT: APPROVE` (never pushed to `origin`):
 
 | # | Branch | Commit | Scope | Upstream Offline Pytest | Push Status (`github`) |
 |---:|---|---|---|---|---|
@@ -51,6 +51,9 @@ All **30** branches are cut directly from latest upstream `origin/master` (`e347
 | 28 | `upstream/fix-chunk-size-validation` | `ab51a66` | `httpx/_decoders.py`, `httpx/_models.py`, `tests/test_decoders.py`, `tests/models/test_responses.py` | **161 passed** | Local ready |
 | 29 | `upstream/fix-asgi-receive-after-response-complete` | `bb199b9` | `httpx/_transports/asgi.py`, `tests/test_asgi.py` | **30 passed** | Local ready |
 | 30 | `upstream/fix-encode-host-percent-case` | `37ee5ba` | `httpx/_urlparse.py`, `tests/models/test_url.py` | **663 passed (563 WHATWG)** | Local ready |
+| 31 | `upstream/fix-nonseekable-gzip-upload-truncation` | `1187bc9` | `httpx/_utils.py`, `httpx/_multipart.py`, `tests/test_utils.py`, `tests/test_multipart.py`, `tests/test_content.py` | **952 passed** | Local ready |
+| 32 | `upstream/fix-cookiejar-thread-safety` | `945c06f` | `httpx/_models.py`, `tests/models/test_cookies.py` | **141 passed** | Local ready |
+| 33 | `upstream/fix-bytestream-subclass-cleanup` | `8c04a7d` | `httpx/_models.py`, `tests/models/test_requests.py` | **296 passed, 1 skipped** | Local ready |
 
 ## 2. Formal 5-Round `httpcore` O(1) `AsyncConnectionPool` Prototype Proof (`proto_httpcore_pool.py --rounds 5 --profile`)
 Rotating paired same-process rounds against `127.0.0.1:0` `h11` loopback (`httpcore 1.0.9`, `aiohttp 3.14.5`, `trust_env=False`, zero edits to `venv/` or `httpx/`):

@@ -2468,7 +2468,14 @@ class AsyncClient(BaseClient):
             raise
 
         if not isinstance(response.stream, AsyncByteStream):
-            await _aclose_request_stream_on_error(request.stream)
+            try:
+                if isinstance(response.stream, SyncByteStream):
+                    try:
+                        response.close()
+                    except Exception:
+                        pass
+            finally:
+                await _aclose_request_stream_on_error(request.stream)
             raise RuntimeError(
                 "Attempted to return a sync response stream from an async transport."
             )

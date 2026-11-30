@@ -193,8 +193,12 @@ def _normalize_timeout_extension(
 
     updated: dict[str, typing.Any] | None = None
     for key, value in timeout.items():
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
+        if value is None:
             continue
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise TypeError(f"Invalid timeout value for {key!r}: {value!r}")
+        if math.isnan(value):
+            raise ValueError(f"Timeout value for {key!r} must not be NaN.")
         if value == math.inf:
             if updated is None:
                 updated = dict(timeout)

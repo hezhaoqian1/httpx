@@ -237,9 +237,9 @@ def test_pr37a_normalize_timeout_extension_fast_path_and_non_mutation() -> None:
     ext_none: dict[str, typing.Any] = {"timeout": None}
     assert _normalize_timeout_extension(ext_none, clamp_negative=True) is ext_none
 
-    # Normal positive finite / None / bool values return exact original object
+    # Normal positive finite / None values return exact original object
     ext_fast: dict[str, typing.Any] = {
-        "timeout": {"connect": 5.0, "read": None, "write": 1, "pool": True}
+        "timeout": {"connect": 5.0, "read": None, "write": 1, "pool": 2.0}
     }
     assert _normalize_timeout_extension(ext_fast, clamp_negative=False) is ext_fast
     assert _normalize_timeout_extension(ext_fast, clamp_negative=True) is ext_fast

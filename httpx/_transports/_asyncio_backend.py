@@ -57,12 +57,16 @@ async def _await_with_timeout(
 ) -> _T:
     if timeout is None:
         return await coro
-    if math.isnan(timeout):
+    try:
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+            raise TypeError(f"Invalid timeout value: {timeout!r}")
+        if math.isnan(timeout):
+            raise ValueError("Timeout must not be NaN.")
+        if timeout <= 0:
+            raise TimeoutError()
+    except BaseException:
         coro.close()
-        raise ValueError("Timeout must not be NaN.")
-    if timeout <= 0:
-        coro.close()
-        raise TimeoutError()
+        raise
 
     task = loop.create_task(coro)
     timed_out = False

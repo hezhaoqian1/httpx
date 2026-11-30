@@ -535,6 +535,24 @@ def _validate_retries(retries: int) -> int:
     return retries
 
 
+def _validate_proxy(proxy: ProxyTypes | None) -> Proxy | None:
+    if proxy is None:
+        return None
+    if isinstance(proxy, (str, URL)):
+        return Proxy(url=proxy)
+    if not isinstance(proxy, Proxy):
+        raise TypeError(
+            "Invalid type for 'proxy'. Expected str, URL, or Proxy,"
+            f" got {type(proxy).__name__}."
+        )
+    return proxy
+
+
+def _validate_http_versions(http1: bool, http2: bool) -> None:
+    if not http1 and not http2:
+        raise ValueError("At least one of 'http1' or 'http2' must be enabled.")
+
+
 class HTTPTransport(BaseTransport):
     def __init__(
         self,
@@ -551,13 +569,14 @@ class HTTPTransport(BaseTransport):
         socket_options: typing.Iterable[SOCKET_OPTION] | None = None,
     ) -> None:
         retries = _validate_retries(retries)
+        _validate_http_versions(http1, http2)
+        proxy = _validate_proxy(proxy)
 
         import httpcore
 
         self._httpcore_request = httpcore.Request
         self._httpcore_url = httpcore.URL
 
-        proxy = Proxy(url=proxy) if isinstance(proxy, (str, URL)) else proxy
         ssl_context = create_ssl_context(verify=verify, cert=cert, trust_env=trust_env)
 
         self._proxy_port: int | None = proxy.url.port if proxy is not None else None
@@ -770,13 +789,14 @@ class AsyncHTTPTransport(AsyncBaseTransport):
         network_backend: httpcore.AsyncNetworkBackend | None = None,
     ) -> None:
         retries = _validate_retries(retries)
+        _validate_http_versions(http1, http2)
+        proxy = _validate_proxy(proxy)
 
         import httpcore
 
         self._httpcore_request = httpcore.Request
         self._httpcore_url = httpcore.URL
 
-        proxy = Proxy(url=proxy) if isinstance(proxy, (str, URL)) else proxy
         ssl_context = create_ssl_context(verify=verify, cert=cert, trust_env=trust_env)
         self._uds = (
             uds if proxy is None or proxy.url.scheme in ("http", "https") else None

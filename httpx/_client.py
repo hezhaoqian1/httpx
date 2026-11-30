@@ -1458,9 +1458,8 @@ class Client(BaseClient):
                 if not response.has_redirect_location:
                     return response
 
-                next_request = self._build_redirect_request(request, response)
-
                 if follow_redirects:
+                    next_request = self._build_redirect_request(request, response)
                     response.read()
                     prev_stream = request.stream
                     request = next_request
@@ -1469,7 +1468,12 @@ class Client(BaseClient):
                     if next_request.stream is not prev_stream:
                         _close_sync_request_stream(prev_stream)
                 else:
-                    response.next_request = next_request
+                    try:
+                        response.next_request = self._build_redirect_request(
+                            request, response
+                        )
+                    except RemoteProtocolError:
+                        response.next_request = None
                     return response
 
             except BaseException as exc:
@@ -2328,9 +2332,8 @@ class AsyncClient(BaseClient):
                 if not response.has_redirect_location:
                     return response
 
-                next_request = self._build_redirect_request(request, response)
-
                 if follow_redirects:
+                    next_request = self._build_redirect_request(request, response)
                     await response.aread()
                     prev_stream = request.stream
                     request = next_request
@@ -2339,7 +2342,12 @@ class AsyncClient(BaseClient):
                     if next_request.stream is not prev_stream:
                         await _aclose_async_request_stream(prev_stream)
                 else:
-                    response.next_request = next_request
+                    try:
+                        response.next_request = self._build_redirect_request(
+                            request, response
+                        )
+                    except RemoteProtocolError:
+                        response.next_request = None
                     return response
 
             except BaseException as exc:

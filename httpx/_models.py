@@ -3038,6 +3038,30 @@ class Cookies(typing.MutableMapping[str, str]):
                 return True
         return False
 
+    def __eq__(self, other: object) -> bool:
+        if self is other:
+            return True
+        if isinstance(other, Cookies):
+            with _cookie_jar_lock(self.jar):
+                self_items = [(c.domain, c.path, c.name, c.value) for c in self.jar]
+            with _cookie_jar_lock(other.jar):
+                other_items = [(c.domain, c.path, c.name, c.value) for c in other.jar]
+            return len(self_items) == len(other_items) and set(self_items) == set(
+                other_items
+            )
+        if isinstance(other, Mapping):
+            with _cookie_jar_lock(self.jar):
+                self_cookies = list(self.jar)
+            if len(self_cookies) != len(other):
+                return False
+            self_map: dict[str, str] = {}
+            for cookie in self_cookies:
+                if cookie.name in self_map:
+                    return False
+                self_map[cookie.name] = "" if cookie.value is None else cookie.value
+            return self_map == dict(other)
+        return NotImplemented
+
     def __repr__(self) -> str:
         with _cookie_jar_lock(self.jar):
             cookies_repr = ", ".join(

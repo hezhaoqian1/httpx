@@ -3,7 +3,7 @@ from __future__ import annotations
 import typing
 from types import TracebackType
 
-from .._models import Request, Response
+from .._models import Request, Response, _shield_cancellation
 
 T = typing.TypeVar("T", bound="BaseTransport")
 A = typing.TypeVar("A", bound="AsyncBaseTransport")
@@ -72,7 +72,8 @@ class AsyncBaseTransport:
         exc_value: BaseException | None = None,
         traceback: TracebackType | None = None,
     ) -> None:
-        await self.aclose()
+        with _shield_cancellation():
+            await self.aclose()
 
     async def handle_async_request(
         self,

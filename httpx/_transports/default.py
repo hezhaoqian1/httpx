@@ -898,7 +898,7 @@ class AsyncHTTPTransport(AsyncBaseTransport):
         exc_value: BaseException | None = None,
         traceback: TracebackType | None = None,
     ) -> None:
-        with _MAP_HTTPCORE_EXCEPTIONS:
+        with _shield_cancellation(), _MAP_HTTPCORE_EXCEPTIONS:
             await self._pool.__aexit__(exc_type, exc_value, traceback)
 
     async def handle_async_request(
@@ -969,5 +969,5 @@ class AsyncHTTPTransport(AsyncBaseTransport):
         )
 
     async def aclose(self) -> None:
-        with _MAP_HTTPCORE_EXCEPTIONS:
+        with _shield_cancellation(), _MAP_HTTPCORE_EXCEPTIONS:
             await self._pool.aclose()

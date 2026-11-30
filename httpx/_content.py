@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import collections.abc
 import inspect
-import io
 import warnings
 from json import dumps as json_dumps
 from typing import (
@@ -29,7 +28,12 @@ from ._types import (
     ResponseContent,
     SyncByteStream,
 )
-from ._utils import _is_seekable_filelike, peek_filelike_length, primitive_value_to_str
+from ._utils import (
+    _is_seekable_filelike,
+    _is_text_mode_stream,
+    peek_filelike_length,
+    primitive_value_to_str,
+)
 
 __all__ = ["ByteStream"]
 
@@ -250,14 +254,6 @@ def encode_content(
         headers = {"Content-Length": str(content_length)} if body else {}
         return headers, ByteStream(body)
 
-    if isinstance(content, io.TextIOBase) or isinstance(
-        getattr(content, "file", None), io.TextIOBase
-    ):
-        raise TypeError(
-            "Expected bytes or bytes-like object, or a binary file-like object, "
-            "not a text-mode stream."
-        )
-
     if isinstance(content, ByteStream):
         headers = (
             {"Content-Length": str(len(content._stream))} if content._stream else {}
@@ -275,6 +271,12 @@ def encode_content(
         else:
             headers = {"Content-Length": str(content_length_or_none)}
         return headers, content
+
+    if _is_text_mode_stream(content):
+        raise TypeError(
+            "Expected bytes or bytes-like object, or a binary file-like object, "
+            "not a text-mode stream."
+        )
 
     if isinstance(content, Iterable) and not isinstance(content, dict):
         # `not isinstance(content, dict)` is a bit oddly specific, but it

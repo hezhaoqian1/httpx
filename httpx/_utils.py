@@ -5,6 +5,7 @@ import ipaddress
 import os
 import re
 import stat
+import tempfile
 import typing
 from urllib.request import getproxies
 
@@ -114,6 +115,19 @@ def to_bytes_or_str(value: str, match_type_of: typing.AnyStr) -> typing.AnyStr:
 
 def unquote(value: str) -> str:
     return value[1:-1] if len(value) >= 2 and value[0] == value[-1] == '"' else value
+
+
+def _is_text_mode_stream(stream: typing.Any) -> bool:
+    if isinstance(stream, io.TextIOBase):
+        return True
+    inner = (
+        getattr(stream, "_file", None)
+        if isinstance(stream, tempfile.SpooledTemporaryFile)
+        else stream
+    )
+    if isinstance(inner, io.TextIOBase):
+        return True
+    return isinstance(getattr(inner, "file", None), io.TextIOBase)
 
 
 def _is_seekable_filelike(stream: typing.Any) -> bool:

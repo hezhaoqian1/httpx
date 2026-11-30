@@ -1229,11 +1229,9 @@ class Response:
             default_headers, stream = encode_response(content, text, html, json)
             self._prepare(default_headers)
             self.stream = stream
-            if isinstance(stream, ByteStream):
+            if type(stream) is ByteStream:
                 # Load the response body, except for streaming content.
-                can_fast_read = (
-                    type(stream) is ByteStream and type(stream._stream) is bytes
-                )
+                can_fast_read = type(stream._stream) is bytes
                 if can_fast_read and type(self) is not Response:
                     cls = type(self)
                     can_fast_read = (

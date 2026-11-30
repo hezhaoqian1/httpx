@@ -123,9 +123,12 @@ async def test_pr25a_buffered_init_state_parity_and_immutability() -> None:
     assert direct_bs.is_closed is True
     assert direct_bs.is_stream_consumed is True
 
-    # ByteStream subclass MUST fall back to self.read()
+    # ByteStream subclass remains streaming (PR-42A / PR-44H) until explicitly read()
     custom_bs = _CustomByteStream(b"custom-bs")
     resp_custom_bs = httpx.Response(200, content=custom_bs)
+    assert resp_custom_bs.is_stream_consumed is False
+    assert resp_custom_bs.is_closed is False
+    assert resp_custom_bs.read() == b"custom-bs"
     assert resp_custom_bs.content == b"custom-bs"
     assert custom_bs.iter_called is True
     assert custom_bs.close_called is True

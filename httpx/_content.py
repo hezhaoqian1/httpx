@@ -254,7 +254,7 @@ def encode_content(
         headers = {"Content-Length": str(content_length)} if body else {}
         return headers, ByteStream(body)
 
-    if isinstance(content, ByteStream):
+    if type(content) is ByteStream:
         headers = (
             {"Content-Length": str(len(content._stream))} if content._stream else {}
         )

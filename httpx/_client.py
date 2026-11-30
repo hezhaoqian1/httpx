@@ -136,6 +136,11 @@ def _has_explicit_port(location: str) -> bool:
     if authority_match is None:
         return False
     host_port = authority_match.group(1).rpartition("@")[2]
+    if host_port.startswith("["):
+        _, bracket, rest = host_port.partition("]")
+        if not bracket:
+            return False
+        return rest.startswith(":") and len(rest) > 1
     _, sep, port = host_port.partition(":")
     return bool(sep and port)
 

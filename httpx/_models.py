@@ -2955,8 +2955,18 @@ class Cookies(typing.MutableMapping[str, str]):
     def __contains__(self, name: object) -> bool:
         if not isinstance(name, str):
             return False
+        if type(self.jar) in (CookieJar, _StrictCookieJar):
+            with _cookie_jar_lock(self.jar):
+                for domains in self.jar.__dict__["_cookies"].values():
+                    for cookies in domains.values():
+                        if name in cookies:
+                            return True
+            return False
         with _cookie_jar_lock(self.jar):
-            return any(cookie.name == name for cookie in self.jar)
+            for cookie in self.jar:
+                if cookie.name == name:
+                    return True
+        return False
 
     def __len__(self) -> int:
         with _cookie_jar_lock(self.jar):

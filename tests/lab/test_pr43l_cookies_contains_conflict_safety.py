@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import http.cookiejar
 import threading
 
 import pytest
@@ -37,6 +38,16 @@ def test_pr43l_cookies_contains_handles_multi_domain_multi_path_and_non_str() ->
     resp = httpx.Response(200, request=req, headers=[("Set-Cookie", "flag")])
     cookies.extract_cookies(resp)
     assert ("flag" in cookies) is True
+
+    # Custom CookieJar subclass falls back to locked iteration cleanly
+    class _CustomJar(http.cookiejar.CookieJar):
+        pass
+
+    custom_cookies = httpx.Cookies(_CustomJar())
+    custom_cookies.set("alpha", "1", domain="a.example.com")
+    custom_cookies.set("alpha", "2", domain="b.example.com")
+    assert ("alpha" in custom_cookies) is True
+    assert ("missing" in custom_cookies) is False
 
 
 def test_pr43l_cookies_contains_thread_safe_under_concurrent_mutations() -> None:

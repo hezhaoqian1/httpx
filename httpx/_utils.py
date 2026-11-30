@@ -119,6 +119,8 @@ def unquote(value: str) -> str:
 
 
 def _is_text_mode_stream(stream: typing.Any) -> bool:
+    if type(stream) in (io.BytesIO, io.BufferedReader, io.FileIO):
+        return False
     if isinstance(stream, io.TextIOBase):
         return True
     inner = (

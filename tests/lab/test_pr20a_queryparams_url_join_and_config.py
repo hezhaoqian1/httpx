@@ -62,7 +62,10 @@ def test_pr20a_url_join_prevents_schemeless_colon_path_hijack() -> None:
     joined_single = single_seg_base.join(httpx.URL(path="foo:bar"))
     assert joined_single.scheme == ""
     assert joined_single.host == ""
-    assert joined_single.path == "foo:bar"
+    # RFC 3986 §4.2 (PR-43K): scheme-like first segment is disambiguated with './'
+    # at parse/join time so u.path, str(u), and URL(str(u)) agree canonically.
+    assert joined_single.path == "./foo:bar"
+    assert joined_single == httpx.URL(str(joined_single))
 
     # Authority-only base (empty path) + relative colon-path URL
     bare_base = httpx.URL("https://trusted.example.test")

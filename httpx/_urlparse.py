@@ -322,15 +322,6 @@ class ParseResult(typing.NamedTuple):
             # WHATWG URL Standard §4.5: prevent authority smuggling when
             # serializing a schemed URL with an empty authority and a '//' path.
             path = f"/.{path}"
-        elif (
-            not self.scheme
-            and not authority
-            and ":" in path
-            and _RELATIVE_SCHEME_PREFIX_RE.match(path) is not None
-        ):
-            # RFC 3986 §4.2: prevent scheme smuggling when serializing a
-            # relative-path reference whose first segment could parse as a scheme.
-            path = f"./{path}"
         return "".join(
             [
                 f"{self.scheme}:" if self.scheme else "",
@@ -673,6 +664,15 @@ def urlparse(url: str = "", **kwargs: str | None) -> ParseResult:
     validate_path(path, has_scheme=has_scheme, has_authority=has_authority)
     if (has_scheme or has_authority) and "." in path:
         path = normalize_path(path)
+    elif (
+        not has_scheme
+        and not has_authority
+        and ":" in path
+        and _RELATIVE_SCHEME_PREFIX_RE.match(path) is not None
+    ):
+        # RFC 3986 §4.2: disambiguate a relative-path reference whose first
+        # segment could parse as a scheme by prepending './' at parse time.
+        path = f"./{path}"
 
     parsed_path = (
         path if _PATH_UNSAFE_SEARCH(path) is None else quote(path, safe=PATH_SAFE)

@@ -45,23 +45,24 @@ def test_pr21c_url_join_prevents_base_authority_and_scheme_hijacks() -> None:
     assert joined_dotdot.host == ""
     assert joined_dotdot.path == "//evil.com/d"
 
-    # Relative base with colon in first segment MUST NOT hijack scheme or drop prefix
+    # Relative base with colon in first segment MUST NOT hijack scheme or drop prefix;
+    # RFC 3986 §4.2 (PR-43K) canonicalizes the scheme-like first segment with './'.
     base_colon = httpx.URL(path="foo:bar/a")
 
     colon_empty = base_colon.join("")
     assert colon_empty.scheme == ""
     assert colon_empty.host == ""
-    assert colon_empty.path == "foo:bar/a"
+    assert colon_empty.path == "./foo:bar/a"
 
     colon_rel = base_colon.join("b")
     assert colon_rel.scheme == ""
     assert colon_rel.host == ""
-    assert colon_rel.path == "foo:bar/b"
+    assert colon_rel.path == "./foo:bar/b"
 
     colon_query = base_colon.join("?q=1")
     assert colon_query.scheme == ""
     assert colon_query.host == ""
-    assert colon_query.path == "foo:bar/a"
+    assert colon_query.path == "./foo:bar/a"
     assert colon_query.query == b"q=1"
 
     colon_parent = base_colon.join("../c")

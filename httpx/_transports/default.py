@@ -181,6 +181,11 @@ async def _aclose_request_stream_on_error(stream: AsyncByteStream) -> None:
             await stream.aclose()
 
 
+# Signed 32-bit millisecond ceiling of poll(2) / Winsock timeval (2**31 - 1 ms);
+# strictly below threading.TIMEOUT_MAX on all supported platforms.
+_MAX_FINITE_TIMEOUT = 2_147_483.0
+
+
 def _normalize_timeout_extension(
     extensions: typing.MutableMapping[str, typing.Any],
     *,
@@ -198,9 +203,9 @@ def _normalize_timeout_extension(
             continue
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise TypeError(f"Invalid timeout value for {key!r}: {value!r}")
-        if math.isnan(value):
+        if isinstance(value, float) and math.isnan(value):
             raise ValueError(f"Timeout value for {key!r} must not be NaN.")
-        if value == math.inf:
+        if value > _MAX_FINITE_TIMEOUT:
             if updated is None:
                 updated = dict(timeout)
             updated[key] = None

@@ -961,15 +961,20 @@ class Headers(typing.MutableMapping[str, str]):
     def __eq__(self, other: typing.Any) -> bool:
         if other is None or isinstance(other, (str, bytes)):
             return False
-        try:
-            other_headers = Headers(other)
-        except (ValueError, TypeError):
-            return False
+        self_encoding = self.encoding
+        if isinstance(other, Headers):
+            other_headers = other
+        else:
+            try:
+                other_headers = Headers(other, encoding=self_encoding)
+            except (ValueError, TypeError):
+                return False
 
-        if self._encoding is None:
-            _ = self.encoding
-        if other_headers._encoding is None:
-            _ = other_headers.encoding
+        if self_encoding != other_headers.encoding:
+            try:
+                return sorted(self.multi_items()) == sorted(other_headers.multi_items())
+            except UnicodeDecodeError:
+                return False
 
         self_list = [(key, value) for _, key, value in self._list]
         other_list = [(key, value) for _, key, value in other_headers._list]

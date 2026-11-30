@@ -129,6 +129,38 @@ def test_pr44g_underscore_headers_do_not_spoof_content_type_or_length() -> None:
         assert env_both["CONTENT_LENGTH"] == "2"
         assert env_both["HTTP_TRANSFER_ENCODING"] == "custom"
 
+        # Mixed-case underscore headers (cOnTeNt_TyPe/LeNgTh, tRaNsFeR_eNcOdInG)
+        req_mixed_underscore = httpx.Request(
+            "POST",
+            "http://wsgi.test/mixed-underscore",
+            headers=[
+                ("tRaNsFeR-eNcOdInG", "ChUnKeD"),
+                ("cOnTeNt-TyPe", "text/plain"),
+                ("cOnTeNt_TyPe", "text/spoofed"),
+                ("cOnTeNt_LeNgTh", "999"),
+                ("tRaNsFeR_eNcOdInG", "keep-me"),
+            ],
+            stream=_RawSyncStream((b"mixed",)),
+        )
+        r_mu = client.send(req_mixed_underscore)
+        assert r_mu.status_code == 200
+        assert r_mu.content == b"mixed"
+        env_mu = captured[-1]
+        assert env_mu["CONTENT_LENGTH"] == "5"
+        assert env_mu["CONTENT_TYPE"] == "text/plain"
+        assert env_mu["HTTP_CONTENT_TYPE"] == "text/spoofed"
+        assert env_mu["HTTP_CONTENT_LENGTH"] == "999"
+        assert env_mu["HTTP_TRANSFER_ENCODING"] == "keep-me"
+
+        r_mixed_get_u = client.get(
+            "http://wsgi.test/mixed-underscore-get",
+            headers={"tRaNsFeR_eNcOdInG": "ChUnKeD"},
+        )
+        assert r_mixed_get_u.status_code == 200
+        env_mgu = captured[-1]
+        assert env_mgu["HTTP_TRANSFER_ENCODING"] == "ChUnKeD"
+        assert "CONTENT_LENGTH" not in env_mgu
+
 
 # ---------------------------------------------------------------------------
 # 2. Chunked / streaming POST bodies populate CONTENT_LENGTH and drop
@@ -271,6 +303,39 @@ def test_pr44g_chunked_and_streaming_post_populates_content_length() -> None:
         env_dup_cc = captured[-1]
         assert env_dup_cc["CONTENT_LENGTH"] == "5"
         assert "HTTP_TRANSFER_ENCODING" not in env_dup_cc
+
+        # (g) Mixed-case header names & values (tRaNsFeR-eNcOdInG / cOnTeNt-*)
+        req_mixed = httpx.Request(
+            "POST",
+            "http://wsgi.test/mixed-case",
+            headers=[
+                ("tRaNsFeR-eNcOdInG", "ChUnKeD"),
+                ("cOnTeNt-TyPe", "text/plain"),
+            ],
+            stream=_RawSyncStream((b"mixed",)),
+        )
+        r_mixed = client.send(req_mixed)
+        assert r_mixed.status_code == 200
+        assert r_mixed.content == b"mixed"
+        env_mixed = captured[-1]
+        assert env_mixed["CONTENT_LENGTH"] == "5"
+        assert env_mixed["CONTENT_TYPE"] == "text/plain"
+        assert "HTTP_TRANSFER_ENCODING" not in env_mixed
+
+        req_mixed_multi = httpx.Request(
+            "POST",
+            "http://wsgi.test/mixed-multi",
+            headers=[
+                ("TRANSFER-ENCODING", "gzip, ChUnKeD"),
+            ],
+            stream=_RawSyncStream((b"ok",)),
+        )
+        r_mixed_multi = client.send(req_mixed_multi)
+        assert r_mixed_multi.status_code == 200
+        assert r_mixed_multi.content == b"ok"
+        env_mixed_multi = captured[-1]
+        assert env_mixed_multi["CONTENT_LENGTH"] == "2"
+        assert env_mixed_multi["HTTP_TRANSFER_ENCODING"] == "gzip"
 
 
 # ---------------------------------------------------------------------------

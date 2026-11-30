@@ -8,7 +8,7 @@ import typing
 import urllib.parse
 
 from .._content import ByteStream
-from .._models import Request, Response
+from .._models import Request, Response, _snapshot_bytes
 from .._types import SyncByteStream
 from .base import BaseTransport
 
@@ -16,15 +16,17 @@ if typing.TYPE_CHECKING:
     from _typeshed import OptExcInfo  # pragma: no cover
     from _typeshed.wsgi import WSGIApplication  # pragma: no cover
 
-_T = typing.TypeVar("_T")
-
 
 __all__ = ["WSGITransport"]
 
 
-def _skip_leading_empty_chunks(body: typing.Iterable[_T]) -> typing.Iterable[_T]:
+def _skip_leading_empty_chunks(
+    body: typing.Iterable[bytes],
+) -> typing.Iterable[bytes]:
     body = iter(body)
     for chunk in body:
+        if type(chunk) is not bytes:
+            chunk = _snapshot_bytes(chunk)
         if chunk:
             return itertools.chain([chunk], body)
     return []
@@ -58,12 +60,15 @@ class WSGIByteStream(SyncByteStream):
         self._raise_app_exceptions = raise_app_exceptions
         self._close = getattr(result, "close", None)
         self._iterator_close: typing.Callable[[], typing.Any] | None = None
-        self._written_chunks: collections.deque[bytes] = (
-            written_chunks
-            if isinstance(written_chunks, collections.deque)
-            else collections.deque(written_chunks)
-        )
         try:
+            self._written_chunks: collections.deque[bytes] = (
+                written_chunks
+                if isinstance(written_chunks, collections.deque)
+                else collections.deque(
+                    chunk if type(chunk) is bytes else _snapshot_bytes(chunk)
+                    for chunk in written_chunks
+                )
+            )
             iterator = iter(result)
             if iterator is not result:
                 self._iterator_close = getattr(iterator, "close", None)
@@ -79,6 +84,8 @@ class WSGIByteStream(SyncByteStream):
             for part in self._result:
                 while self._written_chunks:
                     yield self._written_chunks.popleft()
+                if type(part) is not bytes:
+                    part = _snapshot_bytes(part)
                 yield part
             while self._written_chunks:
                 yield self._written_chunks.popleft()
@@ -202,9 +209,10 @@ class WSGITransport(BaseTransport):
 
         def write(data: bytes) -> None:
             nonlocal headers_sent
+            chunk = data if type(data) is bytes else _snapshot_bytes(data)
             headers_sent = True
-            if data:
-                written_chunks.append(bytes(data))
+            if chunk:
+                written_chunks.append(chunk)
 
         def start_response(
             status: str,

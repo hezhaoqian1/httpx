@@ -14,6 +14,7 @@ import idna
 
 from ._exceptions import ProtocolError
 from ._models import (
+    _ASCII_COMPATIBLE_ENCODINGS,
     Cookies,
     Headers,
     Request,
@@ -246,17 +247,28 @@ def _merge_response_cookies(request: Request, response: Response) -> None:
     )
     tracker_cookies = Cookies(tracker_jar)
     step_request = response._request or request
-    for raw_name, raw_val in response.headers.raw:
-        if raw_name.lower() in (b"set-cookie", b"set-cookie2"):
-            step_response = Response(
-                response.status_code,
-                headers=Headers(
-                    [(raw_name, raw_val)],
-                    encoding=response.headers.encoding,
-                ),
-                request=step_request,
-            )
-            tracker_cookies.extract_cookies(step_response)
+    header_encoding = response.headers.encoding
+    if header_encoding.lower() in _ASCII_COMPATIBLE_ENCODINGS:
+        for raw_name, raw_val in response.headers.raw:
+            if raw_name.lower() in (b"set-cookie", b"set-cookie2"):
+                step_response = Response(
+                    response.status_code,
+                    headers=Headers(
+                        [(raw_name, raw_val)],
+                        encoding=header_encoding,
+                    ),
+                    request=step_request,
+                )
+                tracker_cookies.extract_cookies(step_response)
+    else:
+        for name, val in response.headers.multi_items():
+            if name.lower() in ("set-cookie", "set-cookie2"):
+                step_response = Response(
+                    response.status_code,
+                    headers=Headers([(name, val)], encoding="utf-8"),
+                    request=step_request,
+                )
+                tracker_cookies.extract_cookies(step_response)
 
     existing_cookies = request.headers.get_list("cookie")
     if not existing_cookies:

@@ -984,7 +984,7 @@ class Request:
                 content_type: str | None = self.headers.get("content-type")
                 if content_type:
                     boundary = get_multipart_boundary_from_content_type(
-                        content_type=content_type.encode(self.headers.encoding)
+                        content_type=content_type.encode("utf-8")
                     )
             headers, stream = encode_request(
                 content=content,

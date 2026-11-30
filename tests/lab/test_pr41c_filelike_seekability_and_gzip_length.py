@@ -882,3 +882,50 @@ def test_pr41c_non_stream_raw_attr_and_cyclic_lying_leaf_and_readinto_only() -> 
             return True
 
     assert _is_seekable_filelike(_OuterWrappingReadinto()) is False
+
+
+def test_pr41c_regular_disk_file_deduplicates_fstat_calls(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payload = b"FSTAT_DEDUP_DISK_FILE_PAYLOAD"
+    raw_path = tmp_path / "plain.bin"
+    raw_path.write_bytes(payload)
+    gz_path = tmp_path / "wrapped.bin.gz"
+    gz_path.write_bytes(gzip.compress(payload))
+
+    fstat_calls = 0
+    real_fstat = os.fstat
+
+    def _counting_fstat(fd: int) -> os.stat_result:
+        nonlocal fstat_calls
+        fstat_calls += 1
+        return real_fstat(fd)
+
+    monkeypatch.setattr(os, "fstat", _counting_fstat)
+
+    # 1. BufferedReader(FileIO) -> exactly 1 os.fstat() call
+    with raw_path.open("rb") as f_rb:
+        fstat_calls = 0
+        assert peek_filelike_length(f_rb) == len(payload)
+        assert fstat_calls == 1
+
+    # 2. BufferedRandom(FileIO) -> exactly 1 os.fstat() call
+    with raw_path.open("r+b") as f_rpb:
+        fstat_calls = 0
+        assert peek_filelike_length(f_rpb) == len(payload)
+        assert fstat_calls == 1
+
+    # 3. Raw FileIO (buffering=0) -> exactly 1 os.fstat() call
+    with raw_path.open("rb", buffering=0) as f_raw:
+        fstat_calls = 0
+        assert peek_filelike_length(f_raw) == len(payload)
+        assert fstat_calls == 1
+
+    # 4. GzipFile(BufferedReader(FileIO)) -> deduplicates shared fd (1 fstat)
+    with gz_path.open("rb") as f_gz_disk:
+        gz = gzip.GzipFile(fileobj=f_gz_disk, mode="rb")
+        fstat_calls = 0
+        assert peek_filelike_length(gz) == len(payload)
+        assert fstat_calls == 1
+        assert gz.read() == payload

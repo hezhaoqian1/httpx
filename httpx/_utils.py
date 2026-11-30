@@ -124,6 +124,7 @@ def _is_seekable_filelike(stream: typing.Any) -> bool:
     """
     seen: set[int] = set()
     cur: typing.Any = stream
+    prev_regular_fd: int | None = None
     while cur is not None and id(cur) not in seen:
         seen.add(id(cur))
         if type(cur) is io.BytesIO:
@@ -131,13 +132,16 @@ def _is_seekable_filelike(stream: typing.Any) -> bool:
         is_regular_fd = False
         try:
             fd = cur.fileno()
-            st = os.fstat(fd)
+            if prev_regular_fd is not None and fd == prev_regular_fd:
+                is_regular_fd = True
+            else:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    return False
+                is_regular_fd = True
+                prev_regular_fd = fd
         except (AttributeError, OSError):
             pass
-        else:
-            if not stat.S_ISREG(st.st_mode):
-                return False
-            is_regular_fd = True
         seekable_fn = getattr(cur, "seekable", None)
         if callable(seekable_fn):
             try:
@@ -145,7 +149,13 @@ def _is_seekable_filelike(stream: typing.Any) -> bool:
                     return False
             except (AttributeError, OSError):
                 return False
-        if is_regular_fd and type(cur) is io.FileIO:
+        if is_regular_fd and (
+            type(cur) is io.FileIO
+            or (
+                type(cur) in (io.BufferedReader, io.BufferedRandom)
+                and type(cur.raw) is io.FileIO
+            )
+        ):
             return True
         next_stream = None
         for attr in ("fileobj", "raw"):

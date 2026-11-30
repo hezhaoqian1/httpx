@@ -10,7 +10,7 @@ from .._content import (
     UnattachedStream,
     _DualIteratorByteStream,
 )
-from .._models import Headers, Request, Response, _shield_cancellation
+from .._models import Headers, Request, Response, _shield_cancellation, _snapshot_bytes
 from .._multipart import MultipartStream
 from .._types import AsyncByteStream
 from .base import AsyncBaseTransport
@@ -223,6 +223,8 @@ class ASGITransport(AsyncBaseTransport):
                 body_read = True
                 try:
                     body = await body_chunks.__anext__()
+                    if type(body) is not bytes:
+                        body = _snapshot_bytes(body)
                 except StopAsyncIteration:
                     request_complete = True
                     return {"type": "http.request", "body": b"", "more_body": False}

@@ -128,6 +128,7 @@ def _is_seekable_filelike(stream: typing.Any) -> bool:
         seen.add(id(cur))
         if type(cur) is io.BytesIO:
             return True
+        is_regular_fd = False
         try:
             fd = cur.fileno()
             st = os.fstat(fd)
@@ -136,6 +137,7 @@ def _is_seekable_filelike(stream: typing.Any) -> bool:
         else:
             if not stat.S_ISREG(st.st_mode):
                 return False
+            is_regular_fd = True
         seekable_fn = getattr(cur, "seekable", None)
         if callable(seekable_fn):
             try:
@@ -143,9 +145,30 @@ def _is_seekable_filelike(stream: typing.Any) -> bool:
                     return False
             except (AttributeError, OSError):
                 return False
-        next_stream = getattr(cur, "fileobj", None)
-        if next_stream is None:
-            next_stream = getattr(cur, "raw", None)
+        if is_regular_fd and type(cur) is io.FileIO:
+            return True
+        next_stream = None
+        for attr in ("fileobj", "raw"):
+            candidate = getattr(cur, attr, None)
+            if candidate is not None and (
+                callable(getattr(candidate, "read", None))
+                or callable(getattr(candidate, "readinto", None))
+            ):
+                next_stream = candidate
+                break
+        if cur is not stream:
+            seek_fn = getattr(cur, "seek", None)
+            if not callable(seek_fn):
+                return False
+            if next_stream is None or id(next_stream) in seen:
+                tell_fn = getattr(cur, "tell", None)
+                try:
+                    if callable(tell_fn):
+                        seek_fn(tell_fn())
+                    else:
+                        seek_fn(0, os.SEEK_CUR)
+                except (AttributeError, OSError, TypeError):
+                    return False
         cur = next_stream
     return True
 

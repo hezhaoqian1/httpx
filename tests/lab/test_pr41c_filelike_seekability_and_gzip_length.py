@@ -3,6 +3,8 @@ from __future__ import annotations
 import gzip
 import io
 import os
+import pathlib
+import socket
 import tarfile
 import threading
 import typing
@@ -184,6 +186,9 @@ def test_pr41c_seekability_edge_cases_pipe_cycle_oserror_and_duck_typed() -> Non
 
         def seekable(self) -> bool:
             return True
+
+        def read(self, size: int = -1) -> bytes:
+            return b""  # pragma: no cover
 
     assert _is_seekable_filelike(_CycleStream()) is True
 
@@ -515,3 +520,365 @@ async def test_pr41c_async_files_gzip_over_non_seekable_307_stream_consumed() ->
     assert tr.records[0][1] is None
     assert tr.records[0][2] == "chunked"
     assert payload in tr.records[0][3]
+
+
+class _NonSeekableReadintoRaw(io.RawIOBase):
+    """Non-seekable RawIOBase implementing readinto() for BufferedReader/RWPair."""
+
+    def __init__(self, data: bytes) -> None:
+        self._buf = io.BytesIO(data)
+
+    def readable(self) -> bool:
+        return True  # pragma: no cover
+
+    def writable(self) -> bool:
+        return True  # pragma: no cover
+
+    def seekable(self) -> bool:
+        return False
+
+    def readinto(self, b: typing.Any) -> int:
+        chunk = self._buf.read(len(b))
+        n = len(chunk)
+        b[:n] = chunk
+        return n
+
+
+class _MinimalReadOnlyStream:
+    """Duck-typed stream with only read() — no seekable(), seek(), or tell()."""
+
+    def __init__(self, data: bytes) -> None:
+        self._buf = io.BytesIO(data)
+
+    def read(self, size: int = -1) -> bytes:
+        return self._buf.read(size)
+
+
+class _ReadTellOnlyStream:
+    """Duck-typed stream with read() and tell(), but no seek() or seekable()."""
+
+    def __init__(self, data: bytes) -> None:
+        self._buf = io.BytesIO(data)
+
+    def read(self, size: int = -1) -> bytes:
+        return self._buf.read(size)
+
+    def tell(self) -> int:
+        return self._buf.tell()  # pragma: no cover
+
+
+class _FailingSeekStream:
+    """Duck-typed stream without seekable() whose seek() raises OSError."""
+
+    def __init__(self, data: bytes) -> None:
+        self._buf = io.BytesIO(data)
+
+    def read(self, size: int = -1) -> bytes:
+        return self._buf.read(size)
+
+    def tell(self) -> int:
+        return self._buf.tell()
+
+    def seek(self, offset: int, whence: int = 0) -> int:
+        raise OSError("underlying stream is not seekable")
+
+
+class _LyingSeekableStream(_FailingSeekStream):
+    """Declares seekable() -> True even though seek() raises OSError."""
+
+    def seekable(self) -> bool:
+        return True
+
+
+class _SeekOneArgOnlyStream:
+    """Duck-typed stream without tell() whose seek() rejects whence."""
+
+    def __init__(self, data: bytes) -> None:
+        self._buf = io.BytesIO(data)
+
+    def read(self, size: int = -1) -> bytes:
+        return self._buf.read(size)
+
+    def seek(self, offset: int) -> int:
+        return self._buf.seek(offset)  # pragma: no cover
+
+
+class _SeekOnlyNoTellStream:
+    """Duck-typed seekable stream implementing seek(off, whence) without tell()."""
+
+    def __init__(self, data: bytes) -> None:
+        self._buf = io.BytesIO(data)
+
+    def read(self, size: int = -1) -> bytes:
+        return self._buf.read(size)
+
+    def seek(self, offset: int, whence: int = 0) -> int:
+        return self._buf.seek(offset, whence)
+
+
+def _make_duck_non_seekable_gzip(kind: str, compressed: bytes) -> typing.IO[bytes]:
+    if kind == "minimal_readonly":
+        raw: typing.Any = _MinimalReadOnlyStream(compressed)
+        return typing.cast(typing.IO[bytes], gzip.GzipFile(fileobj=raw, mode="rb"))
+    if kind == "gzip_open_minimal":
+        raw_open: typing.Any = _MinimalReadOnlyStream(compressed)
+        return typing.cast(typing.IO[bytes], gzip.open(raw_open, "rb"))
+    if kind == "buffered_gzip_minimal":
+        raw_m: typing.Any = _MinimalReadOnlyStream(compressed)
+        gz = gzip.GzipFile(fileobj=raw_m, mode="rb")
+        return typing.cast(typing.IO[bytes], io.BufferedReader(gz))
+    if kind == "read_tell_only":
+        raw_rt: typing.Any = _ReadTellOnlyStream(compressed)
+        return typing.cast(typing.IO[bytes], gzip.GzipFile(fileobj=raw_rt, mode="rb"))
+    if kind == "failing_seek":
+        raw_fs: typing.Any = _FailingSeekStream(compressed)
+        return typing.cast(typing.IO[bytes], gzip.GzipFile(fileobj=raw_fs, mode="rb"))
+    if kind == "lying_seekable":
+        raw_ls: typing.Any = _LyingSeekableStream(compressed)
+        return typing.cast(typing.IO[bytes], gzip.GzipFile(fileobj=raw_ls, mode="rb"))
+    assert kind == "seek_one_arg_only"
+    raw_1: typing.Any = _SeekOneArgOnlyStream(compressed)
+    return typing.cast(typing.IO[bytes], gzip.GzipFile(fileobj=raw_1, mode="rb"))
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "minimal_readonly",
+        "gzip_open_minimal",
+        "buffered_gzip_minimal",
+        "read_tell_only",
+        "failing_seek",
+        "lying_seekable",
+        "seek_one_arg_only",
+    ],
+)
+def test_pr41c_gzip_over_duck_typed_non_seekable_streams_no_data_loss(
+    kind: str,
+) -> None:
+    payload = b"DUCK_TYPED_NON_SEEKABLE_GZIP_PAYLOAD"
+    compressed = gzip.compress(payload)
+
+    # 1. content= must NOT exhaust underlying stream during length probing
+    tr_content = _SyncRecordingRedirectTransport()
+    with httpx.Client(
+        transport=tr_content, follow_redirects=True, trust_env=False
+    ) as client:
+        with pytest.raises(httpx.StreamConsumed):
+            client.post(
+                "https://example.com/hop1",
+                content=_make_duck_non_seekable_gzip(kind, compressed),
+            )
+    assert tr_content.records == [("/hop1", None, "chunked", payload)]
+
+    # 2. files= multipart upload must preserve 100% of payload and raise on replay
+    tr_files = _SyncRecordingRedirectTransport()
+    with httpx.Client(
+        transport=tr_files, follow_redirects=True, trust_env=False
+    ) as client:
+        with pytest.raises(httpx.StreamConsumed):
+            client.post(
+                "https://example.com/hop1",
+                files={
+                    "f": (
+                        "duck.bin",
+                        _make_duck_non_seekable_gzip(kind, compressed),
+                        "application/octet-stream",
+                    )
+                },
+            )
+    assert len(tr_files.records) == 1
+    assert tr_files.records[0][0] == "/hop1"
+    assert tr_files.records[0][1] is None
+    assert tr_files.records[0][2] == "chunked"
+    assert payload in tr_files.records[0][3]
+
+
+@pytest.mark.parametrize(
+    "kind",
+    ["gzip_open_raw", "gzip_over_buffered_raw", "gzip_over_buffered_rwpair"],
+)
+def test_pr41c_stdlib_non_seekable_gzip_wrappers(kind: str) -> None:
+    payload = b"STDLIB_NON_SEEKABLE_GZIP_WRAPPER_DATA"
+    compressed = gzip.compress(payload)
+
+    def _make_stream() -> typing.IO[bytes]:
+        if kind == "gzip_open_raw":
+            return typing.cast(
+                typing.IO[bytes], gzip.open(_NonSeekableRawStream(compressed), "rb")
+            )
+        if kind == "gzip_over_buffered_raw":
+            inner = io.BufferedReader(_NonSeekableReadintoRaw(compressed))
+            return typing.cast(
+                typing.IO[bytes], gzip.GzipFile(fileobj=inner, mode="rb")
+            )
+        assert kind == "gzip_over_buffered_rwpair"
+        rwp = io.BufferedRWPair(
+            _NonSeekableReadintoRaw(compressed), _NonSeekableReadintoRaw(b"")
+        )
+        return typing.cast(typing.IO[bytes], gzip.GzipFile(fileobj=rwp, mode="rb"))
+
+    req_content = httpx.Request(
+        "POST", "https://example.com/upload", content=_make_stream()
+    )
+    assert "content-length" not in req_content.headers
+    assert req_content.headers["transfer-encoding"] == "chunked"
+    assert req_content.read() == payload
+
+    req_file = httpx.Request(
+        "POST",
+        "https://example.com/upload",
+        files={"f": ("w.bin", _make_stream(), "application/octet-stream")},
+    )
+    assert "content-length" not in req_file.headers
+    assert req_file.headers["transfer-encoding"] == "chunked"
+    assert payload in req_file.read()
+
+
+def test_pr41c_socket_makefile_and_streaming_targz_non_seekable_wrappers() -> None:
+    payload = b"SOCKET_AND_TARGZ_GZIP_PAYLOAD_12345"
+    compressed = gzip.compress(payload)
+
+    # 1. Real socket.makefile('rb') wrapped in gzip.GzipFile -> chunked, no loss
+    s1, s2 = socket.socketpair()
+
+    def _send_compressed() -> None:
+        try:
+            s1.sendall(compressed)
+        finally:
+            s1.close()
+
+    sender = threading.Thread(target=_send_compressed, daemon=True)
+    sender.start()
+    try:
+        with s2.makefile("rb") as sock_r:
+            gz_sock = gzip.GzipFile(fileobj=sock_r, mode="rb")
+            req_sock = httpx.Request(
+                "POST", "https://example.com/sock", content=gz_sock
+            )
+            assert "content-length" not in req_sock.headers
+            assert req_sock.headers["transfer-encoding"] == "chunked"
+            assert req_sock.read() == payload
+    finally:
+        s2.close()
+        sender.join(timeout=2.0)
+
+    # 2. Streaming gzipped tarfile ('r|gz') over non-seekable source -> chunked, no loss
+    tar_buf = io.BytesIO()
+    with tarfile.open(fileobj=tar_buf, mode="w|gz") as tw:
+        info = tarfile.TarInfo(name="entry.gz")
+        info.size = len(payload)
+        tw.addfile(info, io.BytesIO(payload))
+    tar_gz_bytes = tar_buf.getvalue()
+
+    with tarfile.open(fileobj=_NonSeekableRawStream(tar_gz_bytes), mode="r|gz") as tf:
+        member = tf.next()
+        assert member is not None
+        ex = tf.extractfile(member)
+        assert ex is not None
+        req_tar = httpx.Request("POST", "https://example.com/targz", content=ex)
+        assert "content-length" not in req_tar.headers
+        assert req_tar.headers["transfer-encoding"] == "chunked"
+        assert req_tar.read() == payload
+
+
+def test_pr41c_gzip_over_duck_seekable_and_regular_disk_file(
+    tmp_path: pathlib.Path,
+) -> None:
+    payload = b"SEEKABLE_UNDERLYING_GZIP_DATA_" * 100
+    compressed = gzip.compress(payload)
+
+    # 1. GzipFile over duck-typed seekable stream (with tell+seek, no seekable())
+    duck_gz = gzip.GzipFile(
+        fileobj=typing.cast(typing.IO[bytes], _DuckTypedSeekable(compressed)),
+        mode="rb",
+    )
+    req_duck = httpx.Request("POST", "https://example.com/duck", content=duck_gz)
+    assert req_duck.headers["content-length"] == str(len(payload))
+    assert b"".join(req_duck.stream) == payload  # type: ignore[arg-type]
+    assert b"".join(req_duck.stream) == payload  # type: ignore[arg-type]
+
+    # 2. GzipFile over duck-typed seek-only stream (seek(off, whence), no tell())
+    seek_only_gz = gzip.GzipFile(
+        fileobj=typing.cast(typing.IO[bytes], _SeekOnlyNoTellStream(compressed)),
+        mode="rb",
+    )
+    req_so = httpx.Request("POST", "https://example.com/so", content=seek_only_gz)
+    assert req_so.headers["content-length"] == str(len(payload))
+    assert b"".join(req_so.stream) == payload  # type: ignore[arg-type]
+    assert b"".join(req_so.stream) == payload  # type: ignore[arg-type]
+
+    # 3. GzipFile over a real regular disk file (fresh + partially read)
+    gz_path = tmp_path / "sample.bin.gz"
+    gz_path.write_bytes(compressed)
+    with gz_path.open("rb") as disk_f:
+        gz_disk = gzip.GzipFile(fileobj=disk_f, mode="rb")
+        assert gz_disk.read(10) == payload[:10]
+        req_disk = httpx.Request("POST", "https://example.com/disk", content=gz_disk)
+        assert req_disk.headers["content-length"] == str(len(payload) - 10)
+        assert b"".join(req_disk.stream) == payload[10:]  # type: ignore[arg-type]
+        assert b"".join(req_disk.stream) == payload[10:]  # type: ignore[arg-type]
+
+
+def test_pr41c_non_stream_raw_attr_and_cyclic_lying_leaf_and_readinto_only() -> None:
+    payload = b"RAW_ATTR_AND_CYCLE_EDGE_PAYLOAD"
+    compressed = gzip.compress(payload)
+
+    # 1. Valid seekable stream storing raw bytes on .raw (and str path on .fileobj)
+    # must NOT falsely descend into non-stream data attributes
+    class _SeekableWithDataAttrs:
+        def __init__(self, data: bytes) -> None:
+            self.raw = data
+            self.fileobj = "metadata.bin"
+            self._buf = io.BytesIO(data)
+
+        def tell(self) -> int:
+            return self._buf.tell()
+
+        def seek(self, offset: int, whence: int = 0) -> int:
+            return self._buf.seek(offset, whence)
+
+        def read(self, size: int = -1) -> bytes:
+            return self._buf.read(size)
+
+        def __iter__(self) -> typing.Iterator[bytes]:
+            return iter(lambda: self.read(8), b"")  # pragma: no cover
+
+    meta_stream = _SeekableWithDataAttrs(payload)
+    assert peek_filelike_length(meta_stream) == len(payload)
+    req_meta = httpx.Request("POST", "https://example.com/meta", content=meta_stream)
+    assert req_meta.headers["content-length"] == str(len(payload))
+    assert b"".join(req_meta.stream) == payload  # type: ignore[arg-type]
+    assert b"".join(req_meta.stream) == payload  # type: ignore[arg-type]
+
+    # 2. GzipFile over a self-cyclic lying stream (self.fileobj = self, seek raises)
+    # must still run the leaf seek probe instead of bypassing due to cycle
+    class _CyclicLyingStream(_LyingSeekableStream):
+        def __init__(self, data: bytes) -> None:
+            super().__init__(data)
+            self.fileobj: typing.Any = self
+
+    gz_cycle = gzip.GzipFile(
+        fileobj=typing.cast(typing.IO[bytes], _CyclicLyingStream(compressed)),
+        mode="rb",
+    )
+    assert peek_filelike_length(gz_cycle) is None
+    assert gz_cycle.read() == payload
+
+    # 3. Non-seekable stream exposing only readinto() (no read()) wrapped on .raw
+    class _ReadintoOnlyNonSeekable:
+        def seekable(self) -> bool:
+            return False
+
+        def readinto(self, b: typing.Any) -> int:
+            return 0  # pragma: no cover
+
+    class _OuterWrappingReadinto:
+        def __init__(self) -> None:
+            self.fileobj = "not_a_stream"
+            self.raw = _ReadintoOnlyNonSeekable()
+
+        def seekable(self) -> bool:
+            return True
+
+    assert _is_seekable_filelike(_OuterWrappingReadinto()) is False

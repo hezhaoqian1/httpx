@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import datetime
 import enum
+import inspect
 import logging
 import re
 import time
@@ -249,6 +250,14 @@ async def _aclose_async_request_streams_on_error(
     await _aclose_async_request_stream(request.stream, suppress_errors=True)
     if next_request is not None and next_request.stream is not request.stream:
         await _aclose_async_request_stream(next_request.stream, suppress_errors=True)
+
+
+def _validate_auth_yielded_request(value: object) -> Request:
+    if isinstance(value, Request):
+        return value
+    if inspect.iscoroutine(value):
+        value.close()
+    raise TypeError(f"Auth flow must yield a Request, got {type(value).__name__}.")
 
 
 class UseClientDefault:
@@ -1369,12 +1378,15 @@ class Client(BaseClient):
 
         auth_flow: typing.Generator[Request, Response, None] | None = None
         response: Response | None = None
+        initial_request = request
+        initial_stream_dispatched = False
         redirects_followed = [0]
         try:
             try:
                 auth_flow = auth.sync_auth_flow(request)
-                request = next(auth_flow)
+                first_request = _validate_auth_yielded_request(next(auth_flow))
             except BaseException:
+                initial_stream_dispatched = True
                 if isinstance(request.stream, SyncByteStream) and not (
                     auth.requires_request_body
                     and getattr(auth.sync_auth_flow, "__func__", None)
@@ -1382,6 +1394,10 @@ class Client(BaseClient):
                 ):
                     _close_request_stream_on_error(request.stream)
                 raise
+
+            request = first_request
+            if first_request.stream is initial_request.stream:
+                initial_stream_dispatched = True
 
             while True:
                 response = self._send_handling_redirects(
@@ -1396,10 +1412,13 @@ class Client(BaseClient):
                 next_request: Request | None = None
                 try:
                     try:
-                        next_request = auth_flow.send(response)
+                        yielded = auth_flow.send(response)
                     except StopIteration:
                         return response
 
+                    next_request = _validate_auth_yielded_request(yielded)
+                    if next_request.stream is initial_request.stream:
+                        initial_stream_dispatched = True
                     response.read()
                     prev_stream = request.stream
                     request = next_request
@@ -1417,16 +1436,22 @@ class Client(BaseClient):
 
                 response = None
         finally:
-            if auth_flow is not None:
-                try:
-                    auth_flow.close()
-                except BaseException:
-                    if response is not None:
-                        try:
-                            response.close()
-                        finally:
-                            _close_sync_request_streams_on_error(request)
-                    raise
+            try:
+                if auth_flow is not None:
+                    try:
+                        auth_flow.close()
+                    except BaseException:
+                        if response is not None:
+                            try:
+                                response.close()
+                            finally:
+                                _close_sync_request_streams_on_error(request)
+                        raise
+            finally:
+                if not initial_stream_dispatched:
+                    _close_sync_request_stream(
+                        initial_request.stream, suppress_errors=True
+                    )
 
     def _send_handling_redirects(
         self,
@@ -2238,12 +2263,17 @@ class AsyncClient(BaseClient):
 
         auth_flow: typing.AsyncGenerator[Request, Response] | None = None
         response: Response | None = None
+        initial_request = request
+        initial_stream_dispatched = False
         redirects_followed = [0]
         try:
             try:
                 auth_flow = auth.async_auth_flow(request)
-                request = await auth_flow.__anext__()
+                first_request = _validate_auth_yielded_request(
+                    await auth_flow.__anext__()
+                )
             except BaseException:
+                initial_stream_dispatched = True
                 if isinstance(request.stream, AsyncByteStream) and not (
                     auth.requires_request_body
                     and getattr(auth.async_auth_flow, "__func__", None)
@@ -2251,6 +2281,10 @@ class AsyncClient(BaseClient):
                 ):
                     await _aclose_request_stream_on_error(request.stream)
                 raise
+
+            request = first_request
+            if first_request.stream is initial_request.stream:
+                initial_stream_dispatched = True
 
             while True:
                 response = await self._send_handling_redirects(
@@ -2265,10 +2299,13 @@ class AsyncClient(BaseClient):
                 next_request: Request | None = None
                 try:
                     try:
-                        next_request = await auth_flow.asend(response)
+                        yielded = await auth_flow.asend(response)
                     except StopAsyncIteration:
                         return response
 
+                    next_request = _validate_auth_yielded_request(yielded)
+                    if next_request.stream is initial_request.stream:
+                        initial_stream_dispatched = True
                     await response.aread()
                     prev_stream = request.stream
                     request = next_request
@@ -2289,18 +2326,24 @@ class AsyncClient(BaseClient):
 
                 response = None
         finally:
-            if auth_flow is not None:
-                try:
-                    with _shield_cancellation():
-                        await auth_flow.aclose()
-                except BaseException:
-                    if response is not None:
-                        try:
-                            with _shield_cancellation():
-                                await response.aclose()
-                        finally:
-                            await _aclose_async_request_streams_on_error(request)
-                    raise
+            try:
+                if auth_flow is not None:
+                    try:
+                        with _shield_cancellation():
+                            await auth_flow.aclose()
+                    except BaseException:
+                        if response is not None:
+                            try:
+                                with _shield_cancellation():
+                                    await response.aclose()
+                            finally:
+                                await _aclose_async_request_streams_on_error(request)
+                        raise
+            finally:
+                if not initial_stream_dispatched:
+                    await _aclose_async_request_stream(
+                        initial_request.stream, suppress_errors=True
+                    )
 
     async def _send_handling_redirects(
         self,

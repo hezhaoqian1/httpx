@@ -316,15 +316,15 @@ class URLPattern:
         """
         # URLs with a port should take priority over URLs without a port.
         port_priority = 0 if self.port is not None else 1
-        # Exact hosts/IPs outrank wildcards/CIDR ranges, which outrank catch-all.
+        # Exact hosts/IPs (0) outrank CIDRs (1) and wildcards (2), then catch-all (3).
         if not self.host:
-            host_tier = 2
+            host_tier = 3
             specificity = 0
         elif self._network is not None:
             host_tier = 1
-            specificity = -self._network.prefixlen
+            specificity = self._network.max_prefixlen - self._network.prefixlen
         elif self.host.startswith("*"):
-            host_tier = 1
+            host_tier = 2
             specificity = -len(self.host.lstrip("*"))
         else:
             host_tier = 0

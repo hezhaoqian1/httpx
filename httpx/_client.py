@@ -1099,15 +1099,6 @@ class Client(BaseClient):
         allow_env_proxies = trust_env and transport is None
         proxy_map = self._get_proxy_map(proxy, allow_env_proxies)
 
-        self._transport = self._init_transport(
-            verify=verify,
-            cert=cert,
-            trust_env=trust_env,
-            http1=http1,
-            http2=http2,
-            limits=limits,
-            transport=transport,
-        )
         user_mounts: dict[URLPattern, BaseTransport | None] = (
             dict(
                 sorted(
@@ -1118,20 +1109,44 @@ class Client(BaseClient):
             if mounts is not None
             else {}
         )
-        proxy_mounts: dict[URLPattern, BaseTransport | None] = {
-            pattern: None
-            if proxy_obj is None
-            else self._init_proxy_transport(
-                proxy_obj,
+        unshadowed_proxies = _iter_unshadowed_proxies(proxy_map, user_mounts)
+
+        owned_transports: list[BaseTransport] = []
+        try:
+            self._transport = self._init_transport(
                 verify=verify,
                 cert=cert,
                 trust_env=trust_env,
                 http1=http1,
                 http2=http2,
                 limits=limits,
+                transport=transport,
             )
-            for pattern, proxy_obj in _iter_unshadowed_proxies(proxy_map, user_mounts)
-        }
+            if transport is None:
+                owned_transports.append(self._transport)
+            proxy_mounts: dict[URLPattern, BaseTransport | None] = {}
+            for pattern, proxy_obj in unshadowed_proxies:
+                if proxy_obj is None:
+                    proxy_mounts[pattern] = None
+                else:
+                    proxy_transport = self._init_proxy_transport(
+                        proxy_obj,
+                        verify=verify,
+                        cert=cert,
+                        trust_env=trust_env,
+                        http1=http1,
+                        http2=http2,
+                        limits=limits,
+                    )
+                    owned_transports.append(proxy_transport)
+                    proxy_mounts[pattern] = proxy_transport
+        except BaseException:
+            for owned in reversed(owned_transports):
+                try:
+                    owned.close()
+                except BaseException:
+                    pass
+            raise
         self._mounts: dict[URLPattern, BaseTransport | None] = {
             **user_mounts,
             **proxy_mounts,
@@ -1986,16 +2001,6 @@ class AsyncClient(BaseClient):
         allow_env_proxies = trust_env and transport is None
         proxy_map = self._get_proxy_map(proxy, allow_env_proxies)
 
-        self._transport = self._init_transport(
-            verify=verify,
-            cert=cert,
-            trust_env=trust_env,
-            http1=http1,
-            http2=http2,
-            limits=limits,
-            transport=transport,
-        )
-
         user_mounts: dict[URLPattern, AsyncBaseTransport | None] = (
             dict(
                 sorted(
@@ -2005,6 +2010,17 @@ class AsyncClient(BaseClient):
             )
             if mounts is not None
             else {}
+        )
+        unshadowed_proxies = _iter_unshadowed_proxies(proxy_map, user_mounts)
+
+        self._transport = self._init_transport(
+            verify=verify,
+            cert=cert,
+            trust_env=trust_env,
+            http1=http1,
+            http2=http2,
+            limits=limits,
+            transport=transport,
         )
         proxy_mounts: dict[URLPattern, AsyncBaseTransport | None] = {
             pattern: None
@@ -2018,7 +2034,7 @@ class AsyncClient(BaseClient):
                 http2=http2,
                 limits=limits,
             )
-            for pattern, proxy_obj in _iter_unshadowed_proxies(proxy_map, user_mounts)
+            for pattern, proxy_obj in unshadowed_proxies
         }
         self._mounts: dict[URLPattern, AsyncBaseTransport | None] = {
             **user_mounts,

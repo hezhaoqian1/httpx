@@ -2952,6 +2952,12 @@ class Cookies(typing.MutableMapping[str, str]):
     def __delitem__(self, name: str) -> None:
         return self.delete(name)
 
+    def __contains__(self, name: object) -> bool:
+        if not isinstance(name, str):
+            return False
+        with _cookie_jar_lock(self.jar):
+            return any(cookie.name == name for cookie in self.jar)
+
     def __len__(self) -> int:
         with _cookie_jar_lock(self.jar):
             return len(self.jar)

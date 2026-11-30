@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import io
 import ipaddress
 import os
 import re
@@ -115,20 +116,47 @@ def unquote(value: str) -> str:
     return value[1:-1] if len(value) >= 2 and value[0] == value[-1] == '"' else value
 
 
+def _is_seekable_filelike(stream: typing.Any) -> bool:
+    """
+    Return whether `stream` (and any wrapped underlying `fileobj`/`raw` stream)
+    is safe to probe via `tell()`/`seek()` without exhausting non-seekable I/O
+    such as pipes, sockets, or `gzip.GzipFile` over a non-seekable source.
+    """
+    seen: set[int] = set()
+    cur: typing.Any = stream
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if type(cur) is io.BytesIO:
+            return True
+        try:
+            fd = cur.fileno()
+            st = os.fstat(fd)
+        except (AttributeError, OSError):
+            pass
+        else:
+            if not stat.S_ISREG(st.st_mode):
+                return False
+        seekable_fn = getattr(cur, "seekable", None)
+        if callable(seekable_fn):
+            try:
+                if not seekable_fn():
+                    return False
+            except (AttributeError, OSError):
+                return False
+        next_stream = getattr(cur, "fileobj", None)
+        if next_stream is None:
+            next_stream = getattr(cur, "raw", None)
+        cur = next_stream
+    return True
+
+
 def peek_filelike_length(stream: typing.Any, *, from_start: bool = False) -> int | None:
     """
     Given a file-like stream object, return its length in number of bytes
     without reading it into memory.
     """
-    try:
-        # Is it an actual file?
-        fd = stream.fileno()
-        st = os.fstat(fd)
-    except (AttributeError, OSError):
-        pass
-    else:
-        if not stat.S_ISREG(st.st_mode):
-            return None
+    if not _is_seekable_filelike(stream):
+        return None
 
     try:
         # Go to end of stream to figure out its length, then restore position.

@@ -29,7 +29,7 @@ from ._types import (
     ResponseContent,
     SyncByteStream,
 )
-from ._utils import peek_filelike_length, primitive_value_to_str
+from ._utils import _is_seekable_filelike, peek_filelike_length, primitive_value_to_str
 
 __all__ = ["ByteStream"]
 
@@ -56,12 +56,11 @@ class IteratorByteStream(SyncByteStream):
         self._closed = False
         self._rewind: tuple[Callable[[int], Any], int] | None = None
         if hasattr(stream, "read"):
-            seekable = getattr(stream, "seekable", None)
             tell = getattr(stream, "tell", None)
             seek = getattr(stream, "seek", None)
             if callable(seek) and callable(tell):
                 try:
-                    if seekable is None or seekable():
+                    if _is_seekable_filelike(stream):
                         self._rewind = (seek, tell())
                 except (OSError, ValueError):
                     pass

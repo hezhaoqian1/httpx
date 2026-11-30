@@ -5,7 +5,6 @@ import io
 import mimetypes
 import os
 import re
-import stat
 import typing
 from pathlib import Path
 
@@ -19,6 +18,7 @@ from ._types import (
     SyncByteStream,
 )
 from ._utils import (
+    _is_seekable_filelike,
     peek_filelike_length,
     primitive_value_to_str,
 )
@@ -425,21 +425,11 @@ class FileField:
         if type(file_obj) is io.BytesIO:
             file_obj.seek(0)
             return
-        is_non_regular_fd = False
-        try:
-            fd = file_obj.fileno()
-            st = os.fstat(fd)
-        except (AttributeError, OSError):
-            pass
-        else:
-            is_non_regular_fd = not stat.S_ISREG(st.st_mode)
         seekable = False
-        if not is_non_regular_fd and hasattr(file_obj, "seek"):
-            seekable_fn = getattr(file_obj, "seekable", None)
+        if hasattr(file_obj, "seek") and _is_seekable_filelike(file_obj):
             try:
-                if not callable(seekable_fn) or seekable_fn():
-                    file_obj.seek(0)
-                    seekable = True
+                file_obj.seek(0)
+                seekable = True
             except OSError:
                 pass
         if not seekable and self._is_consumed:

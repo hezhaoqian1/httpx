@@ -681,8 +681,20 @@ class Headers(typing.MutableMapping[str, str]):
         if not headers:
             return
         if not isinstance(headers, Headers):
-            encoding = self._encoding if self._explicit_encoding else None
-            headers = Headers(headers, encoding=encoding)
+            if self._explicit_encoding:
+                headers = Headers(headers, encoding=self._encoding)
+            elif self.encoding == "ascii":
+                headers = Headers(headers, encoding=None)
+            else:
+                raw_input: typing.Any = (
+                    headers
+                    if isinstance(headers, (Mapping, list, tuple))
+                    else list(headers)
+                )
+                try:
+                    headers = Headers(raw_input, encoding=None)
+                except UnicodeEncodeError:
+                    headers = Headers(raw_input, encoding="utf-8")
         src_enc = headers.encoding
         dst_enc = self.encoding
         src_is_implicit_latin1 = (

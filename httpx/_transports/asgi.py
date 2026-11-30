@@ -116,6 +116,11 @@ class ASGITransport(AsyncBaseTransport):
             )
 
         # ASGI scope.
+        port = (
+            request.url.port
+            if request.url.port is not None
+            else {"http": 80, "https": 443}.get(request.url.scheme)
+        )
         scope = {
             "type": "http",
             "asgi": {"version": "3.0"},
@@ -126,7 +131,7 @@ class ASGITransport(AsyncBaseTransport):
             "path": request.url.path,
             "raw_path": request.url.raw_path.split(b"?")[0],
             "query_string": request.url.query,
-            "server": (request.url.host, request.url.port),
+            "server": (request.url.host, port),
             "client": self.client,
             "root_path": self.root_path,
         }
@@ -158,6 +163,11 @@ class ASGITransport(AsyncBaseTransport):
                 if not isinstance(raw_status, int) or isinstance(raw_status, bool):
                     raise RuntimeError(
                         "ASGI 'http.response.start' message 'status' must be an int."
+                    )
+                if raw_status < 100 or raw_status > 999:
+                    raise RuntimeError(
+                        "ASGI 'http.response.start' message 'status' must be between"
+                        " 100 and 999."
                     )
                 raw_headers = message.get("headers", [])
                 if raw_headers is None:

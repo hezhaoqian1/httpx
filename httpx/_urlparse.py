@@ -159,6 +159,7 @@ COMPONENT_REGEX = {
 # the stdlib 'ipaddress' module for IP address validation.
 IPv4_STYLE_HOSTNAME = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$")
 IPv6_STYLE_HOSTNAME = re.compile(r"^\[.*\]$")
+_RELATIVE_SCHEME_PREFIX_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*:")
 
 # See https://url.spec.whatwg.org/#url-miscellaneous
 _DEFAULT_PORTS: dict[str, int] = {
@@ -321,6 +322,15 @@ class ParseResult(typing.NamedTuple):
             # WHATWG URL Standard §4.5: prevent authority smuggling when
             # serializing a schemed URL with an empty authority and a '//' path.
             path = f"/.{path}"
+        elif (
+            not self.scheme
+            and not authority
+            and ":" in path
+            and _RELATIVE_SCHEME_PREFIX_RE.match(path) is not None
+        ):
+            # RFC 3986 §4.2: prevent scheme smuggling when serializing a
+            # relative-path reference whose first segment could parse as a scheme.
+            path = f"./{path}"
         return "".join(
             [
                 f"{self.scheme}:" if self.scheme else "",
@@ -487,6 +497,8 @@ def _parse_url_parts(
         scheme = "http"
         rest = url[7:]
     else:
+        if url.startswith(":") and not url.startswith("://"):
+            raise InvalidURL("Relative URLs cannot have a path starting with ':'")
         url_match = URL_REGEX.match(url)
         assert url_match is not None
         raw_scheme: str | None = url_match.group(1)

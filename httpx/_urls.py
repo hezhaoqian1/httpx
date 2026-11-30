@@ -163,7 +163,12 @@ class URL:
                         message = f"Argument {key!r} must be {expected} but got {seen}"
                         raise TypeError(message)
                     if isinstance(value, bytes):
-                        kwargs[key] = value.decode("ascii")
+                        try:
+                            kwargs[key] = value.decode("ascii")
+                        except UnicodeDecodeError as exc:
+                            raise InvalidURL(
+                                f"Invalid non-ASCII bytes for URL component {key!r}"
+                            ) from exc
 
             if "params" in kwargs:
                 # Replace any "params" keyword with the raw "query" instead.
@@ -442,7 +447,12 @@ class URL:
                 if raw_path is None:
                     raw_path_str: str | None = None
                 elif isinstance(raw_path, bytes):
-                    raw_path_str = raw_path.decode("ascii")
+                    try:
+                        raw_path_str = raw_path.decode("ascii")
+                    except UnicodeDecodeError as exc:
+                        raise InvalidURL(
+                            "Invalid non-ASCII bytes for URL component 'raw_path'"
+                        ) from exc
                 else:
                     raise TypeError(
                         "Argument 'raw_path' must be bytes"

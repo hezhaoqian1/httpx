@@ -413,7 +413,11 @@ def _normalize_and_validate_kwargs(kwargs: dict[str, str | None]) -> None:
     # Coerce "port" to a string, if it is provided as an integer.
     if "port" in kwargs:
         port = kwargs["port"]
-        kwargs["port"] = str(port) if isinstance(port, int) else port
+        if isinstance(port, int):
+            try:
+                kwargs["port"] = str(port)
+            except ValueError as exc:
+                raise InvalidURL("Invalid port") from exc
 
     # Replace "netloc" with "host" and "port".
     if "netloc" in kwargs:
@@ -813,7 +817,11 @@ def normalize_port(port: str | int | None, scheme: str) -> int | None:
     if port is None or port == "":
         return None
 
-    port_str = str(port)
+    try:
+        port_str = str(port)
+    except ValueError as exc:
+        raise InvalidURL("Invalid port") from exc
+
     try:
         if not (port_str.isascii() and port_str.isdigit()):
             raise ValueError

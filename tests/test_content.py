@@ -1,5 +1,9 @@
+import gzip
 import io
+import os
+import tarfile
 import typing
+from pathlib import Path
 
 import pytest
 
@@ -516,3 +520,82 @@ def test_allow_nan_false():
         ValueError, match="Out of range float values are not JSON compliant"
     ):
         httpx.Response(200, json=data_with_inf)
+
+
+class _NonSeekableContentRaw(io.RawIOBase):
+    def __init__(self, data: bytes) -> None:
+        self._buf = io.BytesIO(data)
+
+    def readable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:
+        return False
+
+    def readinto(self, b: typing.Any) -> int:
+        return self._buf.readinto(b)
+
+
+def test_content_nonseekable_and_seekable_gzip_uploads(tmp_path: Path) -> None:
+    payload = b"content-payload-" * 80
+    compressed = gzip.compress(payload)
+
+    # Non-seekable RawIOBase, GzipFile, and BufferedReader(GzipFile) must not truncate.
+    for stream in (
+        io.BufferedReader(_NonSeekableContentRaw(payload)),
+        gzip.GzipFile(fileobj=_NonSeekableContentRaw(compressed), mode="rb"),
+        io.BufferedReader(
+            gzip.GzipFile(fileobj=_NonSeekableContentRaw(compressed), mode="rb")
+        ),
+    ):
+        request = httpx.Request("POST", url, content=stream)
+        assert request.headers.get("Transfer-Encoding") == "chunked"
+        assert "Content-Length" not in request.headers
+        assert request.read() == payload
+
+    # OS pipe and streaming tarfile ('r|') via content= preserve full payload.
+    r_fd, w_fd = os.pipe()
+    try:
+        os.write(w_fd, payload)
+        os.close(w_fd)
+        w_fd = -1
+        with os.fdopen(r_fd, "rb") as pipe_reader:
+            r_fd = -1
+            request = httpx.Request("POST", url, content=pipe_reader)
+            assert request.headers.get("Transfer-Encoding") == "chunked"
+            assert request.read() == payload
+    finally:
+        if w_fd != -1:  # pragma: no cover
+            os.close(w_fd)
+        if r_fd != -1:  # pragma: no cover
+            os.close(r_fd)
+
+    tar_buf = io.BytesIO()
+    with tarfile.open(fileobj=tar_buf, mode="w") as tw:
+        info = tarfile.TarInfo(name="body.bin")
+        info.size = len(payload)
+        tw.addfile(info, io.BytesIO(payload))
+    with tarfile.open(
+        fileobj=_NonSeekableContentRaw(tar_buf.getvalue()), mode="r|"
+    ) as tr:
+        member = tr.next()
+        assert member is not None
+        extracted = tr.extractfile(member)
+        assert extracted is not None
+        request = httpx.Request("POST", url, content=extracted)
+        assert request.headers.get("Transfer-Encoding") == "chunked"
+        assert request.read() == payload
+
+    # Seekable GzipFile(BytesIO), BufferedReader(GzipFile(BytesIO)), and gzip.open()
+    # report exact uncompressed Content-Length and preserve full payload.
+    gz_path = tmp_path / "content.gz"
+    gz_path.write_bytes(compressed)
+    with gzip.open(gz_path, "rb") as disk_gz:
+        for seekable_stream in (
+            gzip.GzipFile(fileobj=io.BytesIO(compressed), mode="rb"),
+            io.BufferedReader(gzip.GzipFile(fileobj=io.BytesIO(compressed), mode="rb")),
+            disk_gz,
+        ):
+            request = httpx.Request("POST", url, content=seekable_stream)
+            assert request.headers.get("Content-Length") == str(len(payload))
+            assert request.read() == payload

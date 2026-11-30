@@ -7,6 +7,7 @@ import re
 import typing
 from pathlib import Path
 
+from ._exceptions import StreamConsumed
 from ._types import (
     AsyncByteStream,
     FileContent,
@@ -16,6 +17,7 @@ from ._types import (
     SyncByteStream,
 )
 from ._utils import (
+    _is_seekable_filelike,
     peek_filelike_length,
     primitive_value_to_str,
     to_bytes,
@@ -167,6 +169,7 @@ class FileField:
         self.filename = filename
         self.file = fileobj
         self.headers = headers
+        self._is_consumed = False
 
     def get_length(self) -> int | None:
         headers = self.render_headers()
@@ -205,11 +208,17 @@ class FileField:
             yield to_bytes(self.file)
             return
 
-        if hasattr(self.file, "seek"):
+        seekable = False
+        if hasattr(self.file, "seek") and _is_seekable_filelike(self.file):
             try:
                 self.file.seek(0)
-            except io.UnsupportedOperation:
+                seekable = True
+            except OSError:
                 pass
+
+        if not seekable and self._is_consumed:
+            raise StreamConsumed()
+        self._is_consumed = True
 
         chunk = self.file.read(self.CHUNK_SIZE)
         while chunk:

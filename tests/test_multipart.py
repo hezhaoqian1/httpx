@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import gzip
 import io
+import os
+import tarfile
 import tempfile
 import typing
+from pathlib import Path
 
 import pytest
 
@@ -467,3 +471,128 @@ class TestHeaderParamHTML5Formatting:
         files = {"upload": (filename, b"<file content>")}
         request = httpx.Request("GET", "https://www.example.com", files=files)
         assert expected in request.read()
+
+
+class _NonSeekableBytesRaw(io.RawIOBase):
+    def __init__(self, data: bytes) -> None:
+        self._buf = io.BytesIO(data)
+
+    def readable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:
+        return False
+
+    def readinto(self, b: typing.Any) -> int:
+        return self._buf.readinto(b)
+
+
+def test_multipart_nonseekable_gzip_pipe_tarfile_and_replay_protection(
+    tmp_path: Path,
+) -> None:
+    def read_stream(request: httpx.Request) -> bytes:
+        assert isinstance(request.stream, httpx.SyncByteStream)
+        return b"".join(request.stream)
+
+    payload = b"multipart-payload-" * 50
+    compressed = gzip.compress(payload)
+
+    # 1. Non-seekable BufferedReader, GzipFile, and BufferedReader(GzipFile)
+    #    upload full payload via chunked transfer and raise StreamConsumed on replay.
+    nonseekable_streams: tuple[typing.Any, ...] = (
+        io.BufferedReader(_NonSeekableBytesRaw(payload)),
+        gzip.GzipFile(fileobj=_NonSeekableBytesRaw(compressed), mode="rb"),
+        io.BufferedReader(
+            gzip.GzipFile(fileobj=_NonSeekableBytesRaw(compressed), mode="rb")
+        ),
+    )
+    for stream in nonseekable_streams:
+        req = httpx.Request("POST", "https://example.com/", files={"file": stream})
+        assert req.headers.get("Transfer-Encoding") == "chunked"
+        assert "Content-Length" not in req.headers
+        assert payload in read_stream(req)
+        with pytest.raises(httpx.StreamConsumed):
+            read_stream(req)
+
+    # 2. OS pipe and streaming tarfile ('r|') upload full payload and block replay.
+    r_fd, w_fd = os.pipe()
+    try:
+        os.write(w_fd, payload)
+        os.close(w_fd)
+        w_fd = -1
+        with os.fdopen(r_fd, "rb") as pipe_reader:
+            r_fd = -1
+            req = httpx.Request(
+                "POST", "https://example.com/", files={"file": pipe_reader}
+            )
+            assert req.headers.get("Transfer-Encoding") == "chunked"
+            assert payload in read_stream(req)
+            with pytest.raises(httpx.StreamConsumed):
+                read_stream(req)
+    finally:
+        if w_fd != -1:  # pragma: no cover
+            os.close(w_fd)
+        if r_fd != -1:  # pragma: no cover
+            os.close(r_fd)
+
+    tar_buf = io.BytesIO()
+    with tarfile.open(fileobj=tar_buf, mode="w") as tw:
+        info = tarfile.TarInfo(name="item.bin")
+        info.size = len(payload)
+        tw.addfile(info, io.BytesIO(payload))
+    with tarfile.open(
+        fileobj=_NonSeekableBytesRaw(tar_buf.getvalue()), mode="r|"
+    ) as tr:
+        member = tr.next()
+        assert member is not None
+        extracted = tr.extractfile(member)
+        assert extracted is not None
+        req = httpx.Request("POST", "https://example.com/", files={"file": extracted})
+        assert req.headers.get("Transfer-Encoding") == "chunked"
+        assert payload in read_stream(req)
+        with pytest.raises(httpx.StreamConsumed):
+            read_stream(req)
+
+    # 3. Duck-typed streams without seek() or whose seek(0) raises OSError upload
+    #    full payload and raise StreamConsumed on replay.
+    class _ReadOnlyFile:
+        def __init__(self, data: bytes) -> None:
+            self._buf = io.BytesIO(data)
+
+        def read(self, n: int = -1) -> bytes:
+            return self._buf.read(n)
+
+    class _FailingSeekFile(_ReadOnlyFile):
+        def seek(self, offset: int, whence: int = os.SEEK_SET) -> int:
+            raise OSError("cannot seek")
+
+    for nonseek_duck in (_ReadOnlyFile(payload), _FailingSeekFile(payload)):
+        duck_file: typing.Any = nonseek_duck
+        req_fail = httpx.Request(
+            "POST", "https://example.com/", files={"file": duck_file}
+        )
+        assert req_fail.headers.get("Transfer-Encoding") == "chunked"
+        assert payload in read_stream(req_fail)
+        with pytest.raises(httpx.StreamConsumed):
+            read_stream(req_fail)
+
+    # 4. Seekable GzipFile(BytesIO), BufferedReader(GzipFile(BytesIO)), and
+    #    gzip.open(disk_path) compute exact Content-Length and support replay.
+    gz_path = tmp_path / "upload.gz"
+    gz_path.write_bytes(compressed)
+    with gzip.open(gz_path, "rb") as disk_gz:
+        seekable_streams: tuple[typing.Any, ...] = (
+            gzip.GzipFile(fileobj=io.BytesIO(compressed), mode="rb"),
+            io.BufferedReader(gzip.GzipFile(fileobj=io.BytesIO(compressed), mode="rb")),
+            disk_gz,
+        )
+        for seekable_stream in seekable_streams:
+            req_ok = httpx.Request(
+                "POST", "https://example.com/", files={"file": seekable_stream}
+            )
+            assert "Content-Length" in req_ok.headers
+            first_body = read_stream(req_ok)
+            second_body = read_stream(req_ok)
+            assert len(first_body) == int(req_ok.headers["Content-Length"])
+            assert payload in first_body
+            assert second_body == first_body

@@ -288,6 +288,24 @@ class Proxy:
                 f"Missing host for proxy URL {url.copy_with(userinfo=None)!r}"
             )
 
+        if ssl_context is not None:
+            import ssl
+
+            if not isinstance(ssl_context, ssl.SSLContext):
+                raise TypeError(
+                    "Proxy 'ssl_context' must be an ssl.SSLContext instance or None, "
+                    f"got {type(ssl_context).__name__}."
+                )
+            if url.scheme != "https":
+                raise ValueError(
+                    "Proxy 'ssl_context' is only supported for 'https' proxies, "
+                    f"not '{url.scheme}'."
+                )
+
+        has_proxy_auth_header = (
+            url.scheme in ("http", "https") and "proxy-authorization" in headers
+        )
+
         if auth is not None:
             if not isinstance(auth, tuple) or len(auth) != 2:
                 raise ValueError(
@@ -297,10 +315,19 @@ class Proxy:
                 raise TypeError(
                     "Proxy 'auth' credentials must be a 2-tuple of strings."
                 )
+            if has_proxy_auth_header:
+                raise ValueError(
+                    "Cannot specify both proxy 'auth' and a 'Proxy-Authorization'"
+                    " header."
+                )
 
         if url._uri_reference.userinfo:
             # Remove any auth credentials from the URL.
-            if auth is None and (url.username or url.password):
+            if (
+                auth is None
+                and not has_proxy_auth_header
+                and (url.username or url.password)
+            ):
                 auth = (url.username, url.password)
             url = url.copy_with(userinfo=None)
 

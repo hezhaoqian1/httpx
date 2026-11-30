@@ -221,6 +221,73 @@ _ASCII_SNI_HOSTNAME_MATCH = re.compile(
     r"[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63})*\.?\Z",
     re.ASCII,
 ).match
+_HTTP_TOKEN_STR_MATCH = re.compile(
+    r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+\Z",
+    re.ASCII,
+).match
+_HTTP_TOKEN_BYTES_MATCH = re.compile(rb"[!#$%&'*+\-.^_`|~0-9A-Za-z]+\Z").match
+_HTTP_TARGET_BYTES_MATCH = re.compile(rb"[\x21-\x7e]+\Z").match
+_INVALID_HEADER_VALUE_BYTES_SEARCH = re.compile(rb"[\x00-\x08\x0a-\x1f\x7f]").search
+_INVALID_HOST_BYTES_SEARCH = re.compile(rb"[ \t@/?#\\]").search
+
+
+def _validate_outbound_http_request(
+    method: str,
+    target: typing.Any,
+    raw_headers: list[tuple[bytes, bytes]],
+) -> None:
+    if _HTTP_TOKEN_STR_MATCH(method) is None:
+        raise LocalProtocolError(f"Invalid HTTP method: {method!r}")
+    if isinstance(target, bytes):
+        target_bytes = target
+    elif isinstance(target, str):
+        try:
+            target_bytes = target.encode("ascii")
+        except UnicodeEncodeError as exc:
+            raise LocalProtocolError(
+                f"Invalid HTTP request target: {target!r}"
+            ) from exc
+    else:
+        raise LocalProtocolError(f"Invalid HTTP request target: {target!r}")
+    if _HTTP_TARGET_BYTES_MATCH(target_bytes) is None:
+        raise LocalProtocolError(f"Invalid HTTP request target: {target!r}")
+
+    host_count = 0
+    content_length: bytes | None = None
+    has_transfer_encoding = False
+    token_match = _HTTP_TOKEN_BYTES_MATCH
+    bad_val_search = _INVALID_HEADER_VALUE_BYTES_SEARCH
+    bad_host_search = _INVALID_HOST_BYTES_SEARCH
+    for name, value in raw_headers:
+        if token_match(name) is None:
+            raise LocalProtocolError(f"Invalid HTTP header name: {name!r}")
+        if (
+            value and (value[0] in (0x20, 0x09) or value[-1] in (0x20, 0x09))
+        ) or bad_val_search(value) is not None:
+            raise LocalProtocolError(
+                f"Invalid HTTP header value for {name!r}: {value!r}"
+            )
+        lower_name = name.lower()
+        if lower_name == b"host":
+            host_count += 1
+            if host_count > 1:
+                raise LocalProtocolError("Duplicate Host header.")
+            if bad_host_search(value) is not None:
+                raise LocalProtocolError(f"Invalid Host header value: {value!r}")
+        elif lower_name == b"content-length":
+            if not value.isdigit():
+                raise LocalProtocolError(f"Invalid Content-Length header: {value!r}")
+            if content_length is not None and value != content_length:
+                raise LocalProtocolError("Conflicting Content-Length headers.")
+            content_length = value
+        elif lower_name == b"transfer-encoding":
+            has_transfer_encoding = True
+    if host_count == 0:
+        raise LocalProtocolError("Missing mandatory Host header.")
+    if has_transfer_encoding and content_length is not None:
+        raise LocalProtocolError(
+            "Cannot send both Content-Length and Transfer-Encoding headers."
+        )
 
 
 def _normalize_request_extensions(
@@ -531,6 +598,11 @@ class HTTPTransport(BaseTransport):
             extensions = _normalize_request_extensions(
                 request.extensions, clamp_negative=False
             )
+            raw_headers = request.headers.raw
+            target = (
+                extensions["target"] if "target" in extensions else request.url.raw_path
+            )
+            _validate_outbound_http_request(request.method, target, raw_headers)
             req = self._httpcore_request(
                 method=request.method,
                 url=self._httpcore_url(
@@ -539,7 +611,7 @@ class HTTPTransport(BaseTransport):
                     port=request.url.port,
                     target=request.url.raw_path,
                 ),
-                headers=request.headers.raw,
+                headers=raw_headers,
                 content=request.stream,
                 extensions=extensions,
             )
@@ -745,6 +817,11 @@ class AsyncHTTPTransport(AsyncBaseTransport):
             extensions = _normalize_request_extensions(
                 request.extensions, clamp_negative=True
             )
+            raw_headers = request.headers.raw
+            target = (
+                extensions["target"] if "target" in extensions else request.url.raw_path
+            )
+            _validate_outbound_http_request(request.method, target, raw_headers)
             req = self._httpcore_request(
                 method=request.method,
                 url=self._httpcore_url(
@@ -753,7 +830,7 @@ class AsyncHTTPTransport(AsyncBaseTransport):
                     port=request.url.port,
                     target=request.url.raw_path,
                 ),
-                headers=request.headers.raw,
+                headers=raw_headers,
                 content=request.stream,
                 extensions=extensions,
             )

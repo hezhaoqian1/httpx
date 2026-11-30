@@ -67,7 +67,7 @@ async def test_request_read_and_aread_bytestream_subclass_cleanup_parity() -> No
     req_sync = httpx.Request("POST", "https://example.com/", stream=s_sync)
     assert req_sync.read() == b"hello-sync"
     assert s_sync.close_count == 1
-    assert req_sync.stream is s_sync
+    assert type(req_sync.stream) is httpx.ByteStream
     assert req_sync.read() == b"hello-sync"
     assert s_sync.close_count == 1
 
@@ -75,7 +75,7 @@ async def test_request_read_and_aread_bytestream_subclass_cleanup_parity() -> No
     req_async = httpx.Request("POST", "https://example.com/", stream=s_async)
     assert await req_async.aread() == b"hello-async"
     assert s_async.aclose_count == 1
-    assert req_async.stream is s_async
+    assert type(req_async.stream) is httpx.ByteStream
     assert await req_async.aread() == b"hello-async"
     assert s_async.aclose_count == 1
 

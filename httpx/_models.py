@@ -996,7 +996,7 @@ class Request:
             self._prepare(headers)
             self.stream = stream
             # Load the request body, except for streaming content.
-            if isinstance(stream, ByteStream):
+            if type(stream) is ByteStream:
                 self._content = stream._stream
         else:
             # There's an important distinction between `Request(content=...)`,
@@ -1107,8 +1107,9 @@ class Request:
                 finally:
                     _close_stream_iter(stream, stream_iter)
             finally:
-                stream.close()
-            if not isinstance(stream, ByteStream):
+                if type(stream) is not ByteStream:
+                    stream.close()
+            if type(stream) is not ByteStream:
                 # If a streaming request has been read entirely into memory, then
                 # we can replace the stream with a raw bytes implementation,
                 # to ensure that any non-replayable streams can still be used.
@@ -1138,7 +1139,7 @@ class Request:
                 if type(stream) is not ByteStream:
                     with _shield_cancellation():
                         await stream.aclose()
-            if not isinstance(stream, ByteStream):
+            if type(stream) is not ByteStream:
                 # If a streaming request has been read entirely into memory, then
                 # we can replace the stream with a raw bytes implementation,
                 # to ensure that any non-replayable streams can still be used.

@@ -34,10 +34,11 @@ UNRESERVED_CHARACTERS = (
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
 )
 SUB_DELIMS = "!$&'()*+,;="
-HOST_SAFE = SUB_DELIMS + '"`{}%|\\'
+HOST_SAFE = SUB_DELIMS + '"`{}%|'
 
 PERCENT_ENCODED_REGEX = re.compile("%[A-Fa-f0-9]{2}")
 _INVALID_ASCII_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
+_HOST_DELIMITER_SEARCH = re.compile(r"[/?#\\]").search
 
 # https://url.spec.whatwg.org/#percent-encoded-bytes
 
@@ -522,6 +523,8 @@ def _parse_url_parts(
 def _parse_authority(authority: str) -> tuple[str | None, str, str | None]:
     if not authority:
         return None, "", None
+    if "\\" in authority:
+        raise InvalidURL(f"Invalid authority: {authority!r}")
     if (
         "@" not in authority
         and ":" not in authority
@@ -784,11 +787,11 @@ def encode_host(host: str) -> str:
             lower_host.startswith("xn--") or ".xn--" in lower_host
         ):
             return _encode_punycode_host(host, lower_host)
-        return (
-            lower_host
-            if _HOST_UNSAFE_SEARCH(lower_host) is None
-            else quote(lower_host, safe=HOST_SAFE).lower()
-        )
+        if _HOST_UNSAFE_SEARCH(lower_host) is None:
+            return lower_host
+        if _HOST_DELIMITER_SEARCH(lower_host) is not None:
+            raise InvalidURL(f"Invalid URL component 'host': {host!r}")
+        return quote(lower_host, safe=HOST_SAFE).lower()
 
     # IDNA hostnames
     try:

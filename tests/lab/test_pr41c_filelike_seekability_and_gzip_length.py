@@ -249,3 +249,269 @@ def test_pr41c_seekability_edge_cases_pipe_cycle_oserror_and_duck_typed() -> Non
         assert tar_payload in tar_body
         with pytest.raises(httpx.StreamConsumed):
             b"".join(req_tar_file.stream)  # type: ignore[arg-type]
+
+
+class _NonSeekableBytesIO(io.BytesIO):
+    """BytesIO subclass that overrides seekable() to False."""
+
+    def seekable(self) -> bool:
+        return False
+
+
+class _SyncRecordingRedirectTransport(httpx.BaseTransport):
+    def __init__(self) -> None:
+        self.records: list[tuple[str, str | None, str | None, bytes]] = []
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        body = b"".join(request.stream)  # type: ignore[arg-type]
+        self.records.append(
+            (
+                request.url.path,
+                request.headers.get("content-length"),
+                request.headers.get("transfer-encoding"),
+                body,
+            )
+        )
+        if request.url.path == "/hop1":
+            return httpx.Response(307, headers={"Location": "/hop2"})
+        return httpx.Response(200, content=b"ok")
+
+
+class _AsyncRecordingRedirectTransport(httpx.AsyncBaseTransport):
+    def __init__(self) -> None:
+        self.records: list[tuple[str, str | None, str | None, bytes]] = []
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        chunks = [chunk async for chunk in request.stream]  # type: ignore[union-attr]
+        body = b"".join(chunks)
+        self.records.append(
+            (
+                request.url.path,
+                request.headers.get("content-length"),
+                request.headers.get("transfer-encoding"),
+                body,
+            )
+        )
+        if request.url.path == "/hop1":
+            return httpx.Response(307, headers={"Location": "/hop2"})
+        return httpx.Response(200, content=b"ok")
+
+
+def _make_seekable_wrapped_stream(kind: str, payload: bytes) -> typing.IO[bytes]:
+    if kind == "buffered_bytesio":
+        return typing.cast(typing.IO[bytes], io.BufferedReader(io.BytesIO(payload)))
+    if kind == "buffered_gzip_bytesio":
+        gz = gzip.GzipFile(fileobj=io.BytesIO(gzip.compress(payload)), mode="rb")
+        return typing.cast(typing.IO[bytes], io.BufferedReader(gz))
+    assert kind == "nested_gzip_bytesio"
+    double_gz = gzip.compress(gzip.compress(payload))
+    inner = gzip.GzipFile(fileobj=io.BytesIO(double_gz), mode="rb")
+    outer = gzip.GzipFile(fileobj=inner, mode="rb")
+    return typing.cast(typing.IO[bytes], outer)
+
+
+@pytest.mark.parametrize(
+    "kind",
+    ["buffered_bytesio", "buffered_gzip_bytesio", "nested_gzip_bytesio"],
+)
+def test_pr41c_bytesio_wrapped_layers_sync_307_replay(kind: str) -> None:
+    payload = b"WRAPPED_BYTESIO_GZIP_PAYLOAD_12345"
+
+    # 1. content= upload over 307 redirect keeps exact Content-Length & replays
+    tr_content = _SyncRecordingRedirectTransport()
+    with httpx.Client(
+        transport=tr_content, follow_redirects=True, trust_env=False
+    ) as client:
+        resp = client.post(
+            "https://example.com/hop1",
+            content=_make_seekable_wrapped_stream(kind, payload),
+        )
+    assert resp.status_code == 200
+    for expected_path, (path, cl, te, body) in zip(
+        ["/hop1", "/hop2"], tr_content.records, strict=True
+    ):
+        assert path == expected_path
+        assert cl == str(len(payload))
+        assert te is None
+        assert body == payload
+
+    # 2. files= multipart upload over 307 redirect keeps exact Content-Length & replays
+    tr_files = _SyncRecordingRedirectTransport()
+    with httpx.Client(
+        transport=tr_files, follow_redirects=True, trust_env=False
+    ) as client:
+        resp_f = client.post(
+            "https://example.com/hop1",
+            files={
+                "f": (
+                    "wrapped.bin",
+                    _make_seekable_wrapped_stream(kind, payload),
+                    "application/octet-stream",
+                )
+            },
+        )
+    assert resp_f.status_code == 200
+    hop1_body = tr_files.records[0][3]
+    hop2_body = tr_files.records[1][3]
+    assert hop1_body == hop2_body
+    assert payload in hop1_body
+    for expected_path, (path, cl, te, body) in zip(
+        ["/hop1", "/hop2"], tr_files.records, strict=True
+    ):
+        assert path == expected_path
+        assert cl == str(len(body))
+        assert te is None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "kind",
+    ["buffered_bytesio", "buffered_gzip_bytesio", "nested_gzip_bytesio"],
+)
+async def test_pr41c_bytesio_wrapped_layers_async_307_replay(kind: str) -> None:
+    payload = b"ASYNC_WRAPPED_BYTESIO_GZIP_PAYLOAD"
+    tr = _AsyncRecordingRedirectTransport()
+    async with httpx.AsyncClient(
+        transport=tr, follow_redirects=True, trust_env=False
+    ) as client:
+        resp = await client.post(
+            "https://example.com/hop1",
+            files={
+                "f": (
+                    "wrapped.bin",
+                    _make_seekable_wrapped_stream(kind, payload),
+                    "application/octet-stream",
+                )
+            },
+        )
+    assert resp.status_code == 200
+    assert tr.records[0][3] == tr.records[1][3]
+    assert payload in tr.records[0][3]
+    for expected_path, (path, cl, te, body) in zip(
+        ["/hop1", "/hop2"], tr.records, strict=True
+    ):
+        assert path == expected_path
+        assert cl == str(len(body))
+        assert te is None
+
+
+def test_pr41c_partially_read_gzip_over_bytesio_content_vs_files() -> None:
+    payload = b"PREFIX_REMAINING_GZIP_BYTESIO_DATA"
+    compressed = gzip.compress(payload)
+
+    # 1. content= sends remaining bytes from current offset and replays from that offset
+    gz_content = gzip.GzipFile(fileobj=io.BytesIO(compressed), mode="rb")
+    assert gz_content.read(7) == b"PREFIX_"
+    tr_content = _SyncRecordingRedirectTransport()
+    with httpx.Client(
+        transport=tr_content, follow_redirects=True, trust_env=False
+    ) as client:
+        resp = client.post("https://example.com/hop1", content=gz_content)
+    assert resp.status_code == 200
+    for expected_path, (path, cl, te, body) in zip(
+        ["/hop1", "/hop2"], tr_content.records, strict=True
+    ):
+        assert path == expected_path
+        assert cl == str(len(payload) - 7)
+        assert te is None
+        assert body == payload[7:]
+
+    # 2. files= rewinds to start (from_start=True) and replays the complete payload
+    gz_file = gzip.GzipFile(fileobj=io.BytesIO(compressed), mode="rb")
+    assert gz_file.read(7) == b"PREFIX_"
+    tr_files = _SyncRecordingRedirectTransport()
+    with httpx.Client(
+        transport=tr_files, follow_redirects=True, trust_env=False
+    ) as client:
+        resp_f = client.post(
+            "https://example.com/hop1",
+            files={
+                "f": (
+                    "part.bin",
+                    typing.cast(typing.IO[bytes], gz_file),
+                    "application/octet-stream",
+                )
+            },
+        )
+    assert resp_f.status_code == 200
+    assert tr_files.records[0][3] == tr_files.records[1][3]
+    assert payload in tr_files.records[0][3]
+    for expected_path, (path, cl, te, body) in zip(
+        ["/hop1", "/hop2"], tr_files.records, strict=True
+    ):
+        assert path == expected_path
+        assert cl == str(len(body))
+        assert te is None
+
+
+@pytest.mark.parametrize("kind", ["non_seekable_bytesio_subclass", "nested_gzip_raw"])
+def test_pr41c_nested_and_subclass_non_seekable_gzip_wrappers(kind: str) -> None:
+    payload = b"NON_SEEKABLE_WRAPPED_GZIP_98765"
+
+    def _make_non_seekable_gz() -> typing.IO[bytes]:
+        if kind == "non_seekable_bytesio_subclass":
+            sub = _NonSeekableBytesIO(gzip.compress(payload))
+            return typing.cast(typing.IO[bytes], gzip.GzipFile(fileobj=sub, mode="rb"))
+        double_gz = gzip.compress(gzip.compress(payload))
+        inner = gzip.GzipFile(fileobj=_NonSeekableRawStream(double_gz), mode="rb")
+        outer = gzip.GzipFile(fileobj=inner, mode="rb")
+        return typing.cast(typing.IO[bytes], outer)
+
+    # 1. content= falls back to chunked without losing bytes, raises on 307 replay
+    tr_content = _SyncRecordingRedirectTransport()
+    with httpx.Client(
+        transport=tr_content, follow_redirects=True, trust_env=False
+    ) as client:
+        with pytest.raises(httpx.StreamConsumed):
+            client.post("https://example.com/hop1", content=_make_non_seekable_gz())
+    assert tr_content.records == [("/hop1", None, "chunked", payload)]
+
+    # 2. files= falls back to chunked without losing bytes, raises on 307 replay
+    tr_files = _SyncRecordingRedirectTransport()
+    with httpx.Client(
+        transport=tr_files, follow_redirects=True, trust_env=False
+    ) as client:
+        with pytest.raises(httpx.StreamConsumed):
+            client.post(
+                "https://example.com/hop1",
+                files={
+                    "f": (
+                        "nested.bin",
+                        _make_non_seekable_gz(),
+                        "application/octet-stream",
+                    )
+                },
+            )
+    assert len(tr_files.records) == 1
+    assert tr_files.records[0][0] == "/hop1"
+    assert tr_files.records[0][1] is None
+    assert tr_files.records[0][2] == "chunked"
+    assert payload in tr_files.records[0][3]
+
+
+@pytest.mark.anyio
+async def test_pr41c_async_files_gzip_over_non_seekable_307_stream_consumed() -> None:
+    payload = b"ASYNC_NON_SEEKABLE_GZIP_PAYLOAD"
+    gz_ns = gzip.GzipFile(
+        fileobj=_NonSeekableRawStream(gzip.compress(payload)), mode="rb"
+    )
+    tr = _AsyncRecordingRedirectTransport()
+    async with httpx.AsyncClient(
+        transport=tr, follow_redirects=True, trust_env=False
+    ) as client:
+        with pytest.raises(httpx.StreamConsumed):
+            await client.post(
+                "https://example.com/hop1",
+                files={
+                    "f": (
+                        "ns.bin",
+                        typing.cast(typing.IO[bytes], gz_ns),
+                        "application/octet-stream",
+                    )
+                },
+            )
+    assert len(tr.records) == 1
+    assert tr.records[0][0] == "/hop1"
+    assert tr.records[0][1] is None
+    assert tr.records[0][2] == "chunked"
+    assert payload in tr.records[0][3]

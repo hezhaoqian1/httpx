@@ -2675,6 +2675,24 @@ def _cookie_scope_for_url(url: URL | str) -> tuple[str, str, bool]:
     return raw_host, domain, parsed_url.scheme == "https"
 
 
+_COOKIE_NAME_MATCH = re.compile(
+    r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+\Z",
+    re.ASCII,
+).match
+_COOKIE_VALUE_FORBIDDEN_SEARCH = re.compile(r"[\x00-\x1f\x7f;]").search
+
+
+def _validate_cookie_name_value(name: str, value: str) -> None:
+    if not isinstance(name, str):
+        raise TypeError(f"Cookie name must be str, got {type(name).__name__}.")
+    if _COOKIE_NAME_MATCH(name) is None:
+        raise ValueError(f"Invalid cookie name: {name!r}.")
+    if not isinstance(value, str):
+        raise TypeError(f"Cookie value must be str, got {type(value).__name__}.")
+    if _COOKIE_VALUE_FORBIDDEN_SEARCH(value) is not None:
+        raise ValueError(f"Invalid cookie value for {name!r}.")
+
+
 def _scope_cookies_for_url(
     cookies: CookieTypes | None, url: URL | str
 ) -> CookieTypes | None:
@@ -2734,6 +2752,7 @@ def _scope_cookies_for_url(
     scoped = Cookies()
     items = cookies.items() if isinstance(cookies, dict) else cookies
     for name, value in items:
+        _validate_cookie_name_value(name, value)
         rest = (
             {"HttpOnly": "", "_httpx_host": raw_host} if raw_host else {"HttpOnly": ""}
         )
@@ -2833,6 +2852,7 @@ class Cookies(typing.MutableMapping[str, str]):
         """
         Set a cookie value by name. May optionally include domain and path.
         """
+        _validate_cookie_name_value(name, value)
         domain = _normalize_cookie_domain(domain)
         cookie = Cookie(
             version=0,

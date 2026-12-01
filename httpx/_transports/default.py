@@ -132,6 +132,64 @@ class ResponseStream(SyncByteStream):
             self._httpcore_stream.close()
 
 
+def _validate_uds(uds: str | None) -> str | None:
+    if uds is None:
+        return None
+    if not isinstance(uds, str):
+        raise TypeError(
+            f"Invalid type for 'uds'. Expected str, got {type(uds).__name__}."
+        )
+    if "\x00" in uds:
+        raise ValueError("Invalid 'uds': must not contain NUL bytes.")
+    return uds
+
+
+def _normalize_socket_options(
+    socket_options: typing.Iterable[SOCKET_OPTION] | None,
+) -> tuple[SOCKET_OPTION, ...] | None:
+    if socket_options is None:
+        return None
+    if isinstance(
+        socket_options, (str, bytes, bytearray, memoryview, typing.Mapping)
+    ) or not isinstance(socket_options, typing.Iterable):
+        raise TypeError(
+            "Invalid type for 'socket_options'. Expected an iterable of socket "
+            f"option tuples or None, got {type(socket_options).__name__}."
+        )
+    normalized: list[SOCKET_OPTION] = []
+    for item in socket_options:
+        if not isinstance(item, tuple):
+            raise TypeError(
+                "Invalid socket option item. Expected a tuple of length 3 or 4, "
+                f"got {type(item).__name__}."
+            )
+        if len(item) not in (3, 4):
+            raise ValueError(
+                "Invalid socket option item. Expected a tuple of length 3 or 4, "
+                f"got length {len(item)}."
+            )
+        normalized.append(item)
+    return tuple(normalized)
+
+
+def _normalize_timeout_extension(
+    extensions: typing.MutableMapping[str, typing.Any],
+) -> typing.MutableMapping[str, typing.Any]:
+    if not extensions or "timeout" not in extensions:
+        return extensions
+    timeout = extensions["timeout"]
+    if timeout is None:
+        normalized = dict(extensions)
+        normalized.pop("timeout", None)
+        return normalized
+    if not isinstance(timeout, typing.Mapping):
+        raise TypeError(
+            "Invalid 'timeout' extension: expected a mapping or None, "
+            f"got {type(timeout).__name__}."
+        )
+    return extensions
+
+
 class HTTPTransport(BaseTransport):
     def __init__(
         self,
@@ -147,6 +205,8 @@ class HTTPTransport(BaseTransport):
         retries: int = 0,
         socket_options: typing.Iterable[SOCKET_OPTION] | None = None,
     ) -> None:
+        uds = _validate_uds(uds)
+        socket_options = _normalize_socket_options(socket_options)
         import httpcore
 
         proxy = Proxy(url=proxy) if isinstance(proxy, (str, URL)) else proxy
@@ -234,6 +294,7 @@ class HTTPTransport(BaseTransport):
         assert isinstance(request.stream, SyncByteStream)
         import httpcore
 
+        extensions = _normalize_timeout_extension(request.extensions)
         req = httpcore.Request(
             method=request.method,
             url=httpcore.URL(
@@ -244,7 +305,7 @@ class HTTPTransport(BaseTransport):
             ),
             headers=request.headers.raw,
             content=request.stream,
-            extensions=request.extensions,
+            extensions=extensions,
         )
         with map_httpcore_exceptions():
             resp = self._pool.handle_request(req)
@@ -291,6 +352,8 @@ class AsyncHTTPTransport(AsyncBaseTransport):
         retries: int = 0,
         socket_options: typing.Iterable[SOCKET_OPTION] | None = None,
     ) -> None:
+        uds = _validate_uds(uds)
+        socket_options = _normalize_socket_options(socket_options)
         import httpcore
 
         proxy = Proxy(url=proxy) if isinstance(proxy, (str, URL)) else proxy
@@ -378,6 +441,7 @@ class AsyncHTTPTransport(AsyncBaseTransport):
         assert isinstance(request.stream, AsyncByteStream)
         import httpcore
 
+        extensions = _normalize_timeout_extension(request.extensions)
         req = httpcore.Request(
             method=request.method,
             url=httpcore.URL(
@@ -388,7 +452,7 @@ class AsyncHTTPTransport(AsyncBaseTransport):
             ),
             headers=request.headers.raw,
             content=request.stream,
-            extensions=request.extensions,
+            extensions=extensions,
         )
         with map_httpcore_exceptions():
             resp = await self._pool.handle_async_request(req)

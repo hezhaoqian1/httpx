@@ -1,11 +1,15 @@
+import socket
 import ssl
 import typing
+import warnings
 from pathlib import Path
 
 import certifi
+import httpcore
 import pytest
 
 import httpx
+from httpx._transports.default import _normalize_timeout_extension
 
 
 def test_load_ssl_config():
@@ -182,3 +186,97 @@ def test_proxy_with_auth_from_url():
 def test_invalid_proxy_scheme():
     with pytest.raises(ValueError):
         httpx.Proxy("invalid://example.com")
+
+
+def test_proxy_auth_surrogate_and_cert_validation(
+    cert_pem_file: str, cert_private_key_file: str
+) -> None:
+    with pytest.raises(ValueError, match="valid UTF-8"):
+        httpx.Proxy("http://proxy.example:8080", auth=("u\ud800", "pass"))
+    with pytest.raises(ValueError, match="valid UTF-8"):
+        httpx.Proxy("http://proxy.example:8080", auth=("user", "p\udfff"))
+
+    bad_cert_types: list[typing.Any] = [0, False, [], {}, 123, (123,)]
+    for bad in bad_cert_types:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            with pytest.raises(TypeError, match="Invalid"):
+                httpx.create_ssl_context(cert=bad, trust_env=False)
+
+    bad_cert_values: list[typing.Any] = ["", (), ("",), ("a", "b", "c", "d")]
+    for bad in bad_cert_values:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            with pytest.raises(ValueError, match="Invalid 'cert'"):
+                httpx.create_ssl_context(cert=bad, trust_env=False)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        ctx = httpx.create_ssl_context(
+            cert=(cert_pem_file, cert_private_key_file), trust_env=False
+        )
+        assert ctx.verify_mode == ssl.VerifyMode.CERT_REQUIRED
+        with pytest.raises(FileNotFoundError):
+            httpx.create_ssl_context(cert="/path/to/missing-cert.pem", trust_env=False)
+
+
+@pytest.mark.anyio
+async def test_transport_uds_socket_options_timeout_ext_and_mock_validation() -> None:
+    opt = (socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sync_tr = httpx.HTTPTransport(socket_options=(o for o in (opt,)), trust_env=False)
+    async_tr = httpx.AsyncHTTPTransport(
+        socket_options=(o for o in (opt,)), trust_env=False
+    )
+    try:
+        assert isinstance(sync_tr._pool, httpcore.ConnectionPool)
+        assert isinstance(async_tr._pool, httpcore.AsyncConnectionPool)
+        assert list(sync_tr._pool._socket_options or ()) == [opt]
+        assert list(sync_tr._pool._socket_options or ()) == [opt]
+        assert list(async_tr._pool._socket_options or ()) == [opt]
+        assert list(async_tr._pool._socket_options or ()) == [opt]
+    finally:
+        sync_tr.close()
+
+    bad_opts_list: list[typing.Any] = [123, "bad", {"a": 1}]
+    for bad_opts in bad_opts_list:
+        with pytest.raises(TypeError, match="Invalid type for 'socket_options'"):
+            httpx.HTTPTransport(socket_options=bad_opts, trust_env=False)
+        with pytest.raises(TypeError, match="Invalid type for 'socket_options'"):
+            httpx.AsyncHTTPTransport(socket_options=bad_opts, trust_env=False)
+
+    bad_items_list: list[typing.Any] = [[123], [[1, 2, 3]]]
+    for bad_item in bad_items_list:
+        with pytest.raises(TypeError, match="Invalid socket option item"):
+            httpx.HTTPTransport(socket_options=bad_item, trust_env=False)
+    with pytest.raises(ValueError, match="Expected a tuple of length 3 or 4"):
+        httpx.HTTPTransport(
+            socket_options=typing.cast(typing.Any, [(1, 2)]), trust_env=False
+        )
+
+    with pytest.raises(TypeError, match="Invalid type for 'uds'"):
+        httpx.HTTPTransport(uds=typing.cast(typing.Any, 123), trust_env=False)
+    with pytest.raises(ValueError, match="must not contain NUL bytes"):
+        httpx.HTTPTransport(uds="/tmp/a\x00b.sock", trust_env=False)
+    tr_uds = httpx.HTTPTransport(uds="/tmp/valid.sock", trust_env=False)
+    tr_uds.close()
+
+    ext_empty: dict[str, typing.Any] = {}
+    assert _normalize_timeout_extension(ext_empty) is ext_empty
+    ext_none: dict[str, typing.Any] = {"timeout": None, "extra": 1}
+    assert _normalize_timeout_extension(ext_none) == {"extra": 1}
+    assert ext_none == {"timeout": None, "extra": 1}
+    ext_map: dict[str, typing.Any] = {"timeout": {"read": 1.0}}
+    assert _normalize_timeout_extension(ext_map) is ext_map
+
+    with httpx.Client(trust_env=False) as client:
+        with pytest.raises(TypeError, match="Invalid 'timeout' extension"):
+            client.get("http://127.0.0.1:1/", extensions={"timeout": 5.0})
+    async with httpx.AsyncClient(trust_env=False) as aclient:
+        with pytest.raises(TypeError, match="Invalid 'timeout' extension"):
+            await aclient.get("http://127.0.0.1:1/", extensions={"timeout": "bad"})
+
+    bad_handlers: list[typing.Any] = [123, None, "bad"]
+    for bad_handler in bad_handlers:
+        with pytest.raises(TypeError, match="MockTransport handler must be callable"):
+            httpx.MockTransport(bad_handler)
+    assert callable(httpx.MockTransport(lambda req: httpx.Response(200)).handler)

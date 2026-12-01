@@ -2845,6 +2845,8 @@ def _cookie_jar_is_empty(jar: CookieJar) -> bool:
 
 
 def _normalize_cookie_domain(domain: str) -> str:
+    if not isinstance(domain, str):
+        raise TypeError(f"Cookie domain must be str, got {type(domain).__name__}.")
     lowered = domain.lower()
     initial_dot = "." if lowered.startswith(".") else ""
     bare = lowered[1:] if initial_dot else lowered
@@ -3281,7 +3283,16 @@ def _scope_cookies_for_url(
 
     raw_host, domain, secure = _cookie_scope_for_url(url)
     scoped = Cookies()
-    items = cookies.items() if isinstance(cookies, Mapping) else cookies
+    items = (
+        cookies.items()
+        if isinstance(cookies, Mapping)
+        else (
+            item
+            if type(item) is tuple and len(item) == 2
+            else _unpack_cookie_item(item)
+            for item in cookies
+        )
+    )
     for name, value in items:
         _validate_cookie_name_value(name, value)
         rest = (
@@ -3309,6 +3320,22 @@ def _scope_cookies_for_url(
             )
         )
     return scoped
+
+
+def _unpack_cookie_item(item: typing.Any) -> tuple[typing.Any, typing.Any]:
+    if isinstance(item, (str, bytes, bytearray, memoryview, Mapping)) or not isinstance(
+        item, typing.Iterable
+    ):
+        raise TypeError(
+            "Invalid cookie item. Expected a (name, value) pair, "
+            f"got {type(item).__name__}."
+        )
+    pair = tuple(item)
+    if len(pair) != 2:
+        raise ValueError(
+            f"Invalid cookie item. Expected a 2-tuple, got length {len(pair)}."
+        )
+    return pair[0], pair[1]
 
 
 def _filter_domainless_cookies(cookies: Cookies) -> Cookies | None:
@@ -3388,7 +3415,11 @@ class Cookies(typing.MutableMapping[str, str]):
                 self.set(key, value)
         elif isinstance(cookies, list):
             self.jar = _StrictCookieJar(policy=_StrictCookiePolicy())
-            for key, value in cookies:
+            for item in cookies:
+                if type(item) is tuple and len(item) == 2:
+                    key, value = item
+                else:
+                    key, value = _unpack_cookie_item(item)
                 self.set(key, value)
         else:
             raise TypeError(
@@ -3492,6 +3523,8 @@ class Cookies(typing.MutableMapping[str, str]):
         """
         _validate_cookie_name_value(name, value)
         domain = _normalize_cookie_domain(domain)
+        if not isinstance(path, str):
+            raise TypeError(f"Cookie path must be str, got {type(path).__name__}.")
         cookie = Cookie(
             version=0,
             name=name,

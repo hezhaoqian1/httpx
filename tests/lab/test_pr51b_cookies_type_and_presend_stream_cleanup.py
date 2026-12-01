@@ -72,10 +72,10 @@ def test_pr51b_cookies_rejects_invalid_types_fail_fast(
 async def test_pr51b_cookies_supports_mapping_and_scopes_on_base_url() -> None:
     ro_cookies = types.MappingProxyType({"sid": "SECRET"})
 
-    ck = httpx.Cookies(ro_cookies)  # type: ignore[arg-type]
+    ck = httpx.Cookies(ro_cookies)
     assert ck["sid"] == "SECRET"
 
-    scoped = _scope_cookies_for_url(ro_cookies, "https://origin.example/")  # type: ignore[call-overload]
+    scoped = _scope_cookies_for_url(ro_cookies, "https://origin.example/")
     assert isinstance(scoped, httpx.Cookies)
     scoped_list = list(scoped.jar)
     assert len(scoped_list) == 1
@@ -90,7 +90,7 @@ async def test_pr51b_cookies_supports_mapping_and_scopes_on_base_url() -> None:
 
     with httpx.Client(
         base_url="https://origin.example",
-        cookies=ro_cookies,  # type: ignore[arg-type]
+        cookies=ro_cookies,
         transport=httpx.MockTransport(sync_handler),
     ) as sc:
         sc.get("/ok")
@@ -111,7 +111,7 @@ async def test_pr51b_cookies_supports_mapping_and_scopes_on_base_url() -> None:
 
     async with httpx.AsyncClient(
         base_url="https://origin.example",
-        cookies=ro_cookies,  # type: ignore[arg-type]
+        cookies=ro_cookies,
         transport=httpx.MockTransport(async_handler),
     ) as ac:
         await ac.get("/ok")

@@ -764,12 +764,29 @@ class DigestAuth(Auth):
             else:
                 # Assign header and commit challenge state only after parsing,
                 # validation, and Authorization header construction all succeed.
-                target_request.headers["Authorization"] = authorization
-                committed_challenge = challenge._replace(session_cnonce=cnonce)
+                reused_challenge: _DigestAuthChallenge | None = None
+                allocated_nc = 1
                 with self._lock:
-                    self._last_challenge = committed_challenge
-                    self._last_challenge_origin = target_origin
-                    self._nonce_count = 2
+                    if (
+                        self._last_challenge is not None
+                        and self._last_challenge_origin == target_origin
+                        and self._last_challenge._replace(session_cnonce=None)
+                        == challenge
+                    ):
+                        reused_challenge = self._last_challenge
+                        allocated_nc = self._nonce_count
+                        self._nonce_count += 1
+                    else:
+                        self._last_challenge = challenge._replace(session_cnonce=cnonce)
+                        self._last_challenge_origin = target_origin
+                        self._nonce_count = 2
+
+                if reused_challenge is not None:
+                    authorization = self._build_auth_header(
+                        target_request, reused_challenge, allocated_nc
+                    )
+
+                target_request.headers["Authorization"] = authorization
 
                 if (
                     "set-cookie" in response.headers

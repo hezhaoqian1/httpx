@@ -72,7 +72,12 @@ def get_environment_proxies() -> dict[str, str | None]:
             # NO_PROXY can include domains, IPv6, IPv4 addresses and "localhost"
             #   NO_PROXY=example.com,::1,localhost,192.168.0.0/16
             if "://" in hostname:
-                mount_key = hostname
+                scheme_part, rest = hostname.split("://", 1)
+                mount_key = (
+                    f"{scheme_part.lower()}://"
+                    if rest == "*"
+                    else f"{scheme_part.lower()}://{rest}"
+                )
             elif hostname.startswith("["):
                 mount_key = f"all://{hostname}"
             elif is_ipv4_hostname(hostname):

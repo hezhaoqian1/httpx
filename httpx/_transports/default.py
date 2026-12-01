@@ -496,25 +496,44 @@ def _validate_outbound_http_request(
         )
 
 
+def _strip_proxy_authorization(
+    raw_headers: list[tuple[bytes, bytes]],
+) -> list[tuple[bytes, bytes]]:
+    for name, _ in raw_headers:
+        if len(name) == 19 and name.lower() == b"proxy-authorization":
+            return [
+                (k, v)
+                for k, v in raw_headers
+                if not (len(k) == 19 and k.lower() == b"proxy-authorization")
+            ]
+    return raw_headers
+
+
 def _normalize_request_extensions(
     extensions: typing.MutableMapping[str, typing.Any],
     *,
     clamp_negative: bool,
+    strip_sni_hostname: bool = False,
 ) -> typing.MutableMapping[str, typing.Any]:
     normalized = _normalize_timeout_extension(extensions, clamp_negative=clamp_negative)
-    if not normalized:
+    if not normalized or "sni_hostname" not in normalized:
         return normalized
-    sni_hostname = normalized.get("sni_hostname")
+    sni_hostname = normalized["sni_hostname"]
     if sni_hostname is None:
+        if strip_sni_hostname:
+            if normalized is extensions:
+                normalized = dict(extensions)
+            normalized.pop("sni_hostname", None)
         return normalized
     if isinstance(sni_hostname, (bytes, bytearray, memoryview)):
         try:
             decoded_sni = bytes(sni_hostname).decode("ascii")
         except UnicodeDecodeError as exc:
             raise ConnectError(f"Invalid sni_hostname: {exc}") from exc
-        if normalized is extensions:
-            normalized = dict(extensions)
-        normalized["sni_hostname"] = decoded_sni
+        if not strip_sni_hostname:
+            if normalized is extensions:
+                normalized = dict(extensions)
+            normalized["sni_hostname"] = decoded_sni
     elif isinstance(sni_hostname, str):
         decoded_sni = sni_hostname
     else:
@@ -530,6 +549,10 @@ def _normalize_request_extensions(
             raise ConnectError(f"Invalid sni_hostname: {exc}") from exc
         if len(encoded_sni) > 255:
             raise ConnectError("Invalid sni_hostname: encoded length exceeds 255 bytes")
+    if strip_sni_hostname:
+        if normalized is extensions:
+            normalized = dict(extensions)
+        normalized.pop("sni_hostname", None)
     return normalized
 
 
@@ -750,6 +773,7 @@ class HTTPTransport(BaseTransport):
 
         self._limits = limits
         self._http2 = http2
+        self._proxy_scheme: str | None = proxy.url.scheme if proxy is not None else None
         self._proxy_port: int | None = proxy.url.port if proxy is not None else None
         sync_network_backend = _TimeoutGuardedSyncBackend(httpcore.SyncBackend())
         if proxy is None:
@@ -866,13 +890,20 @@ class HTTPTransport(BaseTransport):
             if self._proxy_port is not None and not (0 <= self._proxy_port <= 65535):
                 raise ConnectError(f"Invalid proxy port: {self._proxy_port}")
             extensions = _normalize_request_extensions(
-                request.extensions, clamp_negative=False
+                request.extensions,
+                clamp_negative=False,
+                strip_sni_hostname=self._proxy_scheme == "https",
             )
             raw_headers = request.headers.raw
             target = (
                 extensions["target"] if "target" in extensions else request.url.raw_path
             )
             _validate_outbound_http_request(request.method, target, raw_headers)
+            if not (
+                self._proxy_scheme in ("http", "https")
+                and request.url.raw_scheme == b"http"
+            ):
+                raw_headers = _strip_proxy_authorization(raw_headers)
             req_content: typing.Iterable[bytes]
             if type(request.stream) is ByteStream:
                 req_content = request.stream
@@ -1027,6 +1058,7 @@ class AsyncHTTPTransport(AsyncBaseTransport):
         )
         self._limits = limits
         self._http2 = http2
+        self._proxy_scheme: str | None = proxy.url.scheme if proxy is not None else None
         self._proxy_port: int | None = proxy.url.port if proxy is not None else None
 
         if proxy is None:
@@ -1150,13 +1182,20 @@ class AsyncHTTPTransport(AsyncBaseTransport):
             if self._proxy_port is not None and not (0 <= self._proxy_port <= 65535):
                 raise ConnectError(f"Invalid proxy port: {self._proxy_port}")
             extensions = _normalize_request_extensions(
-                request.extensions, clamp_negative=True
+                request.extensions,
+                clamp_negative=True,
+                strip_sni_hostname=self._proxy_scheme == "https",
             )
             raw_headers = request.headers.raw
             target = (
                 extensions["target"] if "target" in extensions else request.url.raw_path
             )
             _validate_outbound_http_request(request.method, target, raw_headers)
+            if not (
+                self._proxy_scheme in ("http", "https")
+                and request.url.raw_scheme == b"http"
+            ):
+                raw_headers = _strip_proxy_authorization(raw_headers)
             req_content: typing.AsyncIterable[bytes]
             if type(request.stream) is ByteStream:
                 req_content = request.stream

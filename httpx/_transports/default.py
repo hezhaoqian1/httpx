@@ -604,6 +604,22 @@ def _validate_proxy(proxy: ProxyTypes | None) -> Proxy | None:
 def _validate_http_versions(http1: bool, http2: bool) -> None:
     if not http1 and not http2:
         raise ValueError("At least one of 'http1' or 'http2' must be enabled.")
+    if http2:
+        try:
+            import h2  # noqa
+        except ImportError:
+            raise ImportError(
+                "Using http2=True, but the 'h2' package is not installed. "
+                "Make sure to install httpx using `pip install httpx[http2]`."
+            ) from None
+
+
+def _validate_limits(limits: Limits) -> Limits:
+    if not isinstance(limits, Limits):
+        raise TypeError(
+            f"Invalid type for 'limits'. Expected Limits, got {type(limits).__name__}."
+        )
+    return limits
 
 
 def _validate_local_address(local_address: str | None) -> str | None:
@@ -636,6 +652,7 @@ class HTTPTransport(BaseTransport):
     ) -> None:
         retries = _validate_retries(retries)
         _validate_http_versions(http1, http2)
+        limits = _validate_limits(limits)
         proxy = _validate_proxy(proxy)
         local_address = _validate_local_address(local_address)
 
@@ -876,6 +893,7 @@ class AsyncHTTPTransport(AsyncBaseTransport):
     ) -> None:
         retries = _validate_retries(retries)
         _validate_http_versions(http1, http2)
+        limits = _validate_limits(limits)
         proxy = _validate_proxy(proxy)
         local_address = _validate_local_address(local_address)
 

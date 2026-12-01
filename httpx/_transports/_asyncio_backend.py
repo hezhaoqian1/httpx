@@ -293,6 +293,10 @@ class _AsyncIOStream(httpcore.AsyncNetworkStream):
             if proto.eof:
                 return b""
 
+            if proto.read_waiter is not None:
+                raise RuntimeError(
+                    "Concurrent read() calls on the same stream are not supported."
+                )
             waiter: asyncio.Future[bool] = self._loop.create_future()
             proto.read_waiter = waiter
             timer: asyncio.TimerHandle | None = None
@@ -323,6 +327,10 @@ class _AsyncIOStream(httpcore.AsyncNetworkStream):
                 if remaining <= 0:
                     raise httpcore.WriteTimeout("Write timed out.")
 
+            if proto.write_waiter is not None:
+                raise RuntimeError(
+                    "Concurrent write() calls on the same stream are not supported."
+                )
             waiter: asyncio.Future[bool] = self._loop.create_future()
             proto.write_waiter = waiter
             timer: asyncio.TimerHandle | None = None

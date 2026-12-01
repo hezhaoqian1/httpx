@@ -569,17 +569,32 @@ class FunctionAuth(Auth):
     """
 
     def __init__(self, func: typing.Callable[[Request], Request]) -> None:
+        if not callable(func):
+            raise TypeError(
+                "Invalid type for 'func'. Expected a callable, "
+                f"got {type(func).__name__}."
+            )
         self._func = func
 
     def auth_flow(self, request: Request) -> typing.Generator[Request, Response, None]:
         yield self._func(request)
 
 
+def _to_credential_bytes(name: str, value: str | bytes) -> bytes:
+    if not isinstance(value, (str, bytes)):
+        raise TypeError(
+            f"Invalid type for {name!r}. Expected str or bytes, "
+            f"got {type(value).__name__}."
+        )
+    return to_bytes(value)
+
+
 def _build_basic_auth_header(username: str | bytes, password: str | bytes) -> str:
-    user_bytes = to_bytes(username)
+    user_bytes = _to_credential_bytes("username", username)
+    pass_bytes = _to_credential_bytes("password", password)
     if b":" in user_bytes:
         raise ValueError("Basic auth username must not contain ':'.")
-    userpass = b":".join((user_bytes, to_bytes(password)))
+    userpass = b":".join((user_bytes, pass_bytes))
     token = b64encode(userpass).decode()
     return f"Basic {token}"
 
@@ -672,8 +687,8 @@ class DigestAuth(Auth):
     }
 
     def __init__(self, username: str | bytes, password: str | bytes) -> None:
-        self._username = to_bytes(username)
-        self._password = to_bytes(password)
+        self._username = _to_credential_bytes("username", username)
+        self._password = _to_credential_bytes("password", password)
         self._last_challenge: _DigestAuthChallenge | None = None
         self._last_challenge_origin: tuple[str, bytes, int | None] | None = None
         self._nonce_count = 1

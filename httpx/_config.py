@@ -82,16 +82,35 @@ def create_ssl_context(
             f"got {type(verify).__name__}."
         )
 
-    if cert:
+    if cert is not None:
         message = (
             "`cert=...` is deprecated. Use `verify=<ssl_context>` instead,"
             "with `.load_cert_chain()` to configure the certificate chain."
         )
         warnings.warn(message, DeprecationWarning)
         if isinstance(cert, str):
+            if not cert:
+                raise ValueError("Invalid 'cert' path: expected a non-empty file path.")
             ctx.load_cert_chain(cert)
-        else:
+        elif isinstance(cert, tuple):
+            if not (1 <= len(cert) <= 3):
+                raise ValueError(
+                    "Invalid 'cert' tuple: expected 1 to 3 elements "
+                    f"(certfile, keyfile, password), got length {len(cert)}."
+                )
+            if not isinstance(cert[0], str):
+                raise TypeError(
+                    "Invalid 'cert' tuple: first element must be str, "
+                    f"got {type(cert[0]).__name__}."
+                )
+            if not cert[0]:
+                raise ValueError("Invalid 'cert' path: expected a non-empty file path.")
             ctx.load_cert_chain(*cert)
+        else:
+            raise TypeError(
+                "Invalid type for 'cert'. Expected str, tuple, or None, "
+                f"got {type(cert).__name__}."
+            )
 
     return ctx
 
@@ -386,8 +405,16 @@ class Proxy:
                 auth = (url.username, url.password)
             url = url.copy_with(userinfo=None)
 
-        if auth is not None and url.scheme in ("http", "https") and ":" in auth[0]:
-            raise ValueError("Proxy auth username must not contain ':'.")
+        if auth is not None:
+            if url.scheme in ("http", "https") and ":" in auth[0]:
+                raise ValueError("Proxy auth username must not contain ':'.")
+            try:
+                auth[0].encode("utf-8")
+                auth[1].encode("utf-8")
+            except UnicodeEncodeError as exc:
+                raise ValueError(
+                    f"Proxy auth credentials must be valid UTF-8: {exc}"
+                ) from None
 
         self.url = url
         self.auth = auth

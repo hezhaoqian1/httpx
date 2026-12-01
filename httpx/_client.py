@@ -13,7 +13,15 @@ from http.cookiejar import CookieJar
 from types import TracebackType
 
 from .__version__ import __version__
-from ._auth import Auth, BasicAuth, FunctionAuth
+from ._auth import (
+    Auth,
+    BasicAuth,
+    FunctionAuth,
+    _is_async_only_auth,
+    _is_sync_only_auth,
+    _validate_async_auth_flow,
+    _validate_sync_auth_flow,
+)
 from ._config import (
     DEFAULT_LIMITS,
     DEFAULT_MAX_REDIRECTS,
@@ -1453,14 +1461,23 @@ class Client(BaseClient):
         redirects_followed = [0]
         try:
             try:
-                auth_flow = auth.sync_auth_flow(request)
-                first_request = _validate_auth_yielded_request(next(auth_flow))
+                auth_flow = _validate_sync_auth_flow(
+                    auth.sync_auth_flow(request), "sync_auth_flow"
+                )
+                try:
+                    yielded_first = next(auth_flow)
+                except StopIteration:
+                    raise RuntimeError(
+                        "Auth flow must yield at least one Request."
+                    ) from None
+                first_request = _validate_auth_yielded_request(yielded_first)
             except BaseException:
                 initial_stream_dispatched = True
                 if isinstance(request.stream, SyncByteStream) and not (
                     auth.requires_request_body
                     and getattr(auth.sync_auth_flow, "__func__", None)
                     is _DEFAULT_SYNC_AUTH_FLOW
+                    and not _is_async_only_auth(auth)
                 ):
                     _close_request_stream_on_error(request.stream)
                 raise
@@ -1508,15 +1525,17 @@ class Client(BaseClient):
         finally:
             try:
                 if auth_flow is not None:
-                    try:
-                        auth_flow.close()
-                    except BaseException:
-                        if response is not None:
-                            try:
-                                response.close()
-                            finally:
-                                _close_sync_request_streams_on_error(request)
-                        raise
+                    close = getattr(auth_flow, "close", None)
+                    if callable(close):
+                        try:
+                            close()
+                        except BaseException:
+                            if response is not None:
+                                try:
+                                    response.close()
+                                finally:
+                                    _close_sync_request_streams_on_error(request)
+                            raise
             finally:
                 if not initial_stream_dispatched:
                     _close_sync_request_stream(
@@ -2354,16 +2373,21 @@ class AsyncClient(BaseClient):
         redirects_followed = [0]
         try:
             try:
-                auth_flow = auth.async_auth_flow(request)
-                first_request = _validate_auth_yielded_request(
-                    await auth_flow.__anext__()
-                )
+                auth_flow = _validate_async_auth_flow(auth.async_auth_flow(request))
+                try:
+                    yielded_first = await auth_flow.__anext__()
+                except StopAsyncIteration:
+                    raise RuntimeError(
+                        "Auth flow must yield at least one Request."
+                    ) from None
+                first_request = _validate_auth_yielded_request(yielded_first)
             except BaseException:
                 initial_stream_dispatched = True
                 if isinstance(request.stream, AsyncByteStream) and not (
                     auth.requires_request_body
                     and getattr(auth.async_auth_flow, "__func__", None)
                     is _DEFAULT_ASYNC_AUTH_FLOW
+                    and not _is_sync_only_auth(auth)
                 ):
                     await _aclose_request_stream_on_error(request.stream)
                 raise
@@ -2414,17 +2438,21 @@ class AsyncClient(BaseClient):
         finally:
             try:
                 if auth_flow is not None:
-                    try:
-                        with _shield_cancellation():
-                            await auth_flow.aclose()
-                    except BaseException:
-                        if response is not None:
-                            try:
-                                with _shield_cancellation():
-                                    await response.aclose()
-                            finally:
-                                await _aclose_async_request_streams_on_error(request)
-                        raise
+                    aclose = getattr(auth_flow, "aclose", None)
+                    if callable(aclose):
+                        try:
+                            with _shield_cancellation():
+                                await aclose()
+                        except BaseException:
+                            if response is not None:
+                                try:
+                                    with _shield_cancellation():
+                                        await response.aclose()
+                                finally:
+                                    await _aclose_async_request_streams_on_error(
+                                        request
+                                    )
+                            raise
             finally:
                 if not initial_stream_dispatched:
                     await _aclose_async_request_stream(

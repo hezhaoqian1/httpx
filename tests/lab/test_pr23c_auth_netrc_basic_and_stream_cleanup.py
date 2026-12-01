@@ -316,8 +316,8 @@ async def test_pr23c_send_handling_auth_pre_yield_failure_closes_stream_parity()
         (_PreYieldBoomAuth(), RuntimeError, "pre-yield-auth-boom"),
         (_boom_func_auth, RuntimeError, "func-auth-boom"),
         (_DirectBoomAuth(), RuntimeError, "direct-sync-auth-boom"),
-        (_EmptyFlowAuth(), RuntimeError, "StopIteration"),
-        (_EmptyDirectFlowAuth(), StopIteration, None),
+        (_EmptyFlowAuth(), RuntimeError, "at least one Request"),
+        (_EmptyDirectFlowAuth(), RuntimeError, "at least one Request"),
     ]
     for auth_obj, expected_exc, match in sync_cases:
         s_stream = _TrackedSyncStream()
@@ -341,8 +341,8 @@ async def test_pr23c_send_handling_auth_pre_yield_failure_closes_stream_parity()
         (_PreYieldBoomAuth(), RuntimeError, "pre-yield-auth-boom"),
         (_boom_func_auth, RuntimeError, "func-auth-boom"),
         (_DirectBoomAuth(), RuntimeError, "direct-async-auth-boom"),
-        (_EmptyFlowAuth(), RuntimeError, "StopIteration"),
-        (_EmptyDirectFlowAuth(), StopAsyncIteration, None),
+        (_EmptyFlowAuth(), RuntimeError, "at least one Request"),
+        (_EmptyDirectFlowAuth(), RuntimeError, "at least one Request"),
     ]
     for auth_obj, expected_exc, match in async_cases:
         a_stream = _TrackedAsyncStream()

@@ -896,10 +896,10 @@ class Response:
             with request_context(request=self._request):
                 for raw_bytes in self.iter_raw():
                     decoded = decoder.decode(raw_bytes)
-                    for chunk in chunker.decode(decoded):
+                    for chunk in chunker._iter_decode(decoded):
                         yield chunk
                 decoded = decoder.flush()
-                for chunk in chunker.decode(decoded):
+                for chunk in chunker._iter_decode(decoded):
                     yield chunk  # pragma: no cover
                 for chunk in chunker.flush():
                     yield chunk
@@ -915,11 +915,11 @@ class Response:
         with request_context(request=self._request):
             for byte_content in self.iter_bytes():
                 text_content = decoder.decode(byte_content)
-                for chunk in chunker.decode(text_content):
+                for chunk in chunker._iter_decode(text_content):
                     yield chunk
             text_content = decoder.flush()
-            for chunk in chunker.decode(text_content):
-                yield chunk  # pragma: no cover
+            for chunk in chunker._iter_decode(text_content):
+                yield chunk
             for chunk in chunker.flush():
                 yield chunk
 
@@ -927,7 +927,7 @@ class Response:
         decoder = LineDecoder()
         with request_context(request=self._request):
             for text in self.iter_text():
-                for line in decoder.decode(text):
+                for line in decoder._iter_decode(text):
                     yield line
             for line in decoder.flush():
                 yield line
@@ -950,7 +950,7 @@ class Response:
         with request_context(request=self._request):
             for raw_stream_bytes in self.stream:
                 self._num_bytes_downloaded += len(raw_stream_bytes)
-                for chunk in chunker.decode(raw_stream_bytes):
+                for chunk in chunker._iter_decode(raw_stream_bytes):
                     yield chunk
 
         for chunk in chunker.flush():
@@ -996,10 +996,10 @@ class Response:
             with request_context(request=self._request):
                 async for raw_bytes in self.aiter_raw():
                     decoded = decoder.decode(raw_bytes)
-                    for chunk in chunker.decode(decoded):
+                    for chunk in chunker._iter_decode(decoded):
                         yield chunk
                 decoded = decoder.flush()
-                for chunk in chunker.decode(decoded):
+                for chunk in chunker._iter_decode(decoded):
                     yield chunk  # pragma: no cover
                 for chunk in chunker.flush():
                     yield chunk
@@ -1017,11 +1017,11 @@ class Response:
         with request_context(request=self._request):
             async for byte_content in self.aiter_bytes():
                 text_content = decoder.decode(byte_content)
-                for chunk in chunker.decode(text_content):
+                for chunk in chunker._iter_decode(text_content):
                     yield chunk
             text_content = decoder.flush()
-            for chunk in chunker.decode(text_content):
-                yield chunk  # pragma: no cover
+            for chunk in chunker._iter_decode(text_content):
+                yield chunk
             for chunk in chunker.flush():
                 yield chunk
 
@@ -1029,7 +1029,7 @@ class Response:
         decoder = LineDecoder()
         with request_context(request=self._request):
             async for text in self.aiter_text():
-                for line in decoder.decode(text):
+                for line in decoder._iter_decode(text):
                     yield line
             for line in decoder.flush():
                 yield line
@@ -1054,7 +1054,7 @@ class Response:
         with request_context(request=self._request):
             async for raw_stream_bytes in self.stream:
                 self._num_bytes_downloaded += len(raw_stream_bytes)
-                for chunk in chunker.decode(raw_stream_bytes):
+                for chunk in chunker._iter_decode(raw_stream_bytes):
                     yield chunk
 
         for chunk in chunker.flush():

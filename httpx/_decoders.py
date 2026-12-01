@@ -257,6 +257,41 @@ class ByteChunker:
         else:
             return []
 
+    def _iter_decode(self, content: bytes) -> typing.Iterator[bytes]:
+        if not content:
+            return
+        if self._chunk_size is None:
+            yield content
+            return
+
+        chunk_size = self._chunk_size
+        if self._buffer.tell() == 0:
+            content_len = len(content)
+            if content_len < chunk_size:
+                self._buffer.write(content)
+                return
+            if content_len == chunk_size:
+                yield content
+                return
+            end = (content_len // chunk_size) * chunk_size
+            if end < content_len:
+                self._buffer.write(content[end:])
+            for i in range(0, end, chunk_size):
+                yield content[i : i + chunk_size]
+            return
+
+        self._buffer.write(content)
+        if self._buffer.tell() >= chunk_size:
+            value = self._buffer.getvalue()
+            total = len(value)
+            end = (total // chunk_size) * chunk_size
+            self._buffer.seek(0)
+            if end < total:
+                self._buffer.write(value[end:])
+            self._buffer.truncate()
+            for i in range(0, end, chunk_size):
+                yield value[i : i + chunk_size]
+
     def flush(self) -> list[bytes]:
         value = self._buffer.getvalue()
         self._buffer.seek(0)
@@ -296,6 +331,41 @@ class TextChunker:
         else:
             return []
 
+    def _iter_decode(self, content: str) -> typing.Iterator[str]:
+        if not content:
+            return
+        if self._chunk_size is None:
+            yield content
+            return
+
+        chunk_size = self._chunk_size
+        if self._buffer.tell() == 0:
+            content_len = len(content)
+            if content_len < chunk_size:
+                self._buffer.write(content)
+                return
+            if content_len == chunk_size:
+                yield content
+                return
+            end = (content_len // chunk_size) * chunk_size
+            if end < content_len:
+                self._buffer.write(content[end:])
+            for i in range(0, end, chunk_size):
+                yield content[i : i + chunk_size]
+            return
+
+        self._buffer.write(content)
+        if self._buffer.tell() >= chunk_size:
+            value = self._buffer.getvalue()
+            total = len(value)
+            end = (total // chunk_size) * chunk_size
+            self._buffer.seek(0)
+            if end < total:
+                self._buffer.write(value[end:])
+            self._buffer.truncate()
+            for i in range(0, end, chunk_size):
+                yield value[i : i + chunk_size]
+
     def flush(self) -> list[str]:
         value = self._buffer.getvalue()
         self._buffer.seek(0)
@@ -316,6 +386,9 @@ class TextDecoder:
 
     def flush(self) -> str:
         return self.decoder.decode(b"", True)
+
+
+_LINE_SPLIT_WINDOW = 32_768
 
 
 class LineDecoder:
@@ -367,6 +440,14 @@ class LineDecoder:
             self.buffer = [lines.pop()]
 
         return lines
+
+    def _iter_decode(self, text: str) -> typing.Iterator[str]:
+        if len(text) <= _LINE_SPLIT_WINDOW:
+            yield from self.decode(text)
+            return
+
+        for i in range(0, len(text), _LINE_SPLIT_WINDOW):
+            yield from self.decode(text[i : i + _LINE_SPLIT_WINDOW])
 
     def flush(self) -> list[str]:
         if not self.buffer and not self.trailing_cr:

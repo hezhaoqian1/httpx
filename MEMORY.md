@@ -1,17 +1,24 @@
-# 会话交接与最新状态（2026-12-01 22:15 +08:00）
+# 会话交接与最新状态（2026-12-01 23:40 +08:00）
 
 ## 0. 仓库与铁律
-- **工作区 / 分支**：`D:\oss-labs\httpx`，分支 `ai-lab/httpx-hardening`（基于 `encode/httpx@e347fb5`，HTTPX `0.29.0`；含本轮 Wave 24 共领先上游 **233 commits**，全量离线回归 **`4,549 passed, 1 skipped, 0 failed`**）。
+- **工作区 / 分支**：`D:\oss-labs\httpx`，分支 `ai-lab/httpx-hardening`（基于 `encode/httpx@e347fb5`，HTTPX `0.29.0`；含 Wave 24 + Wave 25 本地共领先上游 **237 commits**，全量离线回归 **`4,586 passed, 1 skipped, 0 failed`**）。
 - **硬约束**：
   1. **只做本地提交，严禁 `git push`**（用户 GitHub 登录未恢复，且永不推 `origin`）。
   2. **严禁修改 `httpcore` 或 `venv/`**（上游 `httpcore` 问题统一写入 `HOURLY_BRIEF.md` Section 6F）。
   3. **子代理模型**：派子代理一律使用 `Model: "inherit"`（不单独指定模型），遵循 `D:\oss-labs\SUBAGENT_POLICY.md` 复用常驻角色会话。
-  4. **单提交门禁**：RED 先行复现 → 修复（Sync/Async 1:1 对等）→ `ruff format --check` + `ruff check` + `mypy --strict`（`httpx/` 保持 `5 typed / 0 bare # type: ignore`，`_models.py`/`_auth.py` 0 裸 `assert`）→ 修改行与新增 lab 测试 **100% 语句+分支覆盖** → 独立只读 `research` 子代理 `VERDICT: APPROVE` → 全量离线单进程 `pytest` → 清理 `test`/`.coverage` → 本地提交。
+  4. **单提交门禁**：RED 先行复现 → 修复（Sync/Async 1:1 对等）→ `ruff format --check` + `ruff check` + `mypy --strict httpx <new_test>`（`httpx/` 保持 `5 typed / 0 bare # type: ignore`，`_models.py`/`_auth.py` 0 裸 `assert`）→ 修改行与新增 lab 测试 **100% 语句+分支覆盖** → 独立只读 `research` 子代理 `VERDICT: APPROVE` → 全量离线单进程 `pytest` → 清理 `test`/`.coverage` → 本地提交。
 - **当前常驻子代理与心跳**：
-  - 常驻只读评审员（`research`，`Model: inherit`）：`45056b4a-bea2-4de5-ade5-46889c05561b`（已一轮/多轮严格审过 `PR-49A`..`PR-49E`，状态 `idle`，继续通过 `send_message` 复用）。
-  - 15 分钟静默心跳：`99aceff7-d9d9-4f79-9fdd-88915c7c2cdd/task-13`（`*/15 * * * *`，`IsDaemon: true`）。
+  - 上一任常驻只读评审员（`research`，`Model: inherit`）：`45056b4a-bea2-4de5-ade5-46889c05561b` — **已完成交接并按用户指示退休（2026-12-01 23:20）**：完成了 Wave 24 全部 5 项提交（`PR-49A..E`）复审（全 `VERDICT: APPROVE`）、Wave 25 4 面源码深度审计（实锤 8 项真问题）、以及 `PR-50A` (`f6f67bf`) 和 `PR-50B` (`fb56f2f`) 的 `VERDICT: APPROVE`，无未完成任务。
+  - 新任常驻只读评审员（`research`，`Model: inherit`）：`7a97d618-2c5f-436b-a615-0dab6bdcc853`（自 `PR-50C` 审查起接棒，已审过 `PR-50C` v2 `VERDICT: APPROVE`，状态 `idle`）。
+  - 15 分钟静默心跳：`99aceff7-d9d9-4f79-9fdd-88915c7c2cdd/task-456`（`*/15 * * * *`，`IsDaemon: true`）。
 
-## 1. Wave 24 全部完成（`PR-49A..PR-49E`，5 项本地提交 + 压测复验全绿）
+## 1. Wave 25 全部完成（`PR-50A..PR-50C`，3 项本地提交 + 实时 H2 压测与环回回归全绿）
+- `f6f67bf` **`PR-50A`**：`_read_bounded()`/`_aread_bounded()` 保护已消费/已关闭中间响应防 Hook 触发 `StreamConsumed`/`StreamClosed`；`BaseClient.base_url.setter` 重限定已有无域名 Cookie；相对/无主机 URL 带 Cookie 安全短路；`_send_single_request()` 捕获 `_transport_for_url` 异常关闭 `request.stream`（`4,568 passed`）。
+- `fb56f2f` **`PR-50B`**：共享 `_is_async_only_auth`/`_is_sync_only_auth`（含实例级覆盖与 `requires_request_body` 单次关闭）对跨模式 `Auth` fail-closed；`_validate_sync_auth_flow`/`_validate_async_auth_flow` 校验非生成器/关闭未等待协程/安全 `finally` 并将空 flow 统一为 `RuntimeError`（`4,580 passed`）。
+- `ff7c412` **`PR-50C`**：`_normalize_event_hooks()` 统一校验 `__init__` 与 setter（支持 `None` 重置、拒未知键及 `str`/`bytes`/`memoryview`/`Mapping`/非可调用），`_invoke_async_event_hook()` 拒绝同步 Hook，派发前快照 `list(...)`；`_asyncio_backend.py` 用 `_normalize_timeout()` 与加固 `sleep()` 拒绝 `bool`/`NaN`/非数字且无 `OverflowError`（**`4,586 passed`**）。
+- **Wave 25 压测与基准**：`run_w25_stress.py` `findings: []`、`sockets_delta=0`、`warnings_count=0`、全池 `0/0/0`、`W1..W5` 全 `true`；`bench_e2e_loopback.py --rounds 3`（default & opt-in `asyncio`）确认 Wave 21–24 零退化；确认 `httpcore 1.0.9` Section 6F Issue 3 H2 肥包重定向流控窗口死锁并补充归档。
+
+## 2. Wave 24 全部完成（`PR-49A..PR-49E`，5 项本地提交 + 压测复验全绿）
 - `ab11a6e` **`PR-49A`**：`_AsyncIOStream.start_tls()` 拒绝 `check_hostname=True` 下空/`None` `server_hostname`、防 `OverflowError` 泄漏、透传 `ssl_handshake_timeout`；`create_ssl_context(verify="")` 抛 `ValueError`；`SSLKEYLOGFILE` + `trust_env=False` 按 Python `>= 3.13` 保持 `VERIFY_X509_PARTIAL_CHAIN | VERIFY_X509_STRICT`（`4,527 passed`）。
 - `0191c1a` **`PR-49B`**：出站传输层在非明文 HTTP 正向代理路径一律剥离 `Proxy-Authorization`；`https://` 代理传输层校验后剥离 `extensions["sni_hostname"]` 防外层 MITM 证书混淆；`NO_PROXY` 大写协议与 `scheme://*` 归一化（`4,532 passed`）。
 - `8cf84a8` **`PR-49E`**：重定向与 401/认证中间响应改用 `<= 64 KiB` 有界流式排空（复用 `PR-48A` 防 80 MiB 肥包与 16 MiB gzip 炸弹 OOM）；`max_redirects` 前置拦截（保留 `TooManyRedirects.request = next_request`）；`303 See Other` 对 `GET` 也剥离请求体与相关头（`4,539 passed`）。

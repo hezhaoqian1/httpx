@@ -201,6 +201,13 @@ User directives from the fresh 2026-12-01 handover session:
 2. **Git Push Paused**: GitHub login is not yet restored — keep all commits local only (NEVER `git push` to `github` or `origin` until user confirms credentials are restored).
 3. **Wave 24 Priority & Verification Mandate**: Fix the most severe Wave 24 finding first (`PR-49B` proxy credential & HTTPS proxy `sni_hostname` MITM isolation), immediately followed by `PR-49E` (bounded redirect/401 drain + `303` GET body stripping), then `PR-49D` and `PR-49C`; once `PR-49C` and `PR-49D` complete, re-run the Wave 24 security stress suite (`run_sec_stress_post.py`) and record full before/after verification (`findings: 2 P1 → 0`, `4,549 passed / 1 skipped / 0 failed` offline).
 
+## 2026-12-01 23:40 (+08:00) — Wave 25 Direction Selection, Heartbeat Rebuild & Reviewer Rotation
+User directives logged:
+1. **Heartbeat Rebuilt**: After server restart terminated `task-13`, recreated 15-minute silent daemon heartbeat (`99aceff7-d9d9-4f79-9fdd-88915c7c2cdd/task-456`, `*/15 * * * *`, `IsDaemon: true`).
+2. **Wave 25 Direction Selected**: Selected Event Hooks, Custom `Auth` / `407`, Client Setters & TLS 1.3 HTTP/2 hardening (`PR-50A..PR-50C`, resolving all 8 audited bugs + post-fix stress re-run `findings: []` & loopback regression check, **`4,586 passed / 1 skipped / 0 failed`** offline), with rationale recorded in `HOURLY_BRIEF.md` Section 6I.
+3. **Reviewer Subagent Rotation**: Per user directive after ~4h runtime, retired `45056b4a-bea2-4de5-ade5-46889c05561b` cleanly after recording handover in `MEMORY.md`, and spawned fresh persistent read-only reviewer `7a97d618-2c5f-436b-a615-0dab6bdcc853` (`Model: "inherit"`, starting from `PR-50C`).
+4. **Test-File Strict `mypy` Gate Adopted**: Per `7a97d618`'s `PR-50C` review, run `mypy --strict httpx <new_lab_test.py>` (not just `httpx`) on every PR so `scripts/check` stays 100% green.
+
 
 
 

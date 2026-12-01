@@ -118,6 +118,29 @@ def map_httpcore_exceptions() -> typing.Iterator[None]:
         raise mapped_exc(message) from exc
 
 
+def _strip_proxy_authorization(
+    raw_headers: list[tuple[bytes, bytes]],
+) -> list[tuple[bytes, bytes]]:
+    for name, _ in raw_headers:
+        if len(name) == 19 and name.lower() == b"proxy-authorization":
+            return [
+                (k, v)
+                for k, v in raw_headers
+                if not (len(k) == 19 and k.lower() == b"proxy-authorization")
+            ]
+    return raw_headers
+
+
+def _strip_sni_hostname(
+    extensions: typing.MutableMapping[str, typing.Any],
+) -> typing.MutableMapping[str, typing.Any]:
+    if "sni_hostname" not in extensions:
+        return extensions
+    stripped = dict(extensions)
+    stripped.pop("sni_hostname", None)
+    return stripped
+
+
 class ResponseStream(SyncByteStream):
     def __init__(self, httpcore_stream: typing.Iterable[bytes]) -> None:
         self._httpcore_stream = httpcore_stream
@@ -151,6 +174,7 @@ class HTTPTransport(BaseTransport):
 
         proxy = Proxy(url=proxy) if isinstance(proxy, (str, URL)) else proxy
         ssl_context = create_ssl_context(verify=verify, cert=cert, trust_env=trust_env)
+        self._proxy_scheme: str | None = proxy.url.scheme if proxy is not None else None
 
         if proxy is None:
             self._pool = httpcore.ConnectionPool(
@@ -234,6 +258,18 @@ class HTTPTransport(BaseTransport):
         assert isinstance(request.stream, SyncByteStream)
         import httpcore
 
+        raw_headers = request.headers.raw
+        if not (
+            self._proxy_scheme in ("http", "https")
+            and request.url.raw_scheme == b"http"
+        ):
+            raw_headers = _strip_proxy_authorization(raw_headers)
+        extensions = (
+            _strip_sni_hostname(request.extensions)
+            if self._proxy_scheme == "https"
+            else request.extensions
+        )
+
         req = httpcore.Request(
             method=request.method,
             url=httpcore.URL(
@@ -242,9 +278,9 @@ class HTTPTransport(BaseTransport):
                 port=request.url.port,
                 target=request.url.raw_path,
             ),
-            headers=request.headers.raw,
+            headers=raw_headers,
             content=request.stream,
-            extensions=request.extensions,
+            extensions=extensions,
         )
         with map_httpcore_exceptions():
             resp = self._pool.handle_request(req)
@@ -295,6 +331,7 @@ class AsyncHTTPTransport(AsyncBaseTransport):
 
         proxy = Proxy(url=proxy) if isinstance(proxy, (str, URL)) else proxy
         ssl_context = create_ssl_context(verify=verify, cert=cert, trust_env=trust_env)
+        self._proxy_scheme: str | None = proxy.url.scheme if proxy is not None else None
 
         if proxy is None:
             self._pool = httpcore.AsyncConnectionPool(
@@ -378,6 +415,18 @@ class AsyncHTTPTransport(AsyncBaseTransport):
         assert isinstance(request.stream, AsyncByteStream)
         import httpcore
 
+        raw_headers = request.headers.raw
+        if not (
+            self._proxy_scheme in ("http", "https")
+            and request.url.raw_scheme == b"http"
+        ):
+            raw_headers = _strip_proxy_authorization(raw_headers)
+        extensions = (
+            _strip_sni_hostname(request.extensions)
+            if self._proxy_scheme == "https"
+            else request.extensions
+        )
+
         req = httpcore.Request(
             method=request.method,
             url=httpcore.URL(
@@ -386,9 +435,9 @@ class AsyncHTTPTransport(AsyncBaseTransport):
                 port=request.url.port,
                 target=request.url.raw_path,
             ),
-            headers=request.headers.raw,
+            headers=raw_headers,
             content=request.stream,
-            extensions=request.extensions,
+            extensions=extensions,
         )
         with map_httpcore_exceptions():
             resp = await self._pool.handle_async_request(req)

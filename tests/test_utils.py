@@ -148,3 +148,14 @@ def test_pattern_priority():
         URLPattern("http://"),
         URLPattern("all://"),
     ]
+
+
+def test_no_proxy_scheme_case_and_wildcard_normalization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:8080")
+    monkeypatch.setenv("NO_PROXY", "HTTP://example.com,HTTPS://*,ALL://internal.test")
+    proxies = get_environment_proxies()
+    assert proxies["http://example.com"] is None
+    assert proxies["https://"] is None
+    assert proxies["all://internal.test"] is None

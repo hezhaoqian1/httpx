@@ -263,3 +263,67 @@ def test_proxy_with_mounts():
 
     transport = client._transport_for_url(httpx.URL("http://example.com"))
     assert transport == proxy_transport
+
+
+@pytest.mark.anyio
+async def test_proxy_authorization_and_sni_hostname_isolation() -> None:
+    captured_sync: list[httpcore.Request] = []
+    captured_async: list[httpcore.Request] = []
+
+    class _RecordingSyncPool:
+        def handle_request(self, req: httpcore.Request) -> httpcore.Response:
+            captured_sync.append(req)
+            return httpcore.Response(200)
+
+        def close(self) -> None:
+            return None
+
+    class _RecordingAsyncPool:
+        async def handle_async_request(
+            self, req: httpcore.Request
+        ) -> httpcore.Response:
+            captured_async.append(req)
+            return httpcore.Response(200)
+
+        async def aclose(self) -> None:
+            return None
+
+    def _has_proxy_auth(req: httpcore.Request) -> bool:
+        return any(k.lower() == b"proxy-authorization" for k, _ in req.headers)
+
+    for proxy_url, target_url, expect_proxy_auth, expect_sni in (
+        (None, "https://example.com/", False, True),
+        ("http://proxy.internal:8080", "http://example.com/", True, True),
+        ("http://proxy.internal:8080", "https://example.com/", False, True),
+        ("https://proxy.internal:8443", "http://example.com/", True, False),
+        ("https://proxy.internal:8443", "https://example.com/", False, False),
+    ):
+        headers = {
+            "Proxy-Authorization": "Basic c2VjcmV0",
+            "X-Keep": "yes",
+        }
+        ext = {"sni_hostname": "target.example"}
+
+        t_sync = httpx.HTTPTransport(proxy=proxy_url)
+        t_sync._pool = _RecordingSyncPool()  # type: ignore[assignment]
+        req_s = httpx.Request("GET", target_url, headers=headers, extensions=ext)
+        t_sync.handle_request(req_s)
+        assert _has_proxy_auth(captured_sync[-1]) is expect_proxy_auth
+        assert ("sni_hostname" in captured_sync[-1].extensions) is expect_sni
+        assert "proxy-authorization" in req_s.headers
+        assert req_s.extensions["sni_hostname"] == "target.example"
+
+        t_async = httpx.AsyncHTTPTransport(proxy=proxy_url)
+        t_async._pool = _RecordingAsyncPool()  # type: ignore[assignment]
+        req_a = httpx.Request("GET", target_url, headers=headers, extensions=ext)
+        await t_async.handle_async_request(req_a)
+        assert _has_proxy_auth(captured_async[-1]) is expect_proxy_auth
+        assert ("sni_hostname" in captured_async[-1].extensions) is expect_sni
+        assert "proxy-authorization" in req_a.headers
+        assert req_a.extensions["sni_hostname"] == "target.example"
+
+    # Without Proxy-Authorization or sni_hostname, headers/extensions pass cleanly
+    t_plain_s = httpx.HTTPTransport(proxy="https://proxy.internal:8443")
+    t_plain_s._pool = _RecordingSyncPool()  # type: ignore[assignment]
+    t_plain_s.handle_request(httpx.Request("GET", "https://example.com/"))
+    assert "sni_hostname" not in captured_sync[-1].extensions

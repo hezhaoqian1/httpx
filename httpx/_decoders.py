@@ -36,6 +36,15 @@ except ImportError:  # pragma: no cover
 
 
 _DEFAULT_DECODE_CHUNK_SIZE = 65_536
+_MAX_DECODE_CHUNK_SIZE = 262_144
+
+
+def _bound_decode_limit(max_length: int) -> int:
+    if max_length <= 0:
+        return _DEFAULT_DECODE_CHUNK_SIZE
+    if max_length > _MAX_DECODE_CHUNK_SIZE:
+        return _MAX_DECODE_CHUNK_SIZE
+    return max_length
 
 
 class ContentDecoder:
@@ -123,6 +132,7 @@ class DeflateDecoder(ContentDecoder):
     def _iter_decode(self, data: bytes, max_length: int) -> typing.Iterator[bytes]:
         if not data:
             return
+        max_length = _bound_decode_limit(max_length)
         if self._flushed or self.decompressor.eof:
             raise DecodingError("Unexpected trailing data after deflate stream")
 
@@ -220,6 +230,7 @@ class GZipDecoder(ContentDecoder):
     def _iter_decode(self, data: bytes, max_length: int) -> typing.Iterator[bytes]:
         if not data:
             return
+        max_length = _bound_decode_limit(max_length)
         self.seen_data = True
         try:
             pending = data
@@ -298,6 +309,7 @@ class BrotliDecoder(ContentDecoder):
     def _iter_decode(self, data: bytes, max_length: int) -> typing.Iterator[bytes]:
         if not data:
             return
+        max_length = _bound_decode_limit(max_length)
         if self._flushed or (
             hasattr(self.decompressor, "is_finished")
             and self.decompressor.is_finished()
@@ -528,6 +540,7 @@ class ZStandardDecoder(ContentDecoder):
     def _iter_decode(self, data: bytes, max_length: int) -> typing.Iterator[bytes]:
         if not data:
             return
+        max_length = _bound_decode_limit(max_length)
         if self._flushed:
             raise DecodingError("Unexpected trailing data after zstd stream")
         assert zstandard is not None
@@ -561,38 +574,46 @@ class ZStandardDecoder(ContentDecoder):
         return b""
 
 
-def _chain_iter_decode(
-    decoder: ContentDecoder,
-    chunks: typing.Iterable[bytes],
-    max_length: int,
-) -> typing.Iterator[bytes]:
-    if _is_streaming_decoder(decoder):
-        for chunk in chunks:
-            yield from decoder._iter_decode(chunk, max_length)
-    else:
-        for chunk in chunks:
-            decoded = decoder.decode(chunk)
-            if decoded:
-                yield decoded
+def _flatten_multi_children(
+    children: typing.Sequence[ContentDecoder],
+) -> list[ContentDecoder]:
+    result: list[ContentDecoder] = []
+    pending: list[ContentDecoder] = list(reversed(children))
+    while pending:
+        child = pending.pop()
+        if type(child) is MultiDecoder:
+            pending.extend(reversed(child.children))
+        else:
+            result.append(child)
+    return result
 
 
-def _chain_iter_flush(
-    decoder: ContentDecoder,
-    chunks: typing.Iterable[bytes],
+def _iter_pipeline(
+    children: list[ContentDecoder],
+    start_idx: int,
+    initial_chunks: typing.Iterator[bytes],
     max_length: int,
 ) -> typing.Iterator[bytes]:
-    if _is_streaming_decoder(decoder):
-        for chunk in chunks:
-            yield from decoder._iter_decode(chunk, max_length)
-        yield from decoder._iter_flush(max_length)
-    else:
-        for chunk in chunks:
-            decoded = decoder.decode(chunk)
-            if decoded:
-                yield decoded
-        flushed = decoder.flush()
-        if flushed:
-            yield flushed
+    n = len(children)
+    stack: list[tuple[int, typing.Iterator[bytes]]] = [(start_idx, initial_chunks)]
+    while stack:
+        idx, it = stack[-1]
+        chunk = next(it, None)
+        if chunk is None:
+            stack.pop()
+            continue
+        while idx < n:
+            child = children[idx]
+            if _is_streaming_decoder(child):
+                stack.append((idx + 1, child._iter_decode(chunk, max_length)))
+                break
+            decoded = child.decode(chunk)
+            if not decoded:
+                break
+            chunk = decoded
+            idx += 1
+        else:
+            yield chunk
 
 
 class MultiDecoder(ContentDecoder):
@@ -614,14 +635,13 @@ class MultiDecoder(ContentDecoder):
         return data
 
     def _iter_decode(self, data: bytes, max_length: int) -> typing.Iterator[bytes]:
-        if not self.children:
+        max_length = _bound_decode_limit(max_length)
+        children = _flatten_multi_children(self.children)
+        if not children:
             if data:
                 yield data
             return
-        chunks: typing.Iterable[bytes] = (data,)
-        for child in self.children:
-            chunks = _chain_iter_decode(child, chunks, max_length)
-        yield from chunks
+        yield from _iter_pipeline(children, 0, iter((data,)), max_length)
 
     def flush(self) -> bytes:
         data = b""
@@ -630,10 +650,17 @@ class MultiDecoder(ContentDecoder):
         return data
 
     def _iter_flush(self, max_length: int) -> typing.Iterator[bytes]:
-        chunks: typing.Iterable[bytes] = ()
-        for child in self.children:
-            chunks = _chain_iter_flush(child, chunks, max_length)
-        yield from chunks
+        max_length = _bound_decode_limit(max_length)
+        children = _flatten_multi_children(self.children)
+        for flush_idx, flush_child in enumerate(children):
+            if _is_streaming_decoder(flush_child):
+                flush_iter: typing.Iterator[bytes] = flush_child._iter_flush(max_length)
+            else:
+                flushed = flush_child.flush()
+                if not flushed:
+                    continue
+                flush_iter = iter((flushed,))
+            yield from _iter_pipeline(children, flush_idx + 1, flush_iter, max_length)
 
 
 _StreamingDecoder = typing.Union[

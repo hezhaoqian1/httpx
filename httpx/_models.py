@@ -29,6 +29,7 @@ from ._decoders import (
     MultiDecoder,
     TextChunker,
     TextDecoder,
+    _bound_decode_limit,
     _is_streaming_decoder,
     _validate_chunk_size,
 )
@@ -1672,7 +1673,8 @@ class Response:
                     if decoder_cls is None:
                         decoders.clear()
                         break
-                    decoders.append(decoder_cls())
+                    if decoder_cls is not IdentityDecoder:
+                        decoders.append(decoder_cls())
                 else:
                     continue
                 break
@@ -2170,7 +2172,9 @@ class Response:
                 chunker = ByteChunker(chunk_size=chunk_size)
                 with request_context(request=self._request):
                     if _is_streaming_decoder(decoder):
-                        decode_limit = max(chunk_size, _DEFAULT_DECODE_CHUNK_SIZE)
+                        decode_limit = _bound_decode_limit(
+                            max(chunk_size, _DEFAULT_DECODE_CHUNK_SIZE)
+                        )
                         with _closing_iter(self.iter_raw()) as raw_stream:
                             for raw_bytes in raw_stream:
                                 for decoded in decoder._iter_decode(
@@ -2658,7 +2662,9 @@ class Response:
                 chunker = ByteChunker(chunk_size=chunk_size)
                 with request_context(request=self._request):
                     if _is_streaming_decoder(decoder):
-                        decode_limit = max(chunk_size, _DEFAULT_DECODE_CHUNK_SIZE)
+                        decode_limit = _bound_decode_limit(
+                            max(chunk_size, _DEFAULT_DECODE_CHUNK_SIZE)
+                        )
                         async with _aclosing_iter(self.aiter_raw()) as raw_stream:
                             async for raw_bytes in raw_stream:
                                 for decoded in decoder._iter_decode(

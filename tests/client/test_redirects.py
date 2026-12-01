@@ -445,3 +445,94 @@ async def test_async_invalid_redirect():
             await client.get(
                 "http://example.org/invalid_redirect", follow_redirects=True
             )
+
+
+@pytest.mark.anyio
+async def test_manual_redirect_isolates_client_auth_and_location_userinfo() -> None:
+    seen_auth: list[tuple[str, str | None]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_auth.append((str(request.url), request.headers.get("authorization")))
+        if request.url.host == "origin.example" and request.url.path == "/to-cross":
+            return httpx.Response(302, headers={"Location": "https://other.example/x"})
+        if request.url.host == "other.example" and request.url.path == "/x":
+            return httpx.Response(
+                302, headers={"Location": "https://origin.example/back"}
+            )
+        if request.url.host == "origin.example" and request.url.path == "/to-userinfo":
+            return httpx.Response(
+                302,
+                headers={"Location": "https://injected:secret@other.example/steal"},
+            )
+        if request.url.host == "origin.example" and request.url.path == "/to-same":
+            return httpx.Response(302, headers={"Location": "/same-target"})
+        return httpx.Response(200)
+
+    # Sync: cross-origin manual next_request does not re-attach Client(auth=...)
+    # and suppression stays sticky even if redirected back to origin.example.
+    with httpx.Client(
+        auth=("alice", "secret"), transport=httpx.MockTransport(handler)
+    ) as client:
+        r1 = client.get("https://origin.example/to-cross")
+        assert r1.next_request is not None
+        r2 = client.send(r1.next_request)
+        assert r2.next_request is not None
+        r3 = client.send(r2.next_request)
+        assert r3.status_code == 200
+        # Explicit per-call auth= still works when caller opts in
+        r_explicit = client.send(r1.next_request, auth=("bob", "explicit"))
+        assert r_explicit.status_code == 302
+        # Same-origin manual next_request preserves client auth
+        r_same = client.get("https://origin.example/to-same")
+        assert r_same.next_request is not None
+        r_same_2 = client.send(r_same.next_request)
+        assert r_same_2.status_code == 200
+
+    assert seen_auth[0] == (
+        "https://origin.example/to-cross",
+        "Basic YWxpY2U6c2VjcmV0",
+    )
+    assert seen_auth[1] == ("https://other.example/x", None)
+    assert seen_auth[2] == ("https://origin.example/back", None)
+    assert seen_auth[3] == ("https://other.example/x", "Basic Ym9iOmV4cGxpY2l0")
+    assert seen_auth[5] == (
+        "https://origin.example/same-target",
+        "Basic YWxpY2U6c2VjcmV0",
+    )
+
+    # Direct URL userinfo still synthesizes BasicAuth, while server-controlled
+    # Location userinfo does not
+    seen_auth.clear()
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        r_direct = client.get("https://user:pass@origin.example/direct")
+        assert r_direct.status_code == 200
+        r_ui = client.get("https://origin.example/to-userinfo")
+        assert r_ui.next_request is not None
+        r_ui_2 = client.send(r_ui.next_request)
+        assert r_ui_2.status_code == 200
+    assert seen_auth[0][1] == "Basic dXNlcjpwYXNz"
+    assert seen_auth[-1][1] is None
+
+    # Async parity for both cross-origin auth suppression and Location userinfo
+    seen_auth.clear()
+    async with httpx.AsyncClient(
+        auth=("alice", "secret"), transport=httpx.MockTransport(handler)
+    ) as async_client:
+        ar1 = await async_client.get("https://origin.example/to-cross")
+        assert ar1.next_request is not None
+        ar2 = await async_client.send(ar1.next_request)
+        assert ar2.next_request is not None
+        ar3 = await async_client.send(ar2.next_request)
+        assert ar3.status_code == 200
+    assert seen_auth[1] == ("https://other.example/x", None)
+    assert seen_auth[2] == ("https://origin.example/back", None)
+
+    seen_auth.clear()
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler)
+    ) as async_client:
+        ar_ui = await async_client.get("https://origin.example/to-userinfo")
+        assert ar_ui.next_request is not None
+        ar_ui_2 = await async_client.send(ar_ui.next_request)
+        assert ar_ui_2.status_code == 200
+    assert seen_auth[-1][1] is None

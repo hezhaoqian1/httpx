@@ -380,6 +380,9 @@ class Headers(typing.MutableMapping[str, str]):
 
 
 class Request:
+    _is_redirect: bool = False
+    _suppress_client_auth: bool = False
+
     def __init__(
         self,
         method: str,

@@ -459,16 +459,18 @@ class BaseClient:
         request: Request,
         auth: AuthTypes | UseClientDefault | None = USE_CLIENT_DEFAULT,
     ) -> Auth:
-        auth = (
-            self._auth if isinstance(auth, UseClientDefault) else self._build_auth(auth)
-        )
+        if isinstance(auth, UseClientDefault):
+            resolved_auth = None if request._suppress_client_auth else self._auth
+        else:
+            resolved_auth = self._build_auth(auth)
 
-        if auth is not None:
-            return auth
+        if resolved_auth is not None:
+            return resolved_auth
 
-        username, password = request.url.username, request.url.password
-        if username or password:
-            return BasicAuth(username=username, password=password)
+        if not request._is_redirect:
+            username, password = request.url.username, request.url.password
+            if username or password:
+                return BasicAuth(username=username, password=password)
 
         return Auth()
 
@@ -482,7 +484,10 @@ class BaseClient:
         headers = self._redirect_headers(request, url, method)
         stream = self._redirect_stream(request, method)
         cookies = Cookies(self.cookies)
-        return Request(
+        suppress_client_auth = request._suppress_client_auth or not _same_origin(
+            url, request.url
+        )
+        redirect_request = Request(
             method=method,
             url=url,
             headers=headers,
@@ -490,6 +495,10 @@ class BaseClient:
             stream=stream,
             extensions=request.extensions,
         )
+        redirect_request._is_redirect = True
+        if suppress_client_auth:
+            redirect_request._suppress_client_auth = True
+        return redirect_request
 
     def _redirect_method(self, request: Request, response: Response) -> str:
         """

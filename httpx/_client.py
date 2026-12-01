@@ -75,7 +75,7 @@ from ._types import (
     SyncByteStream,
     TimeoutTypes,
 )
-from ._urls import URL, QueryParams
+from ._urls import URL, QueryParams, _encode_query_dict_fast
 from ._utils import URLPattern, canonical_host, get_environment_proxies
 
 if typing.TYPE_CHECKING:
@@ -699,13 +699,60 @@ class BaseClient:
 
         [0]: /advanced/clients/#request-instances
         """
-        url = self._merge_url(url)
+        fast_url: URL | None = None
+        if (
+            type(url) is str
+            and url.startswith("/")
+            and not url.startswith("//")
+            and "#" not in url
+            and "/." not in url
+            and "?" not in url
+            and type(self)._merge_url is BaseClient._merge_url
+            and type(self)._merge_queryparams is BaseClient._merge_queryparams
+        ):
+            base_url = self.base_url
+            if type(base_url) is URL:
+                base_ref = base_url._uri_reference
+                if base_ref.scheme and base_ref.host and base_ref.fragment is None:
+                    base_path = base_ref.path or "/"
+                    merge_raw_path = base_path + url.lstrip("/")
+                    client_params = self.params
+                    if params is None and not client_params:
+                        if base_ref.query is not None:
+                            merge_raw_path = f"{merge_raw_path}?{base_ref.query}"
+                        fast_url = URL.__new__(URL)
+                        fast_url._uri_reference = base_ref._copy_with_raw_path(
+                            merge_raw_path
+                        )
+                    else:
+                        fast_query: str | None = None
+                        if (
+                            params is not None
+                            and not client_params
+                            and type(params) is dict
+                        ):
+                            fast_query = _encode_query_dict_fast(params)
+                        if fast_query is None:
+                            merged_params = self._merge_queryparams(params)
+                            fast_query = str(merged_params) if merged_params else ""
+                        if fast_query:
+                            merge_raw_path = f"{merge_raw_path}?{fast_query}"
+                        fast_url = URL.__new__(URL)
+                        fast_url._uri_reference = base_ref._copy_with_raw_path(
+                            merge_raw_path
+                        )
+                        params = None
+
+        if fast_url is not None:
+            url = fast_url
+        else:
+            url = self._merge_url(url)
+            params = self._merge_queryparams(params)
+            if params is not None and type(url) is URL:
+                url = url.copy_with(params=params)
+                params = None
         headers = self._merge_headers(headers)
         cookies = self._merge_cookies(cookies)
-        params = self._merge_queryparams(params)
-        if params is not None and type(url) is URL:
-            url = url.copy_with(params=params)
-            params = None
         if extensions is None:
             resolved_timeout = (
                 self.timeout

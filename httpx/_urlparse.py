@@ -198,12 +198,8 @@ class ParseResult(typing.NamedTuple):
 
     @property
     def netloc(self) -> str:
-        return "".join(
-            [
-                f"[{self.host}]" if ":" in self.host else self.host,
-                f":{self.port}" if self.port is not None else "",
-            ]
-        )
+        host = f"[{self.host}]" if ":" in self.host else self.host
+        return host if self.port is None else f"{host}:{self.port}"
 
     def _copy_with_raw_path(self, raw_path: str | None) -> ParseResult:
         if self.scheme and self.host:

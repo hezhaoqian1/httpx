@@ -1083,7 +1083,21 @@ class Request:
             not self.headers._explicit_encoding
             or self.headers._encoding in _ASCII_COMPATIBLE_ENCODINGS
         ):
-            existing_keys = {key for _, key, _ in self.headers._list}
+            header_list = self.headers._list
+            if not default_headers and self.method not in ("POST", "PUT", "PATCH"):
+                for _, existing_key, _ in header_list:
+                    if existing_key == b"host":
+                        return
+                has_host = (
+                    bool(self.url._uri_reference.host)
+                    if type(self.url) is URL
+                    else bool(self.url.host)
+                )
+                if has_host:
+                    header_list.insert(0, (b"Host", b"host", self.url.netloc))
+                return
+
+            existing_keys = {key for _, key, _ in header_list}
 
             if default_headers:
                 for key, value in default_headers.items():
@@ -3262,6 +3276,32 @@ def _filter_domainless_cookies(cookies: Cookies) -> Cookies | None:
     return filtered
 
 
+class _CookieHeadersInfo:
+    __slots__ = ("_set_cookie", "_set_cookie2")
+
+    def __init__(self, set_cookie: list[str], set_cookie2: list[str]) -> None:
+        self._set_cookie = set_cookie
+        self._set_cookie2 = set_cookie2
+
+    def get_all(self, name: str, failobj: typing.Any = None) -> typing.Any:
+        lower = name.lower()
+        if lower == "set-cookie":
+            return self._set_cookie if self._set_cookie else failobj
+        if lower == "set-cookie2":
+            return self._set_cookie2 if self._set_cookie2 else failobj
+        return failobj
+
+
+class _FastCookieCompatResponse:
+    __slots__ = ("_info",)
+
+    def __init__(self, info: _CookieHeadersInfo) -> None:
+        self._info = info
+
+    def info(self) -> _CookieHeadersInfo:
+        return self._info
+
+
 class Cookies(typing.MutableMapping[str, str]):
     """
     HTTP Cookies, as a mutable mapping.
@@ -3304,8 +3344,11 @@ class Cookies(typing.MutableMapping[str, str]):
         """
         Loads any cookies based on the response `Set-Cookie` headers.
         """
+        urllib_response: _FastCookieCompatResponse | Cookies._CookieCompatResponse
         if (
             type(self.jar) in (CookieJar, _StrictCookieJar)
+            and "extract_cookies" not in self.jar.__dict__
+            and "make_cookies" not in self.jar.__dict__
             and response._request is not None
             and type(response.headers) is Headers
             and "multi_items" not in response.headers.__dict__
@@ -3314,17 +3357,31 @@ class Cookies(typing.MutableMapping[str, str]):
                 or response.headers._encoding in _ASCII_COMPATIBLE_ENCODINGS
             )
         ):
-            for _, key, _ in response.headers._list:
-                if key == b"set-cookie" or key == b"set-cookie2":
-                    break
-            else:
+            raw_set_cookie: list[bytes] = []
+            raw_set_cookie2: list[bytes] = []
+            for _, key, value in response.headers._list:
+                if key == b"set-cookie":
+                    raw_set_cookie.append(value)
+                elif key == b"set-cookie2":
+                    raw_set_cookie2.append(value)
+            if not raw_set_cookie and not raw_set_cookie2:
                 return
+            request = response.request
+            if not request.url.scheme or not request.url.raw_host:
+                return
+            encoding = response.headers.encoding
+            urllib_response = _FastCookieCompatResponse(
+                _CookieHeadersInfo(
+                    [v.decode(encoding) for v in raw_set_cookie],
+                    [v.decode(encoding) for v in raw_set_cookie2],
+                )
+            )
+        else:
+            request = response.request
+            if not request.url.scheme or not request.url.raw_host:
+                return
+            urllib_response = self._CookieCompatResponse(response)
 
-        request = response.request
-        if not request.url.scheme or not request.url.raw_host:
-            return
-
-        urllib_response = self._CookieCompatResponse(response)
         urllib_request = self._CookieCompatRequest(request)
 
         self.jar.extract_cookies(urllib_response, urllib_request)  # type: ignore[arg-type]

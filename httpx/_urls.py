@@ -647,6 +647,21 @@ class URL:
         )
 
 
+def _encode_query_dict_fast(params: dict[typing.Any, typing.Any]) -> str | None:
+    if not params:
+        return ""
+    parts: list[str] = []
+    append = parts.append
+    unreserved = UNRESERVED_CHARACTERS
+    for k, v in params.items():
+        if type(k) is not str or type(v) is not str:
+            return None
+        ek = k if not k.rstrip(unreserved) else quote_plus(k)
+        ev = v if not v.rstrip(unreserved) else quote_plus(v)
+        append(f"{ek}={ev}")
+    return "&".join(parts)
+
+
 class QueryParams(typing.Mapping[str, str]):
     """
     URL query parameters, as a multi-dict.

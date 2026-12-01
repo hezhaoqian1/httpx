@@ -340,7 +340,13 @@ def _normalize_timeout_extension(
     if not extensions:
         return extensions
     timeout = extensions.get("timeout")
-    if not isinstance(timeout, typing.Mapping):
+    if type(timeout) is dict:
+        for value in timeout.values():
+            if not (type(value) is float and 0.0 <= value <= _MAX_FINITE_TIMEOUT):
+                break
+        else:
+            return extensions
+    elif not isinstance(timeout, typing.Mapping):
         return extensions
 
     updated: dict[str, typing.Any] | None = None

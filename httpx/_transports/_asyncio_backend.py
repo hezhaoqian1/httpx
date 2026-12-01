@@ -534,7 +534,6 @@ class _AsyncIONetworkBackend(httpcore.AsyncNetworkBackend):
 
         family = 0
         local_addr: tuple[str, int] | None = None
-        happy_eyeballs_delay: float | None = 0.25
         if local_address is not None:
             if local_address.startswith("[") and local_address.endswith("]"):
                 candidate = local_address[1:-1]
@@ -555,22 +554,25 @@ class _AsyncIONetworkBackend(httpcore.AsyncNetworkBackend):
                         socket.AF_INET6 if parsed_ip.version == 6 else socket.AF_INET
                     )
             local_addr = (local_address, 0)
-            happy_eyeballs_delay = None
 
+        # Keep happy_eyeballs_delay=None (matching AnyIO's AsyncIOBackend):
+        # CPython's asyncio.staggered.staggered_race discards winner_result
+        # without closing the already-connected socket if cancelled before
+        # returning.
         coro = loop.create_connection(
             _AsyncIOProtocol,
             host=host,
             port=port,
             family=family,
             local_addr=local_addr,
-            happy_eyeballs_delay=happy_eyeballs_delay,
+            happy_eyeballs_delay=None,
         )
         try:
             transport, protocol = await _await_with_timeout(
                 coro,
                 timeout,
                 loop,
-                on_cancel_cleanup=lambda pair: pair[0].close(),
+                on_cancel_cleanup=lambda pair: _abort_transport(pair[0]),
             )
         except TimeoutError as exc:
             raise httpcore.ConnectTimeout("Timed out connecting to host.") from exc
@@ -611,7 +613,7 @@ class _AsyncIONetworkBackend(httpcore.AsyncNetworkBackend):
                 coro,
                 timeout,
                 loop,
-                on_cancel_cleanup=lambda pair: pair[0].close(),
+                on_cancel_cleanup=lambda pair: _abort_transport(pair[0]),
             )
         except TimeoutError as exc:  # pragma: no cover
             raise httpcore.ConnectTimeout(

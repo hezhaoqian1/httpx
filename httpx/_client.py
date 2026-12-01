@@ -26,7 +26,13 @@ from ._exceptions import (
     TooManyRedirects,
     request_context,
 )
-from ._models import Cookies, Headers, Request, Response
+from ._models import (
+    Cookies,
+    Headers,
+    Request,
+    Response,
+    _validate_default_encoding,
+)
 from ._status_codes import codes
 from ._transports.base import AsyncBaseTransport, BaseTransport
 from ._transports.default import AsyncHTTPTransport, HTTPTransport
@@ -217,7 +223,7 @@ class BaseClient:
             "response": list(event_hooks.get("response", [])),
         }
         self._trust_env = trust_env
-        self._default_encoding = default_encoding
+        self._default_encoding = _validate_default_encoding(default_encoding)
         self._state = ClientState.UNOPENED
 
     @property
@@ -367,14 +373,22 @@ class BaseClient:
         headers = self._merge_headers(headers)
         cookies = self._merge_cookies(cookies)
         params = self._merge_queryparams(params)
-        extensions = {} if extensions is None else extensions
+        if extensions is None:
+            extensions = {}
+        elif type(extensions) is not dict and not isinstance(
+            extensions, typing.Mapping
+        ):
+            raise TypeError(
+                "Invalid type for 'extensions'. Expected a mapping or None, "
+                f"got {type(extensions).__name__}."
+            )
         if "timeout" not in extensions:
             timeout = (
                 self.timeout
                 if isinstance(timeout, UseClientDefault)
                 else Timeout(timeout)
             )
-            extensions = dict(**extensions, timeout=timeout.as_dict())
+            extensions = {**extensions, "timeout": timeout.as_dict()}
         return Request(
             method,
             url,
@@ -897,6 +911,11 @@ class Client(BaseClient):
 
         [0]: /advanced/clients/#request-instances
         """
+        if not isinstance(request, Request):
+            raise TypeError(
+                "Invalid type for 'request'. Expected Request, "
+                f"got {type(request).__name__}."
+            )
         if self._state == ClientState.CLOSED:
             raise RuntimeError("Cannot send a request, as the client has been closed.")
 
@@ -1612,6 +1631,11 @@ class AsyncClient(BaseClient):
 
         [0]: /advanced/clients/#request-instances
         """
+        if not isinstance(request, Request):
+            raise TypeError(
+                "Invalid type for 'request'. Expected Request, "
+                f"got {type(request).__name__}."
+            )
         if self._state == ClientState.CLOSED:
             raise RuntimeError("Cannot send a request, as the client has been closed.")
 

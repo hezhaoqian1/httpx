@@ -1,6 +1,8 @@
+import http
 import json
 import pickle
 import typing
+from types import MappingProxyType
 
 import chardet
 import pytest
@@ -1038,3 +1040,49 @@ def test_response_decode_text_using_explicit_encoding():
     assert response.reason_phrase == "OK"
     assert response.encoding == "cp1252"
     assert response.text == text
+
+
+def test_response_constructor_and_encoding_validation() -> None:
+    bad_codes: list[typing.Any] = ["200", None, True, False, 200.0]
+    for bad_code in bad_codes:
+        with pytest.raises(TypeError, match="Invalid type for 'status_code'"):
+            httpx.Response(bad_code)
+
+    assert httpx.Response(httpx.codes.OK).status_code == 200
+    assert httpx.Response(http.HTTPStatus.CREATED).status_code == 201
+
+    bad_extensions: list[typing.Any] = [["ab"], "timeout", 123]
+    for bad_ext in bad_extensions:
+        with pytest.raises(TypeError, match="Invalid type for 'extensions'"):
+            httpx.Response(200, extensions=bad_ext)
+    assert httpx.Response(200, extensions=MappingProxyType({"k": "v"})).extensions == {
+        "k": "v"
+    }
+
+    bad_history: list[typing.Any] = ["abc", b"abc", {"a": 1}, 123, False]
+    for bad_hist in bad_history:
+        with pytest.raises(TypeError, match="Invalid type for 'history'"):
+            httpx.Response(200, history=bad_hist)
+    prev = httpx.Response(302)
+    assert httpx.Response(200, history=[prev]).history == [prev]
+    assert httpx.Response(200, history=typing.cast(typing.Any, (prev,))).history == [
+        prev
+    ]
+
+    bad_defaults: list[typing.Any] = [123, None, b"utf-8"]
+    for bad_default in bad_defaults:
+        with pytest.raises(TypeError, match="Invalid type for 'default_encoding'"):
+            httpx.Response(200, content=b"hi", default_encoding=bad_default)
+
+    class _StrSub(str):
+        pass
+
+    assert httpx.Response(
+        200, content=b"hi", default_encoding=_StrSub("utf-8")
+    ).text == ("hi")
+
+    r = httpx.Response(200, content=b"hi")
+    bad_encodings: list[typing.Any] = [123, None, b"utf-8"]
+    for bad_enc in bad_encodings:
+        with pytest.raises(TypeError, match="Invalid type for 'encoding'"):
+            r.encoding = bad_enc

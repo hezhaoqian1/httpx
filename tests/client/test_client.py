@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import typing
 from datetime import timedelta
+from types import MappingProxyType
 
 import chardet
 import pytest
@@ -460,3 +461,47 @@ def test_client_decode_text_using_explicit_encoding():
         assert response.reason_phrase == "OK"
         assert response.encoding == "ISO-8859-1"
         assert response.text == text
+
+
+@pytest.mark.anyio
+async def test_client_validation_for_default_encoding_extensions_and_send() -> None:
+    bad_defaults: list[typing.Any] = [123, None, b"utf-8"]
+    for bad_default in bad_defaults:
+        with pytest.raises(TypeError, match="Invalid type for 'default_encoding'"):
+            httpx.Client(default_encoding=bad_default)
+        with pytest.raises(TypeError, match="Invalid type for 'default_encoding'"):
+            httpx.AsyncClient(default_encoding=bad_default)
+
+    with httpx.Client(
+        transport=httpx.MockTransport(lambda req: httpx.Response(200))
+    ) as client:
+        bad_exts: list[typing.Any] = ["timeout", ["ab"], 123]
+        for bad_ext in bad_exts:
+            with pytest.raises(TypeError, match="Invalid type for 'extensions'"):
+                client.build_request("GET", "https://example.com", extensions=bad_ext)
+        req_map = client.build_request(
+            "GET",
+            "https://example.com",
+            extensions=MappingProxyType({"k": "v"}),
+        )
+        assert req_map.extensions["k"] == "v"
+        assert "timeout" in req_map.extensions
+
+        req_with_timeout = client.build_request(
+            "GET",
+            "https://example.com",
+            extensions=MappingProxyType({"timeout": {"read": 1.0}}),
+        )
+        assert req_with_timeout.extensions == {"timeout": {"read": 1.0}}
+
+        bad_reqs: list[typing.Any] = [None, "not-a-request", 123]
+        for bad_req in bad_reqs:
+            with pytest.raises(TypeError, match="Invalid type for 'request'"):
+                client.send(bad_req)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda req: httpx.Response(200))
+    ) as aclient:
+        for bad_req in bad_reqs:
+            with pytest.raises(TypeError, match="Invalid type for 'request'"):
+                await aclient.send(bad_req)

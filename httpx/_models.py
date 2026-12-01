@@ -379,6 +379,34 @@ class Headers(typing.MutableMapping[str, str]):
         return f"{class_name}({as_list!r}{encoding_str})"
 
 
+def _normalize_extensions(
+    extensions: typing.Mapping[str, typing.Any] | None,
+) -> dict[str, typing.Any]:
+    if extensions is None:
+        return {}
+    if type(extensions) is dict:
+        return dict(extensions)
+    if not isinstance(extensions, Mapping):
+        raise TypeError(
+            "Invalid type for 'extensions'. Expected a mapping or None, "
+            f"got {type(extensions).__name__}."
+        )
+    return dict(extensions)
+
+
+def _validate_default_encoding(
+    default_encoding: str | typing.Callable[[bytes], str],
+) -> str | typing.Callable[[bytes], str]:
+    if type(default_encoding) is not str and not (
+        isinstance(default_encoding, str) or callable(default_encoding)
+    ):
+        raise TypeError(
+            "Invalid type for 'default_encoding'. Expected str or callable, "
+            f"got {type(default_encoding).__name__}."
+        )
+    return default_encoding
+
+
 class Request:
     def __init__(
         self,
@@ -395,10 +423,14 @@ class Request:
         stream: SyncByteStream | AsyncByteStream | None = None,
         extensions: RequestExtensions | None = None,
     ) -> None:
+        if not isinstance(method, str):
+            raise TypeError(
+                f"Invalid type for 'method'. Expected str, got {type(method).__name__}."
+            )
         self.method = method.upper()
         self.url = URL(url) if params is None else URL(url, params=params)
         self.headers = Headers(headers)
-        self.extensions = {} if extensions is None else dict(extensions)
+        self.extensions = _normalize_extensions(extensions)
 
         if cookies:
             Cookies(cookies).set_cookie_header(self)
@@ -528,6 +560,13 @@ class Response:
         history: list[Response] | None = None,
         default_encoding: str | typing.Callable[[bytes], str] = "utf-8",
     ) -> None:
+        if type(status_code) is not int and (
+            isinstance(status_code, bool) or not isinstance(status_code, int)
+        ):
+            raise TypeError(
+                "Invalid type for 'status_code'. Expected int, "
+                f"got {type(status_code).__name__}."
+            )
         self.status_code = status_code
         self.headers = Headers(headers)
 
@@ -537,13 +576,25 @@ class Response:
         # the client will set `response.next_request`.
         self.next_request: Request | None = None
 
-        self.extensions = {} if extensions is None else dict(extensions)
-        self.history = [] if history is None else list(history)
+        self.extensions = _normalize_extensions(extensions)
+        if history is None:
+            self.history: list[Response] = []
+        elif type(history) is list:
+            self.history = list(history)
+        elif isinstance(
+            history, (str, bytes, bytearray, memoryview, Mapping)
+        ) or not isinstance(history, typing.Iterable):
+            raise TypeError(
+                "Invalid type for 'history'. Expected an iterable of Response "
+                f"instances or None, got {type(history).__name__}."
+            )
+        else:
+            self.history = list(history)
 
         self.is_closed = False
         self.is_stream_consumed = False
 
-        self.default_encoding = default_encoding
+        self.default_encoding = _validate_default_encoding(default_encoding)
 
         if stream is None:
             headers, stream = encode_response(content, text, html, json)
@@ -682,6 +733,11 @@ class Response:
         if hasattr(self, "_text"):
             raise ValueError(
                 "Setting encoding after `text` has been accessed is not allowed."
+            )
+        if not isinstance(value, str):
+            raise TypeError(
+                "Invalid type for 'encoding'. Expected str, "
+                f"got {type(value).__name__}."
             )
         self._encoding = value
 

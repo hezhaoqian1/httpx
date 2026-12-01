@@ -1,5 +1,6 @@
 import pickle
 import typing
+from types import MappingProxyType
 
 import pytest
 
@@ -239,3 +240,20 @@ def test_request_params():
 
     request = httpx.Request("GET", "http://example.com?a=1", params={})
     assert str(request.url) == "http://example.com"
+
+
+def test_request_constructor_validation() -> None:
+    bad_methods: list[typing.Any] = [123, b"POST", None]
+    for bad_method in bad_methods:
+        with pytest.raises(TypeError, match="Invalid type for 'method'"):
+            httpx.Request(bad_method, "http://example.com")
+
+    bad_extensions: list[typing.Any] = [["ab"], "timeout", 123, 0, False]
+    for bad_ext in bad_extensions:
+        with pytest.raises(TypeError, match="Invalid type for 'extensions'"):
+            httpx.Request("GET", "http://example.com", extensions=bad_ext)
+
+    req = httpx.Request(
+        "GET", "http://example.com", extensions=MappingProxyType({"k": "v"})
+    )
+    assert req.extensions == {"k": "v"}

@@ -109,10 +109,35 @@ _DEFAULT_TIMEOUT_MESSAGES: dict[type[httpx.HTTPError], str] = {
 }
 
 
+def _has_saturated_h2_connection(pool: typing.Any, req: typing.Any) -> bool:
+    conns = getattr(pool, "_connections", None)
+    if not conns:
+        return False
+    origin = getattr(getattr(req, "url", None), "origin", None)
+    for conn in list(conns):
+        can_handle = getattr(conn, "can_handle_request", None)
+        if origin is not None and callable(can_handle) and not can_handle(origin):
+            continue
+        inner = getattr(conn, "_connection", conn)
+        max_streams = getattr(inner, "_max_streams", None)
+        events = getattr(inner, "_events", None)
+        if (
+            isinstance(max_streams, int)
+            and max_streams > 0
+            and isinstance(events, typing.Sized)
+            and len(events) >= max_streams
+        ):
+            return True
+    return False
+
+
 def _format_pool_timeout_message(
     request: Request,
     extensions: typing.Mapping[str, typing.Any],
     limits: Limits,
+    *,
+    http2: bool = False,
+    h2_streams_saturated: bool = False,
 ) -> str:
     origin = (
         f"{request.url.scheme}://{request.url.netloc.decode('ascii')}"
@@ -127,6 +152,10 @@ def _format_pool_timeout_message(
         pool_timeout = timeout_ext.get("pool")
         if pool_timeout is not None:
             details.append(f"pool_timeout={pool_timeout}s")
+    if h2_streams_saturated:
+        details.append("HTTP/2 concurrent streams saturated")
+    elif http2:
+        details.append("http2=True")
     target = f" for {origin!r}" if origin else ""
     suffix = f" ({', '.join(details)})" if details else ""
     return f"Timed out waiting to acquire a connection from the pool{target}{suffix}."
@@ -664,6 +693,7 @@ class HTTPTransport(BaseTransport):
         ssl_context = create_ssl_context(verify=verify, cert=cert, trust_env=trust_env)
 
         self._limits = limits
+        self._http2 = http2
         self._proxy_port: int | None = proxy.url.port if proxy is not None else None
         sync_network_backend = _TimeoutGuardedSyncBackend(httpcore.SyncBackend())
         if proxy is None:
@@ -767,6 +797,7 @@ class HTTPTransport(BaseTransport):
             )
 
         extensions: typing.Mapping[str, typing.Any] = request.extensions
+        req: typing.Any = None
         try:
             if (
                 request.url.raw_scheme in (b"http", b"https", b"ws", b"wss")
@@ -804,11 +835,30 @@ class HTTPTransport(BaseTransport):
             if isinstance(exc, PoolTimeout):
                 cause = exc.__cause__
                 if cause is not None and not str(cause):
+                    h2_saturated = self._http2 and _has_saturated_h2_connection(
+                        self._pool, req
+                    )
                     raise PoolTimeout(
-                        _format_pool_timeout_message(request, extensions, self._limits),
+                        _format_pool_timeout_message(
+                            request,
+                            extensions,
+                            self._limits,
+                            http2=self._http2,
+                            h2_streams_saturated=h2_saturated,
+                        ),
                         request=request,
                     ) from cause
                 exc._request = request
+            elif (
+                self._http2
+                and isinstance(exc, LocalProtocolError)
+                and exc.__cause__ is not None
+                and "max outbound streams" in str(exc).lower()
+            ):
+                raise LocalProtocolError(
+                    f"{exc} (HTTP/2 concurrent stream limit reached).",
+                    request=request,
+                ) from exc.__cause__
             if isinstance(exc, UnicodeError) and not isinstance(
                 exc, (UnicodeEncodeError, UnicodeDecodeError)
             ):
@@ -907,6 +957,7 @@ class AsyncHTTPTransport(AsyncBaseTransport):
             uds if proxy is None or proxy.url.scheme in ("http", "https") else None
         )
         self._limits = limits
+        self._http2 = http2
         self._proxy_port: int | None = proxy.url.port if proxy is not None else None
 
         if proxy is None:
@@ -1017,6 +1068,7 @@ class AsyncHTTPTransport(AsyncBaseTransport):
             )
 
         extensions: typing.Mapping[str, typing.Any] = request.extensions
+        req: typing.Any = None
         try:
             if (
                 request.url.raw_scheme in (b"http", b"https", b"ws", b"wss")
@@ -1054,11 +1106,30 @@ class AsyncHTTPTransport(AsyncBaseTransport):
             if isinstance(exc, PoolTimeout):
                 cause = exc.__cause__
                 if cause is not None and not str(cause):
+                    h2_saturated = self._http2 and _has_saturated_h2_connection(
+                        self._pool, req
+                    )
                     raise PoolTimeout(
-                        _format_pool_timeout_message(request, extensions, self._limits),
+                        _format_pool_timeout_message(
+                            request,
+                            extensions,
+                            self._limits,
+                            http2=self._http2,
+                            h2_streams_saturated=h2_saturated,
+                        ),
                         request=request,
                     ) from cause
                 exc._request = request
+            elif (
+                self._http2
+                and isinstance(exc, LocalProtocolError)
+                and exc.__cause__ is not None
+                and "max outbound streams" in str(exc).lower()
+            ):
+                raise LocalProtocolError(
+                    f"{exc} (HTTP/2 concurrent stream limit reached).",
+                    request=request,
+                ) from exc.__cause__
             if isinstance(exc, UnicodeError) and not isinstance(
                 exc, (UnicodeEncodeError, UnicodeDecodeError)
             ):

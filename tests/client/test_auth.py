@@ -770,3 +770,31 @@ def test_sync_auth() -> None:
 
     assert response.status_code == 200
     assert response.json() == {"auth": "sync-auth"}
+
+
+def test_basic_digest_and_function_auth_validation() -> None:
+    bad_creds: list[typing.Any] = [
+        memoryview(b"a:b"),
+        bytearray(b"a:b"),
+        123,
+        None,
+    ]
+    for bad in bad_creds:
+        with pytest.raises(TypeError, match="Invalid type for 'username'"):
+            httpx.BasicAuth(bad, "pass")
+        with pytest.raises(TypeError, match="Invalid type for 'password'"):
+            httpx.BasicAuth("user", bad)
+        with pytest.raises(TypeError, match="Invalid type for 'username'"):
+            httpx.DigestAuth(bad, "pass")
+        with pytest.raises(TypeError, match="Invalid type for 'password'"):
+            httpx.DigestAuth("user", bad)
+
+    with pytest.raises(ValueError, match="must not contain ':'"):
+        httpx.BasicAuth("a:b", "pass")
+    with pytest.raises(ValueError, match="must not contain ':'"):
+        httpx.BasicAuth(b"a:b", b"pass")
+
+    bad_funcs: list[typing.Any] = [123, None, "not-callable"]
+    for bad_func in bad_funcs:
+        with pytest.raises(TypeError, match="Invalid type for 'func'"):
+            httpx.FunctionAuth(bad_func)

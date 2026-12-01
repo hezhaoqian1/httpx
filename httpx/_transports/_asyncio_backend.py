@@ -29,9 +29,21 @@ def _wake_waiter(waiter: asyncio.Future[bool] | None, result: bool) -> None:
         waiter.set_result(result)
 
 
-def _validate_timeout(timeout: float | None) -> None:
-    if timeout is not None and math.isnan(timeout):
-        raise ValueError("Timeout must not be NaN.")
+def _normalize_timeout(timeout: float | None) -> float | None:
+    if timeout is None:
+        return None
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+        raise TypeError(f"Invalid timeout value: {timeout!r}")
+    if isinstance(timeout, float):
+        if math.isnan(timeout):
+            raise ValueError("Timeout must not be NaN.")
+        if math.isinf(timeout):
+            return None if timeout > 0 else timeout
+        return timeout
+    try:
+        return float(timeout)
+    except OverflowError:
+        return None if timeout > 0 else float("-inf")
 
 
 def _has_pending_write(transport: asyncio.Transport) -> bool:
@@ -58,15 +70,14 @@ async def _await_with_timeout(
     if timeout is None:
         return await coro
     try:
-        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
-            raise TypeError(f"Invalid timeout value: {timeout!r}")
-        if math.isnan(timeout):
-            raise ValueError("Timeout must not be NaN.")
-        if timeout <= 0:
+        timeout = _normalize_timeout(timeout)
+        if timeout is not None and timeout <= 0:
             raise TimeoutError()
     except BaseException:
         coro.close()
         raise
+    if timeout is None:
+        return await coro
 
     task = loop.create_task(coro)
     timed_out = False
@@ -270,7 +281,7 @@ class _AsyncIOStream(httpcore.AsyncNetworkStream):
         return data
 
     async def read(self, max_bytes: int, timeout: float | None = None) -> bytes:
-        _validate_timeout(timeout)
+        timeout = _normalize_timeout(timeout)
         if max_bytes <= 0:
             raise ValueError("max_bytes must be a positive integer")
         proto = self._protocol
@@ -353,7 +364,7 @@ class _AsyncIOStream(httpcore.AsyncNetworkStream):
             raise httpcore.WriteError("Connection closed while writing.")
 
     async def write(self, buffer: bytes, timeout: float | None = None) -> None:
-        _validate_timeout(timeout)
+        timeout = _normalize_timeout(timeout)
         if not buffer:
             return
 
@@ -677,11 +688,17 @@ class _AsyncIONetworkBackend(httpcore.AsyncNetworkBackend):
         )
 
     async def sleep(self, seconds: float) -> None:
-        if math.isnan(seconds):
+        if isinstance(seconds, bool) or not isinstance(seconds, (int, float)):
+            raise TypeError(f"Invalid sleep duration: {seconds!r}")
+        if isinstance(seconds, float) and math.isnan(seconds):
             raise ValueError("Sleep duration must not be NaN.")
         if seconds < 0:
             raise ValueError("Sleep duration must be a non-negative number.")
-        await asyncio.sleep(seconds)
+        try:
+            delay = float(seconds)
+        except OverflowError:
+            delay = float("inf")
+        await asyncio.sleep(delay)
 
 
 class _AutoAsyncNetworkBackend(httpcore.AsyncNetworkBackend):

@@ -270,6 +270,40 @@ def _validate_auth_yielded_request(value: object) -> Request:
     raise TypeError(f"Auth flow must yield a Request, got {type(value).__name__}.")
 
 
+def _normalize_event_hooks(
+    event_hooks: typing.Mapping[str, typing.Iterable[EventHook]] | None,
+) -> dict[str, list[EventHook]]:
+    if event_hooks is None:
+        return {"request": [], "response": []}
+    if not isinstance(event_hooks, typing.Mapping):
+        raise TypeError(
+            "Invalid type for 'event_hooks'. Expected a mapping or None, "
+            f"got {type(event_hooks).__name__}."
+        )
+    normalized: dict[str, list[EventHook]] = {"request": [], "response": []}
+    for key, hooks in event_hooks.items():
+        if key not in normalized:
+            raise ValueError(
+                f"Unknown event hook key: {key!r}. Expected 'request' or 'response'."
+            )
+        if not isinstance(hooks, typing.Iterable) or isinstance(
+            hooks, (str, bytes, bytearray, memoryview, typing.Mapping)
+        ):
+            raise TypeError(
+                f"Event hooks for {key!r} must be an iterable of callables, "
+                f"got {type(hooks).__name__}."
+            )
+        hook_list = list(hooks)
+        for hook in hook_list:
+            if not callable(hook):
+                raise TypeError(
+                    f"Event hook for {key!r} must be callable, "
+                    f"got {type(hook).__name__}."
+                )
+        normalized[key] = hook_list
+    return normalized
+
+
 def _invoke_sync_event_hook(
     hook: typing.Callable[..., typing.Any], arg: Request | Response
 ) -> None:
@@ -278,6 +312,15 @@ def _invoke_sync_event_hook(
         if inspect.iscoroutine(result):
             result.close()
         raise TypeError("Cannot use an async event hook in a sync Client.")
+
+
+async def _invoke_async_event_hook(
+    hook: typing.Callable[..., typing.Any], arg: Request | Response
+) -> None:
+    result = hook(arg)
+    if not inspect.isawaitable(result):
+        raise TypeError("Cannot use a sync event hook in an AsyncClient.")
+    await result
 
 
 class UseClientDefault:
@@ -441,8 +484,6 @@ class BaseClient:
         trust_env: bool = True,
         default_encoding: str | typing.Callable[[bytes], str] = "utf-8",
     ) -> None:
-        event_hooks = {} if event_hooks is None else event_hooks
-
         self._base_url = self._enforce_trailing_slash(URL(base_url))
 
         self._auth = self._build_auth(auth)
@@ -452,10 +493,7 @@ class BaseClient:
         self._timeout = Timeout(timeout)
         self.follow_redirects = follow_redirects
         self.max_redirects = max_redirects
-        self._event_hooks = {
-            "request": list(event_hooks.get("request", [])),
-            "response": list(event_hooks.get("response", [])),
-        }
+        self._event_hooks = _normalize_event_hooks(event_hooks)
         self._trust_env = trust_env
         self._default_encoding = default_encoding
         self._state = ClientState.UNOPENED
@@ -522,11 +560,10 @@ class BaseClient:
         return self._event_hooks
 
     @event_hooks.setter
-    def event_hooks(self, event_hooks: dict[str, list[EventHook]]) -> None:
-        self._event_hooks = {
-            "request": list(event_hooks.get("request", [])),
-            "response": list(event_hooks.get("response", [])),
-        }
+    def event_hooks(
+        self, event_hooks: typing.Mapping[str, list[EventHook]] | None
+    ) -> None:
+        self._event_hooks = _normalize_event_hooks(event_hooks)
 
     @property
     def auth(self) -> Auth | None:
@@ -1560,7 +1597,7 @@ class Client(BaseClient):
                         "Exceeded maximum allowed redirects.", request=request
                     )
 
-                for hook in self._event_hooks["request"]:
+                for hook in list(self._event_hooks["request"]):
                     _invoke_sync_event_hook(hook, request)
             except BaseException:
                 if isinstance(request.stream, SyncByteStream):
@@ -1571,7 +1608,7 @@ class Client(BaseClient):
             next_request: Request | None = None
             try:
                 response.history = list(history)
-                for hook in self._event_hooks["response"]:
+                for hook in list(self._event_hooks["response"]):
                     _invoke_sync_event_hook(hook, response)
 
                 if not response.has_redirect_location:
@@ -2477,8 +2514,8 @@ class AsyncClient(BaseClient):
                         "Exceeded maximum allowed redirects.", request=request
                     )
 
-                for hook in self._event_hooks["request"]:
-                    await hook(request)
+                for hook in list(self._event_hooks["request"]):
+                    await _invoke_async_event_hook(hook, request)
             except BaseException:
                 if isinstance(request.stream, AsyncByteStream):
                     await _aclose_request_stream_on_error(request.stream)
@@ -2488,8 +2525,8 @@ class AsyncClient(BaseClient):
             next_request: Request | None = None
             try:
                 response.history = list(history)
-                for hook in self._event_hooks["response"]:
-                    await hook(response)
+                for hook in list(self._event_hooks["response"]):
+                    await _invoke_async_event_hook(hook, response)
 
                 if not response.has_redirect_location:
                     return response

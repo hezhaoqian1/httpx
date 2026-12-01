@@ -186,7 +186,7 @@ def print_response(response: Response) -> None:
             try:
                 data = response.json()
                 text = json.dumps(data, indent=4)
-            except ValueError:  # pragma: no cover
+            except (ValueError, RecursionError):
                 text = response.text
         else:
             text = response.text
@@ -282,6 +282,17 @@ def _parse_content_length(content_length: str | None) -> int | None:
     return None
 
 
+def _format_download_name(download: typing.BinaryIO) -> str:
+    name = getattr(download, "name", None)
+    if isinstance(name, str):
+        return name
+    if isinstance(name, (bytes, bytearray)):
+        return bytes(name).decode("utf-8", errors="replace")
+    if name is not None:
+        return str(name)
+    return "<stream>"
+
+
 def download_response(response: Response, download: typing.BinaryIO) -> None:
     console = rich.console.Console()
     console.print()
@@ -293,7 +304,8 @@ def download_response(response: Response, download: typing.BinaryIO) -> None:
         rich.progress.DownloadColumn(),
         rich.progress.TransferSpeedColumn(),
     ) as progress:
-        description = f"Downloading [bold]{rich.markup.escape(download.name)}"
+        download_name = _format_download_name(download)
+        description = f"Downloading [bold]{rich.markup.escape(download_name)}"
         download_task = progress.add_task(
             description,
             total=total,
@@ -318,7 +330,7 @@ def validate_json(
 
     try:
         return json.loads(value, parse_constant=_reject_json_constant)
-    except ValueError:
+    except (ValueError, RecursionError):
         raise click.BadParameter("Not valid JSON") from None
 
 
@@ -573,7 +585,7 @@ def main(
                     if response.content:
                         print_response(response)
 
-    except (RequestError, InvalidURL, ValueError) as exc:
+    except (RequestError, InvalidURL, ValueError, ImportError) as exc:
         console = rich.console.Console()
         console.print(
             f"[red]{type(exc).__name__}[/red]: {rich.markup.escape(str(exc))}"

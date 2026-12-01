@@ -175,7 +175,7 @@ def print_response(response: Response) -> None:
             try:
                 data = response.json()
                 text = json.dumps(data, indent=4)
-            except ValueError:  # pragma: no cover
+            except (ValueError, RecursionError):
                 text = response.text
         else:
             text = response.text
@@ -248,6 +248,17 @@ def trace(
         print_response_headers(http_version, status, reason_phrase, headers)
 
 
+def _format_download_name(download: typing.BinaryIO) -> str:
+    name = getattr(download, "name", None)
+    if isinstance(name, str):
+        return name
+    if isinstance(name, (bytes, bytearray)):
+        return bytes(name).decode("utf-8", errors="replace")
+    if name is not None:
+        return str(name)
+    return "<stream>"
+
+
 def download_response(response: Response, download: typing.BinaryIO) -> None:
     console = rich.console.Console()
     console.print()
@@ -259,7 +270,8 @@ def download_response(response: Response, download: typing.BinaryIO) -> None:
         rich.progress.DownloadColumn(),
         rich.progress.TransferSpeedColumn(),
     ) as progress:
-        description = f"Downloading [bold]{rich.markup.escape(download.name)}"
+        download_name = _format_download_name(download)
+        description = f"Downloading [bold]{rich.markup.escape(download_name)}"
         download_task = progress.add_task(
             description,
             total=int(content_length or 0),
@@ -280,8 +292,8 @@ def validate_json(
 
     try:
         return json.loads(value)
-    except json.JSONDecodeError:  # pragma: no cover
-        raise click.BadParameter("Not valid JSON")
+    except (ValueError, RecursionError):
+        raise click.BadParameter("Not valid JSON") from None
 
 
 def validate_auth(
@@ -498,9 +510,11 @@ def main(
                     if response.content:
                         print_response(response)
 
-    except RequestError as exc:
+    except (RequestError, ImportError) as exc:
         console = rich.console.Console()
-        console.print(f"[red]{type(exc).__name__}[/red]: {exc}")
+        console.print(
+            f"[red]{type(exc).__name__}[/red]: {rich.markup.escape(str(exc))}"
+        )
         sys.exit(1)
 
     sys.exit(0 if response.is_success else 1)

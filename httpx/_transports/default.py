@@ -100,6 +100,36 @@ SOCKET_OPTION = typing.Union[
 __all__ = ["AsyncHTTPTransport", "HTTPTransport"]
 
 HTTPCORE_EXC_MAP: dict[type[Exception], type[httpx.HTTPError]] = {}
+_DEFAULT_TIMEOUT_MESSAGES: dict[type[httpx.HTTPError], str] = {
+    PoolTimeout: "Timed out waiting to acquire a connection from the pool.",
+    ConnectTimeout: "Timed out while connecting to the host.",
+    ReadTimeout: "Timed out while receiving data from the host.",
+    WriteTimeout: "Timed out while sending data to the host.",
+    TimeoutException: "Operation timed out.",
+}
+
+
+def _format_pool_timeout_message(
+    request: Request,
+    extensions: typing.Mapping[str, typing.Any],
+    limits: Limits,
+) -> str:
+    origin = (
+        f"{request.url.scheme}://{request.url.netloc.decode('ascii')}"
+        if request.url.scheme and request.url.raw_host
+        else ""
+    )
+    details: list[str] = []
+    if limits.max_connections is not None:
+        details.append(f"max_connections={limits.max_connections}")
+    timeout_ext = extensions.get("timeout")
+    if isinstance(timeout_ext, typing.Mapping):
+        pool_timeout = timeout_ext.get("pool")
+        if pool_timeout is not None:
+            details.append(f"pool_timeout={pool_timeout}s")
+    target = f" for {origin!r}" if origin else ""
+    suffix = f" ({', '.join(details)})" if details else ""
+    return f"Timed out waiting to acquire a connection from the pool{target}{suffix}."
 
 
 def _load_httpcore_exceptions() -> dict[type[Exception], type[httpx.HTTPError]]:
@@ -154,7 +184,7 @@ class _MapHttpcoreExceptions:
         if mapped_exc is None:
             return
 
-        message = str(exc_value)
+        message = str(exc_value) or _DEFAULT_TIMEOUT_MESSAGES.get(mapped_exc, "")
         raise mapped_exc(message) from exc_value
 
 
@@ -616,6 +646,7 @@ class HTTPTransport(BaseTransport):
 
         ssl_context = create_ssl_context(verify=verify, cert=cert, trust_env=trust_env)
 
+        self._limits = limits
         self._proxy_port: int | None = proxy.url.port if proxy is not None else None
         sync_network_backend = _TimeoutGuardedSyncBackend(httpcore.SyncBackend())
         if proxy is None:
@@ -718,6 +749,7 @@ class HTTPTransport(BaseTransport):
                 "Attempted to send an async request with an HTTPTransport instance."
             )
 
+        extensions: typing.Mapping[str, typing.Any] = request.extensions
         try:
             if (
                 request.url.raw_scheme in (b"http", b"https", b"ws", b"wss")
@@ -752,6 +784,14 @@ class HTTPTransport(BaseTransport):
                 resp = self._pool.handle_request(req)
         except BaseException as exc:
             _close_request_stream_on_error(request.stream)
+            if isinstance(exc, PoolTimeout):
+                cause = exc.__cause__
+                if cause is not None and not str(cause):
+                    raise PoolTimeout(
+                        _format_pool_timeout_message(request, extensions, self._limits),
+                        request=request,
+                    ) from cause
+                exc._request = request
             if isinstance(exc, UnicodeError) and not isinstance(
                 exc, (UnicodeEncodeError, UnicodeDecodeError)
             ):
@@ -848,6 +888,7 @@ class AsyncHTTPTransport(AsyncBaseTransport):
         self._uds = (
             uds if proxy is None or proxy.url.scheme in ("http", "https") else None
         )
+        self._limits = limits
         self._proxy_port: int | None = proxy.url.port if proxy is not None else None
 
         if proxy is None:
@@ -957,6 +998,7 @@ class AsyncHTTPTransport(AsyncBaseTransport):
                 "Attempted to send a sync request with an AsyncHTTPTransport instance."
             )
 
+        extensions: typing.Mapping[str, typing.Any] = request.extensions
         try:
             if (
                 request.url.raw_scheme in (b"http", b"https", b"ws", b"wss")
@@ -991,6 +1033,14 @@ class AsyncHTTPTransport(AsyncBaseTransport):
                 resp = await self._pool.handle_async_request(req)
         except BaseException as exc:
             await _aclose_request_stream_on_error(request.stream)
+            if isinstance(exc, PoolTimeout):
+                cause = exc.__cause__
+                if cause is not None and not str(cause):
+                    raise PoolTimeout(
+                        _format_pool_timeout_message(request, extensions, self._limits),
+                        request=request,
+                    ) from cause
+                exc._request = request
             if isinstance(exc, UnicodeError) and not isinstance(
                 exc, (UnicodeEncodeError, UnicodeDecodeError)
             ):

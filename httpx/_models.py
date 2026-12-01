@@ -1094,9 +1094,14 @@ class Request:
         self.headers = Headers(headers)
         self.extensions = {} if extensions is None else dict(extensions)
 
-        if cookies:
-            cookie_jar = cookies if isinstance(cookies, Cookies) else Cookies(cookies)
-            cookie_jar.set_cookie_header(self)
+        if cookies is not None:
+            if cookies or not isinstance(
+                cookies, (Cookies, CookieJar, dict, list, Mapping)
+            ):
+                cookie_jar = (
+                    cookies if isinstance(cookies, Cookies) else Cookies(cookies)
+                )
+                cookie_jar.set_cookie_header(self)
 
         if stream is None:
             boundary: bytes | None = None

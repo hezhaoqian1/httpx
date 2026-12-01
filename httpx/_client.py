@@ -848,10 +848,13 @@ class BaseClient:
         Merge a cookies argument together with any cookies on the client,
         to create the cookies used for the outgoing request.
         """
-        if cookies:
-            merged_cookies = Cookies(self.cookies)
-            merged_cookies.update(cookies)
-            return merged_cookies
+        if cookies is not None:
+            if cookies or not isinstance(
+                cookies, (Cookies, CookieJar, dict, list, typing.Mapping)
+            ):
+                merged_cookies = Cookies(self.cookies)
+                merged_cookies.update(cookies)
+                return merged_cookies
         client_cookies = self.cookies
         if type(client_cookies) is Cookies and type(client_cookies.jar) in (
             CookieJar,
@@ -1518,6 +1521,11 @@ class Client(BaseClient):
 
         [0]: /advanced/clients/#request-instances
         """
+        if not isinstance(request, Request):
+            raise TypeError(
+                "Invalid type for 'request'. Expected Request, "
+                f"got {type(request).__name__}."
+            )
         try:
             if self._state == ClientState.CLOSED:
                 raise RuntimeError(
@@ -2437,6 +2445,11 @@ class AsyncClient(BaseClient):
 
         [0]: /advanced/clients/#request-instances
         """
+        if not isinstance(request, Request):
+            raise TypeError(
+                "Invalid type for 'request'. Expected Request, "
+                f"got {type(request).__name__}."
+            )
         try:
             if self._state == ClientState.CLOSED:
                 raise RuntimeError(

@@ -154,53 +154,57 @@ def _is_seekable_filelike(stream: typing.Any) -> bool:
     """
     seen: dict[int, typing.Any] = {}
     cur: typing.Any = stream
-    prev_regular_fd: int | None = None
     while cur is not None and id(cur) not in seen:
         if len(seen) >= _MAX_STREAM_WRAPPER_DEPTH:
             return False
         seen[id(cur)] = cur
+        if getattr(cur, "closed", False) is True:
+            return False
         if type(cur) is io.BytesIO:
             return True
+        is_spooled = isinstance(cur, tempfile.SpooledTemporaryFile)
+        next_stream = None
+        if is_spooled:
+            next_stream = getattr(cur, "_file", None)
+            if next_stream is None:
+                return False
+        else:
+            for attr in ("fileobj", "raw"):
+                candidate = getattr(cur, attr, None)
+                if candidate is not None and (
+                    callable(getattr(candidate, "read", None))
+                    or callable(getattr(candidate, "readinto", None))
+                ):
+                    next_stream = candidate
+                    break
         is_regular_fd = False
-        fileno_fn = getattr(cur, "fileno", None)
-        if callable(fileno_fn):
-            try:
-                fd = fileno_fn()
-                if isinstance(fd, int) and not isinstance(fd, bool):
-                    if prev_regular_fd is not None and fd == prev_regular_fd:
-                        is_regular_fd = True
-                    else:
+        is_std_file = type(cur) is io.FileIO or (
+            type(cur) in (io.BufferedReader, io.BufferedRandom)
+            and type(cur.raw) is io.FileIO
+        )
+        if not is_spooled and (
+            is_std_file or next_stream is None or id(next_stream) in seen
+        ):
+            fileno_fn = getattr(cur, "fileno", None)
+            if callable(fileno_fn):
+                try:
+                    fd = fileno_fn()
+                    if isinstance(fd, int) and not isinstance(fd, bool):
                         st = os.fstat(fd)
                         if not stat.S_ISREG(st.st_mode):
                             return False
                         is_regular_fd = True
-                        prev_regular_fd = fd
-            except (AttributeError, OSError):
-                pass
+                except (AttributeError, OSError, ValueError):
+                    pass
         seekable_fn = getattr(cur, "seekable", None)
         if callable(seekable_fn):
             try:
                 if not seekable_fn():
                     return False
-            except (AttributeError, OSError):
+            except (AttributeError, OSError, ValueError):
                 return False
-        if is_regular_fd and (
-            type(cur) is io.FileIO
-            or (
-                type(cur) in (io.BufferedReader, io.BufferedRandom)
-                and type(cur.raw) is io.FileIO
-            )
-        ):
+        if is_regular_fd and is_std_file:
             return True
-        next_stream = None
-        for attr in ("fileobj", "raw"):
-            candidate = getattr(cur, attr, None)
-            if candidate is not None and (
-                callable(getattr(candidate, "read", None))
-                or callable(getattr(candidate, "readinto", None))
-            ):
-                next_stream = candidate
-                break
         if cur is not stream:
             seek_fn = getattr(cur, "seek", None)
             if not callable(seek_fn):
@@ -212,7 +216,7 @@ def _is_seekable_filelike(stream: typing.Any) -> bool:
                         seek_fn(tell_fn())
                     else:
                         seek_fn(0, os.SEEK_CUR)
-                except (AttributeError, OSError, TypeError):
+                except (AttributeError, OSError, TypeError, ValueError):
                     return False
         cur = next_stream
     return True
@@ -232,9 +236,11 @@ def peek_filelike_length(stream: typing.Any, *, from_start: bool = False) -> int
         if not isinstance(offset, int) or isinstance(offset, bool):
             return None
         stream.seek(0, os.SEEK_END)
-        length = stream.tell()
-        stream.seek(offset)
-    except (AttributeError, OSError):
+        try:
+            length = stream.tell()
+        finally:
+            stream.seek(offset)
+    except (AttributeError, OSError, TypeError, ValueError):
         # Not seekable? Sorry, we're doomed...
         return None
     if not isinstance(length, int) or isinstance(length, bool):

@@ -187,6 +187,8 @@ class Timeout:
             or isinstance(write, UnsetType)
             or isinstance(pool, UnsetType)
         ):
+            if not isinstance(timeout, UnsetType):
+                _validate_optional_number("timeout", timeout)
             self.connect = connect
             self.read = read
             self.write = write

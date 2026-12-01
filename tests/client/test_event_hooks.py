@@ -1,3 +1,6 @@
+import typing
+from types import MappingProxyType
+
 import pytest
 
 import httpx
@@ -226,3 +229,120 @@ async def test_async_event_hooks_with_redirect():
             "headers": {"server": "testserver"},
         },
     ]
+
+
+@pytest.mark.anyio
+async def test_event_hooks_validation_and_none_reset() -> None:
+    def ok_hook(_arg: typing.Any) -> None:
+        return None
+
+    # MappingProxyType and None reset work in both __init__ and setter
+    with httpx.Client(
+        event_hooks=MappingProxyType({"request": [ok_hook]}),
+        transport=httpx.MockTransport(app),
+    ) as client:
+        assert client.event_hooks == {"request": [ok_hook], "response": []}
+        client.event_hooks = None
+        assert client.event_hooks == {"request": [], "response": []}
+
+        with pytest.raises(TypeError, match="Expected a mapping or None"):
+            client.event_hooks = [ok_hook]  # type: ignore[assignment]
+        with pytest.raises(ValueError, match="Unknown event hook key"):
+            client.event_hooks = {"bad_key": [ok_hook]}
+        for bad_hooks in (
+            "abc",
+            b"abc",
+            bytearray(b"abc"),
+            memoryview(b"abc"),
+            {"a": ok_hook},
+            123,
+        ):
+            with pytest.raises(TypeError, match="must be an iterable of callables"):
+                client.event_hooks = {"request": bad_hooks}  # type: ignore[dict-item]
+        with pytest.raises(TypeError, match="must be callable"):
+            client.event_hooks = {"request": [123]}  # type: ignore[list-item]
+        # Failed setter leaves existing hooks intact
+        assert client.event_hooks == {"request": [], "response": []}
+
+    with pytest.raises(ValueError, match="Unknown event hook key"):
+        httpx.Client(event_hooks={"unknown": []})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(app)) as async_client:
+        with pytest.raises(ValueError, match="Unknown event hook key"):
+            async_client.event_hooks = {"unknown": []}
+
+
+@pytest.mark.anyio
+async def test_event_hooks_mode_mismatch_and_dispatch_snapshot() -> None:
+    class _CustomAwaitable:
+        def __await__(self) -> typing.Generator[None, None, None]:
+            if False:  # pragma: no cover
+                yield
+
+    async def async_hook(_arg: typing.Any) -> None:
+        return None
+
+    def sync_hook(_arg: typing.Any) -> None:
+        return None
+
+    def custom_awaitable_hook(_arg: typing.Any) -> _CustomAwaitable:
+        return _CustomAwaitable()
+
+    # Sync client rejects both coroutine and custom-awaitable hooks
+    with httpx.Client(
+        event_hooks={"request": [async_hook]},
+        transport=httpx.MockTransport(app),
+    ) as client:
+        with pytest.raises(TypeError, match="async event hook in a sync Client"):
+            client.get("http://127.0.0.1:8000/")
+
+    with httpx.Client(
+        event_hooks={"response": [custom_awaitable_hook]},
+        transport=httpx.MockTransport(app),
+    ) as client:
+        with pytest.raises(TypeError, match="async event hook in a sync Client"):
+            client.get("http://127.0.0.1:8000/")
+
+    # Async client rejects sync hooks and accepts custom-awaitable wrappers
+    async with httpx.AsyncClient(
+        event_hooks={"request": [sync_hook]},
+        transport=httpx.MockTransport(app),
+    ) as async_client:
+        with pytest.raises(TypeError, match="sync event hook in an AsyncClient"):
+            await async_client.get("http://127.0.0.1:8000/")
+
+    async with httpx.AsyncClient(
+        event_hooks={"response": [custom_awaitable_hook]},
+        transport=httpx.MockTransport(app),
+    ) as async_client:
+        resp = await async_client.get("http://127.0.0.1:8000/")
+        assert resp.status_code == 200
+
+    # Mutating hook list mid-dispatch does not skip remaining hooks
+    sync_calls: list[str] = []
+    with httpx.Client(transport=httpx.MockTransport(app)) as client:
+
+        def first_sync(_req: httpx.Request) -> None:
+            sync_calls.append("first")
+            client.event_hooks["request"].clear()
+
+        def second_sync(_req: httpx.Request) -> None:
+            sync_calls.append("second")
+
+        client.event_hooks = {"request": [first_sync, second_sync]}
+        client.get("http://127.0.0.1:8000/")
+    assert sync_calls == ["first", "second"]
+
+    async_calls: list[str] = []
+    async with httpx.AsyncClient(transport=httpx.MockTransport(app)) as async_client:
+
+        async def first_async(_resp: httpx.Response) -> None:
+            async_calls.append("first")
+            async_client.event_hooks["response"].clear()
+
+        async def second_async(_resp: httpx.Response) -> None:
+            async_calls.append("second")
+
+        async_client.event_hooks = {"response": [first_async, second_async]}
+        await async_client.get("http://127.0.0.1:8000/")
+    assert async_calls == ["first", "second"]

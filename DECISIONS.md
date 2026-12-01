@@ -195,6 +195,12 @@ User workflow directives (effective immediately):
 2. **Ephemeral One-Shot Subagents (`Model: "inherit"`)**: Retired the 3 persistent subagent sessions (`httpx-core-agent`, `httpx-fuzz-bench-agent`, `reviewer-agent`) and recorded their completed handover through Commit #29 (`35e6d63`) in `MEMORY.md`. For every independent task going forward, spawn fresh subagents via `invoke_subagent` with `Model="inherit"` and full self-contained background: **`DeepCoder`** for implementation/tests and **`DeepInvestigator`** for read-only investigation/audits. Parallelize independent tasks across multiple subagents; each finishes and terminates upon completion.
 3. **Preserved Pre-Commit & Push Gate**: Before every commit, spawn a fresh read-only `DeepInvestigator` to review the full diff; commit only after `VERDICT: APPROVE` (never `--no-verify`), and fast-forward `git push github ai-lab/httpx-hardening` immediately after committing (never `--force`, never push to `origin`).
 
+## 2026-12-01 22:15 (+08:00) — Session Handover, Wave 24 Priority Ordering & Post-Fix Stress Re-Run
+User directives from the fresh 2026-12-01 handover session:
+1. **Subagent Model & Persistent Reviewer**: Always use `Model: "inherit"` when spawning subagents (do not override model separately); keep persistent read-only reviewer `45056b4a-bea2-4de5-ade5-46889c05561b` per `D:\oss-labs\SUBAGENT_POLICY.md`.
+2. **Git Push Paused**: GitHub login is not yet restored — keep all commits local only (NEVER `git push` to `github` or `origin` until user confirms credentials are restored).
+3. **Wave 24 Priority & Verification Mandate**: Fix the most severe Wave 24 finding first (`PR-49B` proxy credential & HTTPS proxy `sni_hostname` MITM isolation), immediately followed by `PR-49E` (bounded redirect/401 drain + `303` GET body stripping), then `PR-49D` and `PR-49C`; once `PR-49C` and `PR-49D` complete, re-run the Wave 24 security stress suite (`run_sec_stress_post.py`) and record full before/after verification (`findings: 2 P1 → 0`, `4,549 passed / 1 skipped / 0 failed` offline).
+
 
 
 

@@ -1,15 +1,25 @@
-# 会话交接（2026-12-01）
+# 会话交接与最新状态（2026-12-01 22:15 +08:00）
 
 ## 0. 仓库与铁律
-- **工作区 / 分支**：`D:\oss-labs\httpx`，分支 `ai-lab/httpx-hardening`（基于 `encode/httpx@e347fb5`，HTTPX `0.29.0`；含本交接提交本地共领先上游 **227 commits**、领先 fork 远端 `github/ai-lab/httpx-hardening` **197 commits**）。
+- **工作区 / 分支**：`D:\oss-labs\httpx`，分支 `ai-lab/httpx-hardening`（基于 `encode/httpx@e347fb5`，HTTPX `0.29.0`；含本轮 Wave 24 共领先上游 **233 commits**，全量离线回归 **`4,549 passed, 1 skipped, 0 failed`**）。
 - **硬约束**：
-  1. **只做本地提交，严禁 `git push`**（用户 GitHub 登录未恢复，且永不推 `origin`；暂不整理新的 `upstream/*` 分支）。
+  1. **只做本地提交，严禁 `git push`**（用户 GitHub 登录未恢复，且永不推 `origin`）。
   2. **严禁修改 `httpcore` 或 `venv/`**（上游 `httpcore` 问题统一写入 `HOURLY_BRIEF.md` Section 6F）。
-  3. **单提交门禁**：RED 先行复现 → 修复（Sync/Async 1:1 对等）→ `ruff format --check` + `ruff check` + `mypy --strict`（`httpx/` 保持 `5 typed / 0 bare # type: ignore`，`_models.py`/`_auth.py` 0 裸 `assert`）→ 修改行与新增 lab 测试 **100% 语句+分支覆盖** → 独立只读 `research` 子代理 `VERDICT: APPROVE` → 全量离线单进程 `pytest` → 清理 `test`/`.coverage` → 本地提交。
-- **子代理与后台任务**：本会话所有子代理均已结束处于 `idle`（无运行中任务）；旧会话 15 分钟心跳 `task-10316` 已取消，新会话如需心跳请重新创建。
+  3. **子代理模型**：派子代理一律使用 `Model: "inherit"`（不单独指定模型），遵循 `D:\oss-labs\SUBAGENT_POLICY.md` 复用常驻角色会话。
+  4. **单提交门禁**：RED 先行复现 → 修复（Sync/Async 1:1 对等）→ `ruff format --check` + `ruff check` + `mypy --strict`（`httpx/` 保持 `5 typed / 0 bare # type: ignore`，`_models.py`/`_auth.py` 0 裸 `assert`）→ 修改行与新增 lab 测试 **100% 语句+分支覆盖** → 独立只读 `research` 子代理 `VERDICT: APPROVE` → 全量离线单进程 `pytest` → 清理 `test`/`.coverage` → 本地提交。
+- **当前常驻子代理与心跳**：
+  - 常驻只读评审员（`research`，`Model: inherit`）：`45056b4a-bea2-4de5-ade5-46889c05561b`（已一轮/多轮严格审过 `PR-49A`..`PR-49E`，状态 `idle`，继续通过 `send_message` 复用）。
+  - 15 分钟静默心跳：`99aceff7-d9d9-4f79-9fdd-88915c7c2cdd/task-13`（`*/15 * * * *`，`IsDaemon: true`）。
 
-## 1. 做完了什么（关键提交）
-全量离线基准已通过 **`4,523 passed, 1 skipped, 0 failed`**（另已有 33 个 `upstream/*` 分支切好备推，详见 `HOURLY_BRIEF.md`）：
+## 1. Wave 24 全部完成（`PR-49A..PR-49E`，5 项本地提交 + 压测复验全绿）
+- `ab11a6e` **`PR-49A`**：`_AsyncIOStream.start_tls()` 拒绝 `check_hostname=True` 下空/`None` `server_hostname`、防 `OverflowError` 泄漏、透传 `ssl_handshake_timeout`；`create_ssl_context(verify="")` 抛 `ValueError`；`SSLKEYLOGFILE` + `trust_env=False` 按 Python `>= 3.13` 保持 `VERIFY_X509_PARTIAL_CHAIN | VERIFY_X509_STRICT`（`4,527 passed`）。
+- `0191c1a` **`PR-49B`**：出站传输层在非明文 HTTP 正向代理路径一律剥离 `Proxy-Authorization`；`https://` 代理传输层校验后剥离 `extensions["sni_hostname"]` 防外层 MITM 证书混淆；`NO_PROXY` 大写协议与 `scheme://*` 归一化（`4,532 passed`）。
+- `8cf84a8` **`PR-49E`**：重定向与 401/认证中间响应改用 `<= 64 KiB` 有界流式排空（复用 `PR-48A` 防 80 MiB 肥包与 16 MiB gzip 炸弹 OOM）；`max_redirects` 前置拦截（保留 `TooManyRedirects.request = next_request`）；`303 See Other` 对 `GET` 也剥离请求体与相关头（`4,539 passed`）。
+- `bf93a22` **`PR-49D`**：`Client(base_url=..., cookies=...)` 初始 Cookie 域限定；`_scope_cookies_for_url`/`_filter_domainless_cookies` 保留 `DefaultCookiePolicy` 配置（含 `blocked_domains`）；跨源及 HTTPS→HTTP 降级重定向粘性过滤无域名 Cookie（`4,543 passed`）。
+- `93242b3` **`PR-49C`**：`_build_redirect_request()` 标记 `_is_redirect` 与粘性 `_suppress_client_auth`，隔离手动 `client.send(response.next_request)` 下的 `Client(auth=...)`、`DigestAuth` 跨源 401 及 `Location` userinfo（`4,549 passed`）。
+- **Wave 24 扩展安全压测复验（`run_sec_stress_post.py`）**：`findings: []`（2 P1 → 0）、`sockets_delta = 0`、`warnings_count = 0`、所有 `post_close_pool = 0/0/0`、`D3` 20×4 MiB 肥包链 `history_buffered_mib: 80.0 → 0.0`（`traced_peak_delta: 0.35 MiB`, `rss_delta: 0.29 MiB`）、`B2/B3` `true → false`、`B6` MITM 代理 0 凭据泄露、`E1/E2` 全 `false`。
+
+## 2. 历史关键提交摘要（Wave 21–23，基准 `4,523 passed`）
 - **Wave 21（URL 冲突校验 & `DigestAuth` 401 多路径 Cookie）**：
   - `af03c3d` `PR-46A`：拒绝 `raw_path` 与 `path`/`query`/`params`、`query` 与 `params`、`netloc` 与 `host`/`port` 等冲突参数。
   - `024c629` `PR-46B`：`DigestAuth` 401 重试通过 `Request._cookie_header_snapshot` 保留同域名其他路径未被撤销的同名 Cookie。
@@ -21,31 +31,18 @@
   - `a2bff4f` `PR-48A`：`gzip`/`deflate`/`br`/`zstd`/`MultiDecoder` 64 KiB 有界增量流式解压（128 MiB gzip 峰值 `207 → 1.4 MiB`，`-99.3%`）。
   - `ec8085a` `PR-48B`：`HTTPTransport`/`AsyncHTTPTransport` 跟踪上传迭代器，早拒 `413`/取消/异常确定性关闭。
   - `8cd2870`：记录 Wave 23 及 1 GiB 实测（RSS 全程平直 `45–58 MiB`，`sockets_delta=0`）。
-- **Wave 24 前置实测压测 + 全量源码安全审计已完成**：
-  - 实测压测脚本：`C:\Users\hezha\.gemini\antigravity-cli\brain\b49efedc-9fc6-4493-991b-722e904626f1\scratch\sec_tls_proxy_redirect_w24\run_sec_stress.py`。
-  - 实锤 **9 个 `httpx` 问题（6 P1 + 3 P2）** 与 **3 个上游 `httpcore` 安全问题（U1~U3）**，完整明细已记入 `HOURLY_BRIEF.md` Section 6F & 6H。
-
-## 2. 手上没做完的（留在工作区，未审未提交）
-仅 **`PR-49A`（TLS 校验加固：覆盖 Wave 24 发现 #1/#7/#8）** 留在工作区：
-- `D:\oss-labs\httpx\httpx\_transports\_asyncio_backend.py`：`_AsyncIOStream.start_tls()` 前置拒绝 `check_hostname=True` 下的 `""`/`None` `server_hostname`（防 CPython `wrap_bio` 静默绕过主机名校验）及 `check_hostname=False` 下的 `""`，并透传正有限 `ssl_handshake_timeout`。
-- `D:\oss-labs\httpx\httpx\_config.py`：`create_ssl_context(verify="")` 抛 `ValueError` 防静默回退系统根证书；`trust_env=False` 且存在 `SSLKEYLOGFILE` 时补齐 `VERIFY_X509_PARTIAL_CHAIN | VERIFY_X509_STRICT` 并移除死分支。
-- `D:\oss-labs\httpx\tests\lab\test_pr49a_tls_verification_hardening.py`：4 项 RED→GREEN 回归测试（已验证先 4 failed 后全绿）。
-- **当前进度**：代码与单测已写完，已通过 `ruff format --check`、`ruff check`、`mypy --strict` 和 55 项定向回归。**剩余步骤**：① 用点分模块名跑分支覆盖率确认 100%；② 派独立只读 `research` 子代理做 diff 评审拿 `VERDICT: APPROVE`；③ 删 `test`/`.coverage` 后跑全量离线 `pytest`；④ 本地 `git commit`。
-
 ## 3. 踩过的坑（务必避雷）
 - **PowerShell 5.1**：不支持 `&&` / `||`，命令串联必须用 `; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }`；多行内联 Python 用 `@' ... '@ | .\venv\Scripts\python.exe -`。
 - **根目录残留文件**：跑 `tests/test_config.py::test_load_ssl_with_keylog` 会在根目录生成空文件 `test`，跑覆盖率会生成 `.coverage`；每次提交前务必删除。
 - **覆盖率 `--source` 语法**：必须传**点分模块名**（如 `httpx._config,httpx._transports._asyncio_backend`），传斜杠路径会报 `module-not-imported` 导致无数据。
 - **只读子代理与 pytest 约束**：禁止在只读 `research` 子代理里跑 `tests/test_config.py` 或 `tests/client/test_proxies.py`；全量 `pytest` 必须单进程跑，勿开并发 worker。
-- **契约与不变量**：`httpx/_models.py` 与 `httpx/_auth.py` 禁裸 `assert`（`test_pr36g` 强检）；`test_pr1`/`test_pr12`/`test_pr32d` 在 `MockTransport` 上断言同源重定向保留 `Proxy-Authorization`，因此 `PR-49B` 的 `Proxy-Authorization` 剥离应落在 `HTTPTransport`/`AsyncHTTPTransport` 及 `NO_PROXY` 路由层，避免破坏 `MockTransport` 契约。
+- **契约与不变量**：`httpx/_models.py` 与 `httpx/_auth.py` 禁裸 `assert`（`test_pr36g` 强检）；`test_pr1`/`test_pr12`/`test_pr32d` 在 `MockTransport` 上断言同源重定向保留 `Proxy-Authorization`（因此 `PR-49B` 在出站传输层而非 `MockTransport` 剥离）；`test_sync_async_parity` 断言 `TooManyRedirects.request` 为 `next_request`（`PR-49E` 先构建并设置超时后再前置校验 `max_redirects`）。
+- **压测脚本位置**：Wave 24 扩展后置安全压测位于 `C:\Users\hezha\.gemini\antigravity-cli\brain\99aceff7-d9d9-4f79-9fdd-88915c7c2cdd\scratch\sec_tls_proxy_redirect_w24\run_sec_stress_post.py`。
 
-## 4. 下一步打算做什么（Wave 24 收尾）
-1. **收尾并提交 `PR-49A`**（覆盖率 → 独立只读评审 → 全量离线 pytest → 本地提交）。
-2. **`PR-49B`（代理凭据与 TLS 隔离）**：`HTTPProxy`+`https://` CONNECT 隧道、`SOCKSProxy`、`NO_PROXY` 旁路及直连 `https://` 剥离 `Proxy-Authorization`；`https://` 代理剥离 `extensions["sni_hostname"]` 防外层代理证书校验混淆；`httpx/_utils.py` 中 `NO_PROXY` 大写协议（`HTTP://`/`HTTPS://`/`ALL://`）小写归一化。
-3. **`PR-49C`（手动重定向认证隔离）**：`_build_redirect_request()` 标记重定向来源与跨源/降级抑制位，防止 `client.send(response.next_request)` 重新附加 `Client(auth=...)`、触发 `DigestAuth` 跨域 401 或从 `Location` userinfo 合成 `BasicAuth`。
-4. **`PR-49D`（`Client(cookies=...)` 跨域/降级隔离）**：有 `base_url` 时限定初始无域名 Cookie，并在 `_build_redirect_request()` 跨域/HTTPS→HTTP 降级时过滤 `cookie.domain == ""`。
-5. **`PR-49E`（重定向/401 响应体有界排空 + `303`）**：用 ≤64 KiB 有界排空替换 `_send_handling_redirects` 与 `_send_handling_auth` 中无条件 `read()`/`aread()`（复用 `PR-48A` 流式解压防压缩炸弹 OOM，超限直接关连接）；`max_redirects` 满额前置拦截不再多读一跳；`303 See Other` 即使原方法为 `GET` 也剥离请求体与相关头。
-6. **扩展并重跑 `run_sec_stress.py`** 记录 Wave 24 前后对比数据，更新 `HOURLY_BRIEF.md` Section 6H 并本地提交。
+## 4. 下一步候选（Wave 25）
+1. **Wave 25 安全/并发深化**：HTTP/2 TLS 1.3 重定向/认证/取消压测、`407` 代理认证边缘行为、Event Hook 异常与变更安全审计。
+2. **Wave 25 性能与分配回测**：跑 `bench_e2e_loopback.py` / `bench_h2_tls_loopback.py` 确认 Wave 21–24 零性能回归并定位下一个 `httpx` 自有热点。
+3. **上游 PR 分支整理（仅本地，待 GitHub 恢复后推送）**：为高价值修复（`PR-48A`、`PR-49B`、`PR-49E` 等）基于 `origin/master@e347fb5` 切独立 `upstream/*` 分支。
 
 ## 5. 常用测试与基准命令
 ```powershell

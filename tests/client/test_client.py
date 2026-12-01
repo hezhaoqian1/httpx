@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import inspect
 import typing
+import warnings
 from datetime import timedelta
 
 import chardet
@@ -460,3 +462,250 @@ def test_client_decode_text_using_explicit_encoding():
         assert response.reason_phrase == "OK"
         assert response.encoding == "ISO-8859-1"
         assert response.text == text
+
+
+@pytest.mark.anyio
+async def test_presend_error_closes_content_streams() -> None:
+    class _TrackedSyncStream(httpx.SyncByteStream):
+        def __init__(self, *, raise_on_close: bool = False) -> None:
+            self.close_calls = 0
+            self.raise_on_close = raise_on_close
+
+        def __iter__(self) -> typing.Iterator[bytes]:
+            yield b"data"  # pragma: no cover
+
+        def close(self) -> None:
+            self.close_calls += 1
+            if self.raise_on_close:
+                raise RuntimeError("close error")
+
+    class _TrackedAsyncStream(httpx.AsyncByteStream):
+        def __init__(self, *, raise_on_close: bool = False) -> None:
+            self.aclose_calls = 0
+            self.raise_on_close = raise_on_close
+
+        async def __aiter__(self) -> typing.AsyncIterator[bytes]:
+            yield b"data"  # pragma: no cover
+
+        async def aclose(self) -> None:
+            self.aclose_calls += 1
+            if self.raise_on_close:
+                raise RuntimeError("aclose error")
+
+    def _make_suspended_sync_gen(
+        *, raise_on_close: bool = False
+    ) -> typing.Generator[bytes, None, None]:
+        def _gen() -> typing.Generator[bytes, None, None]:
+            try:
+                yield b"first"
+                yield b"second"  # pragma: no cover
+            finally:
+                if raise_on_close:
+                    raise RuntimeError("gen close error")
+
+        g = _gen()
+        assert next(g) == b"first"
+        return g
+
+    async def _make_suspended_async_gen(
+        *, raise_on_close: bool = False
+    ) -> typing.AsyncGenerator[bytes, None]:
+        async def _agen() -> typing.AsyncGenerator[bytes, None]:
+            try:
+                yield b"first"
+                yield b"second"  # pragma: no cover
+            finally:
+                if raise_on_close:
+                    raise RuntimeError("agen close error")
+
+        ag = _agen()
+        assert await ag.__anext__() == b"first"
+        return ag
+
+    transport = httpx.MockTransport(lambda _r: httpx.Response(200))
+
+    # Sync Client.request and Client.stream close streams/generators on pre-send error
+    with httpx.Client(transport=transport) as client:
+        s1 = _TrackedSyncStream()
+        with pytest.raises(httpx.InvalidURL):
+            client.request("POST", "http://bad\nurl", content=s1)
+        assert s1.close_calls == 1
+
+        s2 = _TrackedSyncStream(raise_on_close=True)
+        with pytest.raises(httpx.InvalidURL):
+            with client.stream("POST", "http://bad\nurl", content=s2):
+                pass  # pragma: no cover
+        assert s2.close_calls == 1
+
+        # Per-request cookies DeprecationWarning promoted to error still closes stream
+        s_warn = _TrackedSyncStream()
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", DeprecationWarning)
+            with pytest.raises(DeprecationWarning):
+                client.request(
+                    "POST", "https://example.com/", content=s_warn, cookies={"a": "1"}
+                )
+        assert s_warn.close_calls == 1
+
+        g1 = _make_suspended_sync_gen()
+        with pytest.raises(httpx.InvalidURL):
+            client.request("POST", "http://bad\nurl", content=g1)
+        assert inspect.getgeneratorstate(g1) == inspect.GEN_CLOSED
+
+        g2 = _make_suspended_sync_gen(raise_on_close=True)
+        with pytest.raises(httpx.InvalidURL):
+            client.request("POST", "http://bad\nurl", content=g2)
+        assert inspect.getgeneratorstate(g2) == inspect.GEN_CLOSED
+
+        # Non-stream content fails cleanly without error in cleanup helper
+        with pytest.raises(httpx.InvalidURL):
+            client.request("POST", "http://bad\nurl", content=b"plain")
+
+    # AsyncClient.request and AsyncClient.stream close streams on pre-send error
+    async with httpx.AsyncClient(transport=transport) as async_client:
+        a1 = _TrackedAsyncStream()
+        with pytest.raises(httpx.InvalidURL):
+            await async_client.request("POST", "http://bad\nurl", content=a1)
+        assert a1.aclose_calls == 1
+
+        a2 = _TrackedAsyncStream(raise_on_close=True)
+        with pytest.raises(httpx.InvalidURL):
+            async with async_client.stream("POST", "http://bad\nurl", content=a2):
+                pass  # pragma: no cover
+        assert a2.aclose_calls == 1
+
+        # Per-request cookies DeprecationWarning promoted to error closes async stream
+        a_warn = _TrackedAsyncStream()
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", DeprecationWarning)
+            with pytest.raises(DeprecationWarning):
+                await async_client.request(
+                    "POST", "https://example.com/", content=a_warn, cookies={"a": "1"}
+                )
+        assert a_warn.aclose_calls == 1
+
+        ag1 = await _make_suspended_async_gen()
+        with pytest.raises(httpx.InvalidURL):
+            await async_client.request("POST", "http://bad\nurl", content=ag1)
+        assert inspect.getasyncgenstate(ag1) == inspect.AGEN_CLOSED
+
+        ag2 = await _make_suspended_async_gen(raise_on_close=True)
+        with pytest.raises(httpx.InvalidURL):
+            await async_client.request("POST", "http://bad\nurl", content=ag2)
+        assert inspect.getasyncgenstate(ag2) == inspect.AGEN_CLOSED
+
+        with pytest.raises(httpx.InvalidURL):
+            await async_client.request("POST", "http://bad\nurl", content=b"plain")
+
+    # Top-level httpx.request / httpx.stream close content exactly once on Client(...)
+    # init error AND do not double-close on post-entry build_request errors
+    api_s1 = _TrackedSyncStream()
+    with pytest.raises(TypeError, match="Invalid type for 'cookies'"):
+        httpx.request("POST", "https://example.com/", content=api_s1, cookies=123)  # type: ignore[arg-type]
+    assert api_s1.close_calls == 1
+
+    api_s2 = _TrackedSyncStream()
+    with pytest.raises(httpx.InvalidURL):
+        httpx.request("POST", "http://bad\nurl", content=api_s2)
+    assert api_s2.close_calls == 1
+
+    api_s3 = _TrackedSyncStream()
+    with pytest.raises(TypeError, match="Invalid type for 'cookies'"):
+        with httpx.stream("POST", "https://example.com/", content=api_s3, cookies=123):  # type: ignore[arg-type]
+            pass  # pragma: no cover
+    assert api_s3.close_calls == 1
+
+    api_s4 = _TrackedSyncStream()
+    with pytest.raises(httpx.InvalidURL):
+        with httpx.stream("POST", "http://bad\nurl", content=api_s4):
+            pass  # pragma: no cover
+    assert api_s4.close_calls == 1
+
+    # Non-Mapping deprecated data=<stream/generator> is also closed on pre-send errors
+    with httpx.Client(transport=transport) as client:
+        d_s1 = _TrackedSyncStream()
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", DeprecationWarning)
+            with pytest.raises(DeprecationWarning):
+                client.request("POST", "https://example.com/", data=d_s1)  # type: ignore[arg-type]
+        assert d_s1.close_calls == 1
+
+        d_s2 = _TrackedSyncStream()
+        with pytest.raises(httpx.InvalidURL):
+            with client.stream("POST", "http://bad\nurl", data=d_s2):  # type: ignore[arg-type]
+                pass  # pragma: no cover
+        assert d_s2.close_calls == 1
+
+        d_g = _make_suspended_sync_gen()
+        with pytest.raises(httpx.InvalidURL):
+            client.request("POST", "http://bad\nurl", data=d_g)  # type: ignore[arg-type]
+        assert inspect.getgeneratorstate(d_g) == inspect.GEN_CLOSED
+
+        with pytest.raises(httpx.InvalidURL):
+            client.request("POST", "http://bad\nurl", data={"k": "v"})
+
+    async with httpx.AsyncClient(transport=transport) as async_client:
+        d_a1 = _TrackedAsyncStream()
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", DeprecationWarning)
+            with pytest.raises(DeprecationWarning):
+                await async_client.request("POST", "https://example.com/", data=d_a1)  # type: ignore[arg-type]
+        assert d_a1.aclose_calls == 1
+
+        d_a2 = _TrackedAsyncStream()
+        with pytest.raises(httpx.InvalidURL):
+            async with async_client.stream("POST", "http://bad\nurl", data=d_a2):  # type: ignore[arg-type]
+                pass  # pragma: no cover
+        assert d_a2.aclose_calls == 1
+
+        d_ag = await _make_suspended_async_gen()
+        with pytest.raises(httpx.InvalidURL):
+            await async_client.request("POST", "http://bad\nurl", data=d_ag)  # type: ignore[arg-type]
+        assert inspect.getasyncgenstate(d_ag) == inspect.AGEN_CLOSED
+
+        d_sg_in_async = _make_suspended_sync_gen()
+        with pytest.raises(httpx.InvalidURL):
+            await async_client.request("POST", "http://bad\nurl", content=d_sg_in_async)
+        assert inspect.getgeneratorstate(d_sg_in_async) == inspect.GEN_CLOSED
+
+        def _failing_sync_gen() -> typing.Generator[bytes, None, None]:
+            try:
+                yield b"x"
+            finally:
+                raise RuntimeError("close fail")
+
+        d_sg_err = _failing_sync_gen()
+        assert next(d_sg_err) == b"x"
+        with pytest.raises(httpx.InvalidURL):
+            await async_client.request("POST", "http://bad\nurl", content=d_sg_err)
+        assert inspect.getgeneratorstate(d_sg_err) == inspect.GEN_CLOSED
+
+        d_sync_in_async = _TrackedSyncStream()
+        with pytest.raises(httpx.InvalidURL):
+            await async_client.request(
+                "POST",
+                "http://bad\nurl",
+                data=d_sync_in_async,  # type: ignore[arg-type]
+            )
+        assert d_sync_in_async.close_calls == 1
+
+        d_sync_err_in_async = _TrackedSyncStream(raise_on_close=True)
+        with pytest.raises(httpx.InvalidURL):
+            await async_client.request(
+                "POST", "http://bad\nurl", content=d_sync_err_in_async
+            )
+        assert d_sync_err_in_async.close_calls == 1
+
+        with pytest.raises(httpx.InvalidURL):
+            await async_client.request("POST", "http://bad\nurl", data={"k": "v"})
+
+    api_d1 = _TrackedSyncStream()
+    with pytest.raises(TypeError, match="Invalid type for 'cookies'"):
+        httpx.request("POST", "https://example.com/", data=api_d1, cookies=123)  # type: ignore[arg-type]
+    assert api_d1.close_calls == 1
+
+    api_d2 = _TrackedSyncStream()
+    with pytest.raises(TypeError, match="Invalid type for 'cookies'"):
+        with httpx.stream("POST", "https://example.com/", data=api_d2, cookies=123):  # type: ignore[arg-type]
+            pass  # pragma: no cover
+    assert api_d2.close_calls == 1

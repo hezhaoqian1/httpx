@@ -1082,21 +1082,28 @@ class Cookies(typing.MutableMapping[str, str]):
     """
 
     def __init__(self, cookies: CookieTypes | None = None) -> None:
-        if cookies is None or isinstance(cookies, dict):
+        if cookies is None:
             self.jar = CookieJar()
-            if isinstance(cookies, dict):
-                for key, value in cookies.items():
-                    self.set(key, value)
-        elif isinstance(cookies, list):
-            self.jar = CookieJar()
-            for key, value in cookies:
-                self.set(key, value)
         elif isinstance(cookies, Cookies):
             self.jar = CookieJar()
             for cookie in cookies.jar:
                 self.jar.set_cookie(cookie)
-        else:
+        elif isinstance(cookies, CookieJar):
             self.jar = cookies
+        elif isinstance(cookies, Mapping):
+            self.jar = CookieJar()
+            for key, value in cookies.items():
+                self.set(key, value)
+        elif isinstance(cookies, list):
+            self.jar = CookieJar()
+            for key, value in cookies:
+                self.set(key, value)
+        else:
+            raise TypeError(
+                "Invalid type for 'cookies'. Expected Cookies, CookieJar, "
+                "mapping, list of (name, value) tuples, or None, "
+                f"got {type(cookies).__name__}."
+            )
 
     def extract_cookies(self, response: Response) -> None:
         """

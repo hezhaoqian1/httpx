@@ -10,7 +10,6 @@ from typing import (
     AsyncIterable,
     AsyncIterator,
     Callable,
-    Dict,
     Iterable,
     Iterator,
     List,
@@ -49,7 +48,7 @@ HeaderTypes = Union[
     Sequence[Tuple[bytes, bytes]],
 ]
 
-CookieTypes = Union["Cookies", CookieJar, Dict[str, str], List[Tuple[str, str]]]
+CookieTypes = Union["Cookies", CookieJar, Mapping[str, str], List[Tuple[str, str]]]
 
 TimeoutTypes = Union[
     Optional[float],

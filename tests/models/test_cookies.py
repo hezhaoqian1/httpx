@@ -1,4 +1,5 @@
 import http
+from types import MappingProxyType
 
 import pytest
 
@@ -96,3 +97,16 @@ def test_cookies_repr():
         "<Cookies[<Cookie foo=bar for http://blah.com />,"
         " <Cookie fizz=buzz for http://hello.com />]>"
     )
+
+
+def test_cookies_mapping_and_invalid_type_rejection() -> None:
+    proxy_cookies = httpx.Cookies(MappingProxyType({"a": "1", "b": "2"}))
+    assert dict(proxy_cookies) == {"a": "1", "b": "2"}
+
+    jar = http.cookiejar.CookieJar()
+    from_jar = httpx.Cookies(jar)
+    assert from_jar.jar is jar
+
+    for invalid in (123, "a=1", b"a=1", ("a", "1"), object()):
+        with pytest.raises(TypeError, match="Invalid type for 'cookies'"):
+            httpx.Cookies(invalid)  # type: ignore[arg-type]

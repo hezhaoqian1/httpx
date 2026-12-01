@@ -3,7 +3,7 @@ from __future__ import annotations
 import typing
 from contextlib import contextmanager
 
-from ._client import Client
+from ._client import Client, _close_sync_content_on_error
 from ._config import DEFAULT_TIMEOUT_CONFIG
 from ._models import Response
 from ._types import (
@@ -99,25 +99,32 @@ def request(
     <Response [200 OK]>
     ```
     """
-    with Client(
-        cookies=cookies,
-        proxy=proxy,
-        verify=verify,
-        timeout=timeout,
-        trust_env=trust_env,
-    ) as client:
-        return client.request(
-            method=method,
-            url=url,
-            content=content,
-            data=data,
-            files=files,
-            json=json,
-            params=params,
-            headers=headers,
-            auth=auth,
-            follow_redirects=follow_redirects,
-        )
+    client_entered = False
+    try:
+        with Client(
+            cookies=cookies,
+            proxy=proxy,
+            verify=verify,
+            timeout=timeout,
+            trust_env=trust_env,
+        ) as client:
+            client_entered = True
+            return client.request(
+                method=method,
+                url=url,
+                content=content,
+                data=data,
+                files=files,
+                json=json,
+                params=params,
+                headers=headers,
+                auth=auth,
+                follow_redirects=follow_redirects,
+            )
+    except BaseException:
+        if not client_entered:
+            _close_sync_content_on_error(content, data)
+        raise
 
 
 @contextmanager
@@ -149,26 +156,33 @@ def stream(
 
     [0]: /quickstart#streaming-responses
     """
-    with Client(
-        cookies=cookies,
-        proxy=proxy,
-        verify=verify,
-        timeout=timeout,
-        trust_env=trust_env,
-    ) as client:
-        with client.stream(
-            method=method,
-            url=url,
-            content=content,
-            data=data,
-            files=files,
-            json=json,
-            params=params,
-            headers=headers,
-            auth=auth,
-            follow_redirects=follow_redirects,
-        ) as response:
-            yield response
+    client_entered = False
+    try:
+        with Client(
+            cookies=cookies,
+            proxy=proxy,
+            verify=verify,
+            timeout=timeout,
+            trust_env=trust_env,
+        ) as client:
+            client_entered = True
+            with client.stream(
+                method=method,
+                url=url,
+                content=content,
+                data=data,
+                files=files,
+                json=json,
+                params=params,
+                headers=headers,
+                auth=auth,
+                follow_redirects=follow_redirects,
+            ) as response:
+                yield response
+    except BaseException:
+        if not client_entered:
+            _close_sync_content_on_error(content, data)
+        raise
 
 
 def get(

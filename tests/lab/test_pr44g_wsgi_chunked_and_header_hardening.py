@@ -416,3 +416,28 @@ def test_pr44g_valid_non_tuple_pair_response_headers_accepted() -> None:
     assert resp.headers["Content-Type"] == "text/plain"
     assert resp.headers["X-Tup"] == "1"
     assert resp.content == b"ok"
+
+    # Non-list iterable (tuple) of response headers and duplicate literal
+    # Transfer_Encoding request headers both remain handled cleanly.
+    captured_env: dict[str, typing.Any] = {}
+
+    def _tuple_hdrs_app(
+        environ: WSGIEnvironment, start_response: StartResponse
+    ) -> typing.Iterable[bytes]:
+        captured_env.update(environ)
+        start_response(
+            "200 OK",
+            typing.cast(typing.Any, (("Content-Type", "text/plain"), ("X-Tup", "2"))),
+        )
+        return [b"ok"]
+
+    with httpx.Client(
+        transport=httpx.WSGITransport(app=_tuple_hdrs_app), trust_env=False
+    ) as client:
+        resp2 = client.get(
+            "http://wsgi.test/tuple-hdrs",
+            headers=[("Transfer_Encoding", "a"), ("Transfer_Encoding", "b")],
+        )
+    assert resp2.status_code == 200
+    assert resp2.headers["X-Tup"] == "2"
+    assert captured_env["HTTP_TRANSFER_ENCODING"] == "a, b"

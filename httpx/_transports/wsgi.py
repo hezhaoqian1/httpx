@@ -52,7 +52,9 @@ def _parse_wsgi_status(status: object) -> int:
 def _parse_wsgi_response_headers(
     response_headers: object,
 ) -> list[tuple[bytes, bytes]]:
-    if (
+    if type(response_headers) is list:
+        items: typing.Iterable[typing.Any] = response_headers
+    elif (
         response_headers is None
         or isinstance(
             response_headers, (str, bytes, bytearray, memoryview, typing.Mapping)
@@ -62,8 +64,11 @@ def _parse_wsgi_response_headers(
         raise RuntimeError(
             "WSGI application passed invalid 'response_headers' to 'start_response'."
         )
+    else:
+        items = response_headers
     headers: list[tuple[bytes, bytes]] = []
-    for item in response_headers:
+    append = headers.append
+    for item in items:
         if isinstance(item, tuple):
             if len(item) != 2:
                 raise RuntimeError(
@@ -98,7 +103,7 @@ def _parse_wsgi_response_headers(
                 "WSGI application passed invalid header name or value in"
                 " 'response_headers'."
             )
-        headers.append((encoded_key, encoded_value))
+        append((encoded_key, encoded_value))
     return headers
 
 
@@ -243,8 +248,8 @@ class WSGITransport(BaseTransport):
             "SERVER_PROTOCOL": "HTTP/1.1",
             "REMOTE_ADDR": self.remote_addr,
         }
-        transfer_encodings: list[str] = []
-        literal_transfer_encodings: list[str] = []
+        transfer_encodings: list[str] | None = None
+        literal_transfer_encodings: list[str] | None = None
         for header_key, header_value in request.headers.raw:
             lower_key = header_key.lower()
             value = header_value.decode("latin-1")
@@ -253,11 +258,17 @@ class WSGITransport(BaseTransport):
             elif lower_key == b"content-length":
                 environ["CONTENT_LENGTH"] = value
             elif lower_key == b"transfer-encoding":
-                transfer_encodings.append(value)
+                if transfer_encodings is None:
+                    transfer_encodings = [value]
+                else:
+                    transfer_encodings.append(value)
             else:
                 key = "HTTP_" + header_key.decode("latin-1").upper().replace("-", "_")
                 if key == "HTTP_TRANSFER_ENCODING":
-                    literal_transfer_encodings.append(value)
+                    if literal_transfer_encodings is None:
+                        literal_transfer_encodings = [value]
+                    else:
+                        literal_transfer_encodings.append(value)
                 elif key in environ:
                     separator = "; " if key == "HTTP_COOKIE" else ", "
                     environ[key] = f"{environ[key]}{separator}{value}"
@@ -265,23 +276,27 @@ class WSGITransport(BaseTransport):
                     environ[key] = value
 
         stripped_chunked = False
-        remaining_transfer_encodings: list[str] = []
-        if transfer_encodings:
-            codings = [
-                part.strip()
-                for raw in transfer_encodings
-                for part in raw.split(",")
-                if part.strip()
-            ]
-            while codings and codings[-1].lower() == "chunked":
-                codings.pop()
-                stripped_chunked = True
-            if codings:
-                remaining_transfer_encodings.append(", ".join(codings))
+        if transfer_encodings is not None or literal_transfer_encodings is not None:
+            remaining_transfer_encodings: list[str] = []
+            if transfer_encodings is not None:
+                codings = [
+                    part.strip()
+                    for raw in transfer_encodings
+                    for part in raw.split(",")
+                    if part.strip()
+                ]
+                while codings and codings[-1].lower() == "chunked":
+                    codings.pop()
+                    stripped_chunked = True
+                if codings:
+                    remaining_transfer_encodings.append(", ".join(codings))
 
-        remaining_transfer_encodings.extend(literal_transfer_encodings)
-        if remaining_transfer_encodings:
-            environ["HTTP_TRANSFER_ENCODING"] = ", ".join(remaining_transfer_encodings)
+            if literal_transfer_encodings is not None:
+                remaining_transfer_encodings.extend(literal_transfer_encodings)
+            if remaining_transfer_encodings:
+                environ["HTTP_TRANSFER_ENCODING"] = ", ".join(
+                    remaining_transfer_encodings
+                )
 
         if "CONTENT_LENGTH" not in environ and (stripped_chunked or request.content):
             environ["CONTENT_LENGTH"] = str(len(request.content))

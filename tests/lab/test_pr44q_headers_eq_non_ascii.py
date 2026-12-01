@@ -55,3 +55,13 @@ def test_pr44q_headers_eq_invalid_types_and_unencodable_or_undecodable_inputs() 
     assert (h_latin == h_bad_utf8) is False
     # Same-encoding undecodable raw bytes still compare equal by raw bytes
     assert h_bad_utf8 == httpx.Headers([(b"X-Bad", b"\xff\xfe")], encoding="utf-8")
+
+    # Explicit encoding="ascii" fast path for dict/list matches raw-byte semantics
+    h_exp_dict = httpx.Headers({"X-Test": "a"}, encoding="ascii")
+    assert h_exp_dict.encoding == "ascii"
+    assert h_exp_dict == {"x-test": "a"}
+    assert h_exp_dict == [("x-test", "a")]
+    h_exp_raw_dict = httpx.Headers({b"X-\xc9": b"v"}, encoding="ascii")
+    assert h_exp_raw_dict.raw == [(b"X-\xc9", b"v")]
+    h_exp_raw_list = httpx.Headers([(b"X-\xc9", b"v")], encoding="ascii")
+    assert h_exp_raw_list == h_exp_raw_dict

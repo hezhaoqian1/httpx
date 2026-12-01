@@ -11,6 +11,7 @@ from ._urlparse import (
     MAX_URL_LENGTH,
     UNRESERVED_CHARACTERS,
     ParseResult,
+    _check_conflicting_kwargs,
     _check_url_length,
     normalize_port,
     urlparse,
@@ -169,6 +170,9 @@ class URL:
                             raise InvalidURL(
                                 f"Invalid non-ASCII bytes for URL component {key!r}"
                             ) from exc
+
+            if len(kwargs) > 1:
+                _check_conflicting_kwargs(kwargs)
 
             if "params" in kwargs:
                 # Replace any "params" keyword with the raw "query" instead.

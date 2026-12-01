@@ -246,8 +246,6 @@ class ParseResult(typing.NamedTuple):
             "",
             scheme=self.scheme,
             authority=self.authority,
-            path=self.path,
-            query=self.query,
             fragment=self.fragment,
             raw_path=raw_path,
         )
@@ -306,13 +304,18 @@ class ParseResult(typing.NamedTuple):
                     )
                 )
 
-        defaults = {
+        if len(kwargs) > 1:
+            _check_conflicting_kwargs(kwargs)
+        defaults: dict[str, str | None] = {
             "scheme": self.scheme,
             "authority": self.authority,
             "path": self.path,
             "query": self.query,
             "fragment": self.fragment,
         }
+        if "raw_path" in kwargs:
+            defaults.pop("path")
+            defaults.pop("query")
         defaults.update(kwargs)
         return urlparse("", **defaults)
 
@@ -406,9 +409,24 @@ def _split_netloc(netloc: str) -> tuple[str, str | None]:
     return host, port
 
 
+def _check_conflicting_kwargs(kwargs: typing.Mapping[str, typing.Any]) -> None:
+    if "raw_path" in kwargs:
+        for other in ("path", "query", "params"):
+            if other in kwargs:
+                raise ValueError(f"Cannot specify both 'raw_path' and {other!r}.")
+    if "query" in kwargs and "params" in kwargs:
+        raise ValueError("Cannot specify both 'query' and 'params'.")
+    if "netloc" in kwargs:
+        for other in ("host", "port"):
+            if other in kwargs:
+                raise ValueError(f"Cannot specify both 'netloc' and {other!r}.")
+
+
 def _normalize_and_validate_kwargs(kwargs: dict[str, str | None]) -> None:
     # Some keyword arguments require special handling.
     # ------------------------------------------------
+    if len(kwargs) > 1:
+        _check_conflicting_kwargs(kwargs)
 
     # Coerce "port" to a string, if it is provided as an integer.
     if "port" in kwargs:

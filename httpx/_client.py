@@ -1541,7 +1541,6 @@ class Client(BaseClient):
                     "Cannot send a request, as the client has been closed."
                 )
 
-            self._state = ClientState.OPENED
             follow_redirects = (
                 self.follow_redirects
                 if follow_redirects is USE_CLIENT_DEFAULT
@@ -1552,6 +1551,7 @@ class Client(BaseClient):
             self._set_timeout(request)
 
             auth = self._build_request_auth(request, auth)
+            self._state = ClientState.OPENED
         except BaseException:
             _close_sync_request_streams_on_error(request)
             raise
@@ -1777,6 +1777,14 @@ class Client(BaseClient):
             ):
                 _close_request_stream_on_error(request.stream)
             raise
+
+        if not isinstance(response, Response):
+            if inspect.iscoroutine(response):
+                response.close()
+            _close_sync_request_stream(request.stream, suppress_errors=True)
+            raise TypeError(
+                f"Transport must return a Response, got {type(response).__name__}."
+            )
 
         if not isinstance(response.stream, SyncByteStream):
             _close_request_stream_on_error(request.stream)
@@ -2465,7 +2473,6 @@ class AsyncClient(BaseClient):
                     "Cannot send a request, as the client has been closed."
                 )
 
-            self._state = ClientState.OPENED
             follow_redirects = (
                 self.follow_redirects
                 if follow_redirects is USE_CLIENT_DEFAULT
@@ -2476,6 +2483,7 @@ class AsyncClient(BaseClient):
             self._set_timeout(request)
 
             auth = self._build_request_auth(request, auth)
+            self._state = ClientState.OPENED
         except BaseException:
             await _aclose_async_request_streams_on_error(request)
             raise
@@ -2708,6 +2716,14 @@ class AsyncClient(BaseClient):
             ):
                 await _aclose_request_stream_on_error(request.stream)
             raise
+
+        if not isinstance(response, Response):
+            if inspect.iscoroutine(response):
+                response.close()
+            await _aclose_async_request_stream(request.stream, suppress_errors=True)
+            raise TypeError(
+                f"Transport must return a Response, got {type(response).__name__}."
+            )
 
         if not isinstance(response.stream, AsyncByteStream):
             try:

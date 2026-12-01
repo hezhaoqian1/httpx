@@ -75,15 +75,14 @@ def test_pr43f_normalize_timeout_extension_overflow_and_huge_int() -> None:
     }
     assert orig_timeout["connect"] == 1e308
 
-    # NaN still rejected; non-Mapping pass-through preserved
+    # NaN still rejected; timeout=None is stripped cleanly without mutating caller dict
     with pytest.raises(ValueError, match="NaN"):
         _normalize_timeout_extension(
             {"timeout": {"connect": float("nan")}}, clamp_negative=False
         )
-    ext_non_map: dict[str, typing.Any] = {"timeout": None}
-    assert (
-        _normalize_timeout_extension(ext_non_map, clamp_negative=False) is ext_non_map
-    )
+    ext_none: dict[str, typing.Any] = {"timeout": None}
+    assert _normalize_timeout_extension(ext_none, clamp_negative=False) == {}
+    assert ext_none == {"timeout": None}
 
 
 def test_pr43f_four_way_large_finite_timeout_no_overflow_parity() -> None:

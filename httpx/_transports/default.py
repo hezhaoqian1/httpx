@@ -27,6 +27,7 @@ client = httpx.Client(transport=transport)
 from __future__ import annotations
 
 import inspect
+import ipaddress
 import math
 import re
 import sys
@@ -337,17 +338,24 @@ def _normalize_timeout_extension(
     *,
     clamp_negative: bool,
 ) -> typing.MutableMapping[str, typing.Any]:
-    if not extensions:
+    if not extensions or "timeout" not in extensions:
         return extensions
-    timeout = extensions.get("timeout")
+    timeout = extensions["timeout"]
     if type(timeout) is dict:
         for value in timeout.values():
             if not (type(value) is float and 0.0 <= value <= _MAX_FINITE_TIMEOUT):
                 break
         else:
             return extensions
+    elif timeout is None:
+        normalized = dict(extensions)
+        normalized.pop("timeout", None)
+        return normalized
     elif not isinstance(timeout, typing.Mapping):
-        return extensions
+        raise TypeError(
+            "Invalid 'timeout' extension: expected a mapping or None, "
+            f"got {type(timeout).__name__}."
+        )
 
     updated: dict[str, typing.Any] | None = None
     for key, value in timeout.items():
@@ -549,12 +557,31 @@ def _normalize_request_extensions(
     ):
         if "\x00" in decoded_sni:
             raise ConnectError("Invalid sni_hostname: embedded null byte")
-        try:
-            encoded_sni = decoded_sni.encode("idna")
-        except UnicodeError as exc:
-            raise ConnectError(f"Invalid sni_hostname: {exc}") from exc
-        if len(encoded_sni) > 255:
-            raise ConnectError("Invalid sni_hostname: encoded length exceeds 255 bytes")
+        if ":" in decoded_sni:
+            ipv6_candidate = (
+                decoded_sni[1:-1]
+                if decoded_sni.startswith("[") and decoded_sni.endswith("]")
+                else decoded_sni
+            )
+            try:
+                ipv6 = ipaddress.IPv6Address(ipv6_candidate)
+            except ValueError as exc:
+                raise ConnectError(f"Invalid sni_hostname: {exc}") from exc
+            if ipv6.scope_id is not None:
+                raise ConnectError(
+                    f"Invalid sni_hostname: scope ID not allowed ({decoded_sni!r})"
+                )
+        else:
+            try:
+                encoded_sni = decoded_sni.encode("idna")
+            except UnicodeError as exc:
+                raise ConnectError(f"Invalid sni_hostname: {exc}") from exc
+            if len(encoded_sni) > 255:
+                raise ConnectError(
+                    "Invalid sni_hostname: encoded length exceeds 255 bytes"
+                )
+            if _ASCII_SNI_HOSTNAME_MATCH(encoded_sni.decode("ascii")) is None:
+                raise ConnectError(f"Invalid sni_hostname: {decoded_sni!r}")
     if strip_sni_hostname:
         if normalized is extensions:
             normalized = dict(extensions)

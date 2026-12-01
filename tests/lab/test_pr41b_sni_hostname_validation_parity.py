@@ -137,10 +137,11 @@ def test_pr41b_ascii_sni_fast_path_skips_idna_and_preserves_edges() -> None:
         assert _normalize_request_extensions(ext, clamp_negative=True) is ext
     assert encode_calls == []
 
-    # 2. Trailing newline must NOT match the ASCII fast path (\Z vs $)
+    # 2. Trailing newline must NOT match the ASCII fast path (\Z vs $) and is rejected
     assert _ASCII_SNI_HOSTNAME_MATCH("example.com\n") is None
     ext_nl: dict[str, typing.Any] = {"sni_hostname": _TrackingStr("example.com\n")}
-    assert _normalize_request_extensions(ext_nl, clamp_negative=True) is ext_nl
+    with pytest.raises(httpx.ConnectError, match="Invalid sni_hostname"):
+        _normalize_request_extensions(ext_nl, clamp_negative=True)
     assert "idna" in encode_calls
 
     # 3. Non-ASCII IDN and invalid ASCII fall through to full IDNA validation

@@ -231,11 +231,12 @@ def test_pr37a_four_way_runtime_timeout_inf_neg_zero_parity() -> None:
 
 
 def test_pr37a_normalize_timeout_extension_fast_path_and_non_mutation() -> None:
-    # Missing or non-mapping timeout returns original object untouched
+    # Missing timeout returns original dict; timeout=None is stripped cleanly
     ext_empty: dict[str, typing.Any] = {}
     assert _normalize_timeout_extension(ext_empty, clamp_negative=False) is ext_empty
     ext_none: dict[str, typing.Any] = {"timeout": None}
-    assert _normalize_timeout_extension(ext_none, clamp_negative=True) is ext_none
+    assert _normalize_timeout_extension(ext_none, clamp_negative=True) == {}
+    assert ext_none == {"timeout": None}
 
     # Normal positive finite / None values return exact original object
     ext_fast: dict[str, typing.Any] = {

@@ -299,6 +299,5 @@ def test_pr52a_normalize_timeout_extension_fastpath_and_edge_cases() -> None:
     assert _normalize_timeout_extension(proxy_ext, clamp_negative=False) is proxy_ext
 
     non_map_ext: dict[str, typing.Any] = {"timeout": "invalid"}
-    assert (
-        _normalize_timeout_extension(non_map_ext, clamp_negative=False) is non_map_ext
-    )
+    with pytest.raises(TypeError, match="Invalid 'timeout' extension"):
+        _normalize_timeout_extension(non_map_ext, clamp_negative=False)

@@ -219,6 +219,15 @@ User directives logged:
    - **Part A (`bf721a5`, `PR-52A`)**: Landed verified `httpx`-owned hot-path optimizations (`_normalize_timeout_extension` `4.17×`, `Cookies.extract_cookies` `1.44×`, single-shot `BaseClient.build_request` `1.24×`, allocation-free `Request._prepare` + `ParseResult.netloc`), `7a97d618` 1st-try `APPROVE`, **`4,678 passed / 1 skipped / 0 failed`** offline (244 commits ahead of `e347fb5`).
    - **Part B (`#34..#39`)**: Cut 6 standalone local `upstream/*` PR branches directly on `origin/master@e347fb5` (total **39** ready local branches), all 6 verified and independently **`VERDICT: APPROVE`**d by `7a97d618` (catching & fixing `CookieTypes` `Mapping[str, str]` in `#38` `993c729` for full upstream `mypy httpx tests` 60-file cleanliness). Local only; no `git push`.
 
+## 2026-12-02 03:46 (+08:00) — Wave 28 Completion (`PR-53A..PR-53D` + `.gitattributes`) & Small-Batch RED-First Discipline
+1. **Wave 28 Complete (6 Live-Reproduced Audit Findings Resolved Across 4 Small-Batch PRs + `.gitattributes`)**:
+   - `49cdf41` (`PR-53A`, `4,682 passed`): `Headers` container/item/key validation & `MutableMapping[str, str]` contract hardening (incl. falsy non-iterables in `__init__`/`update`).
+   - `f2f0e2a` (`PR-53B`, `4,685 passed`): Widened `CookieTypes` to `Mapping[str, str]`, validated `Cookies` list items, `domain`, and `path`.
+   - `16288a5` (`.gitattributes`): Per user directive, pinned `benchmarks/lab/patches/*.patch text eol=lf` to eliminate Windows `core.autocrlf=true` CRLF breakage across branch switches.
+   - `6b67a0e` (`PR-53C`, `4,687 passed`): `QueryParams` container/item validation (closing falsy-container bypasses in `URL.__init__`/`copy_with` and `BaseClient._merge_queryparams`) & lone UTF-16 surrogates normalized to `InvalidURL` across `PERCENT()` and `_quote_query_plus()`.
+   - `ea53af3` (`PR-53D`, **`4,690 passed`**): Prevented `SpooledTemporaryFile` disk rollover (both direct and through wrappers like `gzip.GzipFile(fileobj=spooled)`), rejected closed streams & `Mock`/`MagicMock(spec=SpooledTemporaryFile)` safely, added `try/finally` cursor restoration and `(AttributeError, OSError, TypeError, ValueError)` guarding in `peek_filelike_length()`, and validated positional `timeout` when all 4 kwargs are given in `Timeout.__init__()`.
+2. **All 4 PRs Strictly Verified**: RED-first reproducer → fix → `ruff` + `mypy --strict httpx <new_test>` (`5 typed / 0 bare # type: ignore` in `httpx/`) → 100% modified/lab stmt+branch coverage → persistent reviewer `7a97d618` `VERDICT: APPROVE` → full single-process offline `pytest` → local commit only (NO `git push`).
+
 
 
 

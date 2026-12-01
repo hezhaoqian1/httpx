@@ -1,7 +1,7 @@
-# 会话交接与最新状态（2026-12-02 02:16 +08:00）
+# 会话交接与最新状态（2026-12-02 03:46 +08:00）
 
 ## 0. 仓库与铁律
-- **工作区 / 分支**：`D:\oss-labs\httpx`，分支 `ai-lab/httpx-hardening`（基于 `encode/httpx@e347fb5`，HTTPX `0.29.0`；含 Wave 24–27 本地共领先上游 **244 commits**，全量离线回归 **`4,678 passed, 1 skipped, 0 failed`**，本地可推送 `upstream/*` 独立 PR 分支共 **39 个**）。
+- **工作区 / 分支**：`D:\oss-labs\httpx`，分支 `ai-lab/httpx-hardening`（基于 `encode/httpx@e347fb5`，HTTPX `0.29.0`；含 Wave 24–28 本地共领先上游 **250 commits**，全量离线回归 **`4,690 passed, 1 skipped, 0 failed`**，本地可推送 `upstream/*` 独立 PR 分支共 **39 个**）。
 - **硬约束**：
   1. **只做本地提交，严禁 `git push`**（用户 GitHub 登录未恢复，且永不推 `origin`）。
   2. **严禁修改 `httpcore` 或 `venv/`**（上游 `httpcore` 问题统一写入 `HOURLY_BRIEF.md` Section 6F）。
@@ -9,10 +9,17 @@
   4. **单提交门禁**：RED 先行复现 → 修复（Sync/Async 1:1 对等）→ `ruff format --check` + `ruff check` + `mypy --strict httpx <new_test>`（`httpx/` 保持 `5 typed / 0 bare # type: ignore`，`_models.py`/`_auth.py` 0 裸 `assert`）→ 修改行与新增 lab 测试 **100% 语句+分支覆盖** → 独立只读 `research` 子代理 `VERDICT: APPROVE` → 全量离线单进程 `pytest` → 清理 `test`/`.coverage` → 本地提交。
 - **当前常驻子代理与心跳**：
   - 上一任常驻只读评审员（`research`，`Model: inherit`）：`45056b4a-bea2-4de5-ade5-46889c05561b` — 已完成交接并退休（2026-12-01 23:20）。
-  - 当前常驻只读评审员（`research`，`Model: inherit`）：**`7a97d618-2c5f-436b-a615-0dab6bdcc853`**（已审过 `PR-50C`、Wave 26 审计 + `PR-51A..D`、`PR-52A`、及 `upstream/*` `#34..#39` 全部 `VERDICT: APPROVE`，状态 `idle` — **持续长期复用**）。
+  - 当前常驻只读评审员（`research`，`Model: inherit`）：**`7a97d618-2c5f-436b-a615-0dab6bdcc853`**（已审过 `PR-50C`、Wave 26 审计 + `PR-51A..D`、`PR-52A`、`upstream/*` `#34..#39`、及 Wave 28 审计 + `PR-53A..D` 全部 `VERDICT: APPROVE`，状态 `idle` — **持续长期复用**）。
   - 15 分钟静默心跳：**`99aceff7-d9d9-4f79-9fdd-88915c7c2cdd/task-1362`**（`*/15 * * * *`，`IsDaemon: true`，重启后新建）。
 
-## 1. Wave 27 全部完成（`PR-52A` + 6 个新本地 `upstream/*` PR 分支 `#34..#39`）
+## 1. Wave 28 全部完成（`PR-53A..PR-53D` + `.gitattributes`，6 项审计实测问题全清）
+- `49cdf41` **`PR-53A`**：`Headers` 校验与 `MutableMapping[str, str]` 契约加固（含 `Headers.__init__`/`update` 拒绝假值非可迭代容器 `0`/`False`/`0.0`，`7a97d618` v2 `APPROVE`，`4,682 passed`）。
+- `f2f0e2a` **`PR-53B`**：`httpx/_types.py` `CookieTypes` 放宽为 `Mapping[str, str]`；`Cookies` 校验列表项形状及 `domain`/`path` 类型（`7a97d618` 首轮 `APPROVE`，`4,685 passed`）。
+- `16288a5` **`.gitattributes`**：强制 `benchmarks/lab/patches/*.patch text eol=lf`，根治 Windows `core.autocrlf=true` 切分支时给 patch 文件写入 CRLF 的问题。
+- `6b67a0e` **`PR-53C`**：`QueryParams` 形状/容器校验（同步封堵 `URL.__init__`/`copy_with` 与 `BaseClient._merge_queryparams` 假值容器绕过），并将 `PERCENT()` / `_quote_query_plus()` 孤立 UTF-16 代理统一转为 `InvalidURL`（`7a97d618` v2 `APPROVE`，`4,687 passed`）。
+- `ea53af3` **`PR-53D`**：`_is_seekable_filelike` 早期拒绝已关闭流、安全解包 `SpooledTemporaryFile`（含 `GzipFile(fileobj=spooled)` 零 rollover 及 `Mock`/`MagicMock(spec=SpooledTemporaryFile)` 零崩溃）；`peek_filelike_length` 用 `try/finally` 还原游标并捕获 `(AttributeError, OSError, TypeError, ValueError)`；`Timeout.__init__` 四参数全给时仍校验位置默认 `timeout`（`7a97d618` v2 `APPROVE`，**`4,690 passed`**）。
+
+## 2. Wave 27 全部完成（`PR-52A` + 6 个新本地 `upstream/*` PR 分支 `#34..#39`）
 - `bf721a5` **`PR-52A`**：基于 `cProfile` 剖析落地 4 处 `httpx` 自有热路径优化——`_normalize_timeout_extension` `dict[str, float]` 快路径（`-76.1% / 4.17×`）、`Cookies.extract_cookies` 仅解 `Set-Cookie`/`Set-Cookie2`（`-30.7% / 1.44×`）、`BaseClient.build_request` 单次合并 `base_url` + `/path` + `params`（`-19.3% / 1.24×`）、`Request._prepare` 免集合分配 + `ParseResult.netloc` 免列表拼接（`7a97d618` 首轮 `APPROVE`，**`4,678 passed`**，3 轮环回实测无退化）。
 - **新增 6 个本地 `upstream/*` 独立 PR 分支（均基于 `e347fb5`，零实验文档，全过 `7a97d618` `VERDICT: APPROVE`，总数 `33 → 39`）**：
   - `#34` `upstream/fix-cli-json-import-and-download-name` (`9562cd7`)

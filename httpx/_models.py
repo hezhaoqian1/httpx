@@ -1763,6 +1763,10 @@ class Response:
             if not self.is_closed:
                 self.close()
             return
+        if self.is_closed or self.is_stream_consumed:
+            if not self.is_closed:
+                self.close()
+            return
         if self._content_length_exceeds(max_bytes):
             self.close()
             return
@@ -2242,6 +2246,10 @@ class Response:
         on oversized or compression-bomb intermediate responses.
         """
         if hasattr(self, "_content"):
+            if not self.is_closed:
+                await self.aclose()
+            return
+        if self.is_closed or self.is_stream_consumed:
             if not self.is_closed:
                 await self.aclose()
             return
@@ -3131,6 +3139,16 @@ def _validate_cookie_name_value(name: str, value: str) -> None:
         raise ValueError(f"Invalid cookie value for {name!r}.")
 
 
+@typing.overload
+def _scope_cookies_for_url(cookies: Cookies, url: URL | str) -> Cookies: ...
+
+
+@typing.overload
+def _scope_cookies_for_url(
+    cookies: CookieTypes | None, url: URL | str
+) -> CookieTypes | None: ...
+
+
 def _scope_cookies_for_url(
     cookies: CookieTypes | None, url: URL | str
 ) -> CookieTypes | None:
@@ -3295,8 +3313,12 @@ class Cookies(typing.MutableMapping[str, str]):
             else:
                 return
 
+        request = response.request
+        if not request.url.scheme or not request.url.raw_host:
+            return
+
         urllib_response = self._CookieCompatResponse(response)
-        urllib_request = self._CookieCompatRequest(response.request)
+        urllib_request = self._CookieCompatRequest(request)
 
         self.jar.extract_cookies(urllib_response, urllib_request)  # type: ignore[arg-type]
 
@@ -3304,6 +3326,8 @@ class Cookies(typing.MutableMapping[str, str]):
         """
         Sets an appropriate 'Cookie:' HTTP header on the `Request`.
         """
+        if not request.url.scheme or not request.url.raw_host:
+            return
         if type(self.jar) in (CookieJar, _StrictCookieJar) and _cookie_jar_is_empty(
             self.jar
         ):

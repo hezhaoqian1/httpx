@@ -545,6 +545,8 @@ class BaseClient:
     @base_url.setter
     def base_url(self, url: URL | str) -> None:
         self._base_url = self._enforce_trailing_slash(URL(url))
+        if self._base_url.host and self._cookies:
+            self._cookies = _scope_cookies_for_url(self._cookies, self._base_url)
 
     @property
     def headers(self) -> Headers:
@@ -1590,7 +1592,11 @@ class Client(BaseClient):
         """
         Sends a single request, without handling any redirections.
         """
-        transport = self._transport_for_url(request.url)
+        try:
+            transport = self._transport_for_url(request.url)
+        except BaseException:
+            _close_sync_request_stream(request.stream, suppress_errors=True)
+            raise
         start = time.perf_counter()
 
         if not isinstance(request.stream, SyncByteStream):
@@ -2495,7 +2501,11 @@ class AsyncClient(BaseClient):
         """
         Sends a single request, without handling any redirections.
         """
-        transport = self._transport_for_url(request.url)
+        try:
+            transport = self._transport_for_url(request.url)
+        except BaseException:
+            await _aclose_async_request_stream(request.stream, suppress_errors=True)
+            raise
         start = time.perf_counter()
 
         if not isinstance(request.stream, AsyncByteStream):

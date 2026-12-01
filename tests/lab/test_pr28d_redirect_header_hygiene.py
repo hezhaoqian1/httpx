@@ -207,8 +207,10 @@ async def test_pr28d_307_308_preserves_body_and_expect_headers_parity(
         assert hdrs["x-trace"] == "keep-me"
 
 
+# RFC 9110 §15.4.4: 303 See Other strips request body & representation headers
+# even on GET (verified in test_pr49e); 301/302/307/308 leave GET->GET unchanged.
 @pytest.mark.anyio
-@pytest.mark.parametrize("status_code", [301, 302, 303, 307, 308])
+@pytest.mark.parametrize("status_code", [301, 302, 307, 308])
 async def test_pr28d_get_to_get_redirect_leaves_explicit_headers_unchanged_parity(
     status_code: int,
 ) -> None:

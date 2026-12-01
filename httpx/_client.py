@@ -295,6 +295,7 @@ _DEFAULT_AUTH = Auth()
 _DEFAULT_AUTH_FLOW = Auth.auth_flow
 _DEFAULT_SYNC_AUTH_FLOW = Auth.sync_auth_flow
 _DEFAULT_ASYNC_AUTH_FLOW = Auth.async_auth_flow
+_MAX_INTERMEDIATE_BODY_SIZE = 65_536
 
 
 logger = logging.getLogger("httpx")
@@ -390,6 +391,19 @@ def _is_digest_authorization(value: str) -> bool:
     if len(stripped) < 6 or stripped[:6].lower() != "digest":
         return False
     return len(stripped) == 6 or stripped[6] in " \t"
+
+
+def _strip_body_headers(headers: Headers) -> None:
+    headers.pop("Content-Length", None)
+    headers.pop("Transfer-Encoding", None)
+    headers.pop("Content-Type", None)
+    headers.pop("Content-Encoding", None)
+    headers.pop("Content-Language", None)
+    headers.pop("Content-Location", None)
+    headers.pop("Content-Range", None)
+    headers.pop("Content-MD5", None)
+    headers.pop("Content-Digest", None)
+    headers.pop("Expect", None)
 
 
 class BaseClient:
@@ -840,6 +854,16 @@ class BaseClient:
         url = self._redirect_url(request, response)
         headers = self._redirect_headers(request, url, method)
         stream = self._redirect_stream(request, method)
+        if (
+            response.status_code == codes.SEE_OTHER
+            and method == "GET"
+            and request.method == "GET"
+        ):
+            # RFC 9110 §15.4.4: 303 See Other retrieves a different resource
+            # with a fresh GET, discarding any body/representation headers even
+            # when the original request was already GET.
+            _strip_body_headers(headers)
+            stream = None
         cookies = self.cookies if self.cookies else None
         extensions = dict(request.extensions)
         extensions.pop("target", None)
@@ -967,16 +991,7 @@ class BaseClient:
         if method != request.method and method == "GET":
             # If we've switched to a 'GET' request, then strip any headers which
             # are only relevant to the request body.
-            headers.pop("Content-Length", None)
-            headers.pop("Transfer-Encoding", None)
-            headers.pop("Content-Type", None)
-            headers.pop("Content-Encoding", None)
-            headers.pop("Content-Language", None)
-            headers.pop("Content-Location", None)
-            headers.pop("Content-Range", None)
-            headers.pop("Content-MD5", None)
-            headers.pop("Content-Digest", None)
-            headers.pop("Expect", None)
+            _strip_body_headers(headers)
 
         # We should use the client cookie store to determine any cookie header,
         # rather than whatever was on the original outgoing request.
@@ -1450,7 +1465,7 @@ class Client(BaseClient):
                     next_request = _validate_auth_yielded_request(yielded)
                     if next_request.stream is initial_request.stream:
                         initial_stream_dispatched = True
-                    response.read()
+                    response._read_bounded(_MAX_INTERMEDIATE_BODY_SIZE)
                     prev_stream = request.stream
                     request = next_request
                     history.append(response)
@@ -1521,7 +1536,12 @@ class Client(BaseClient):
 
                 if follow_redirects:
                     next_request = self._build_redirect_request(request, response)
-                    response.read()
+                    if redirects_followed[0] >= self.max_redirects:
+                        self._set_timeout(next_request)
+                        raise TooManyRedirects(
+                            "Exceeded maximum allowed redirects.", request=next_request
+                        )
+                    response._read_bounded(_MAX_INTERMEDIATE_BODY_SIZE)
                     prev_stream = request.stream
                     request = next_request
                     history.append(response)
@@ -2344,7 +2364,7 @@ class AsyncClient(BaseClient):
                     next_request = _validate_auth_yielded_request(yielded)
                     if next_request.stream is initial_request.stream:
                         initial_stream_dispatched = True
-                    await response.aread()
+                    await response._aread_bounded(_MAX_INTERMEDIATE_BODY_SIZE)
                     prev_stream = request.stream
                     request = next_request
                     history.append(response)
@@ -2420,7 +2440,12 @@ class AsyncClient(BaseClient):
 
                 if follow_redirects:
                     next_request = self._build_redirect_request(request, response)
-                    await response.aread()
+                    if redirects_followed[0] >= self.max_redirects:
+                        self._set_timeout(next_request)
+                        raise TooManyRedirects(
+                            "Exceeded maximum allowed redirects.", request=next_request
+                        )
+                    await response._aread_bounded(_MAX_INTERMEDIATE_BODY_SIZE)
                     prev_stream = request.stream
                     request = next_request
                     history.append(response)

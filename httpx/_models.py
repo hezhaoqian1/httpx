@@ -1730,6 +1730,149 @@ class Response:
         self._active_stream_iter = None
         self._active_stream_aiter = None
 
+    def _content_length_exceeds(self, max_bytes: int) -> bool:
+        request = self._request
+        if (
+            (request is not None and request.method == "HEAD")
+            or 100 <= self.status_code < 200
+            or self.status_code in (204, 304)
+        ):
+            return False
+        values = self.headers.get_list("content-length", split_commas=True)
+        if not values:
+            return False
+        for raw_val in values:
+            stripped = raw_val.strip()
+            if stripped.isascii() and stripped.isdigit():
+                trimmed = stripped.lstrip("0")
+                if len(trimmed) > 18 or (trimmed and int(trimmed) > max_bytes):
+                    return True
+        return False
+
+    def _read_bounded(self, max_bytes: int) -> None:
+        """
+        Drain up to `max_bytes` of raw and decoded response content so small
+        intermediate responses (redirects / auth challenges) can reuse the
+        connection and populate `response.content`, while oversized or
+        compression-bomb bodies abort early and close the connection.
+        """
+        if hasattr(self, "_content"):
+            if not self.is_closed:
+                self.close()
+            return
+        if self._content_length_exceeds(max_bytes):
+            self.close()
+            return
+        chunks: list[bytes] = []
+        total = 0
+        exceeded = False
+        if (
+            type(self).iter_bytes is Response.iter_bytes
+            and "iter_bytes" not in self.__dict__
+        ):
+            try:
+                decoder = self._get_content_decoder()
+                with request_context(request=self._request):
+                    if type(decoder) is IdentityDecoder:
+                        with _closing_iter(self.iter_raw()) as raw_stream:
+                            for raw_bytes in raw_stream:
+                                total += len(raw_bytes)
+                                if (
+                                    total > max_bytes
+                                    or self._num_bytes_downloaded > max_bytes
+                                ):
+                                    exceeded = True
+                                    break
+                                chunks.append(raw_bytes)
+                    elif _is_streaming_decoder(decoder):
+                        decode_limit = min(
+                            max(max_bytes, 1), _DEFAULT_DECODE_CHUNK_SIZE
+                        )
+                        with _closing_iter(self.iter_raw()) as raw_stream:
+                            for raw_bytes in raw_stream:
+                                if self._num_bytes_downloaded > max_bytes:
+                                    exceeded = True
+                                    break
+                                for decoded in decoder._iter_decode(
+                                    raw_bytes, decode_limit
+                                ):
+                                    decoded_chunk = (
+                                        decoded
+                                        if type(decoded) is bytes
+                                        else _snapshot_bytes(decoded)
+                                    )
+                                    total += len(decoded_chunk)
+                                    if total > max_bytes:
+                                        exceeded = True
+                                        break
+                                    chunks.append(decoded_chunk)
+                                if exceeded:
+                                    break
+                        if not exceeded:
+                            for decoded in decoder._iter_flush(decode_limit):
+                                decoded_chunk = (
+                                    decoded
+                                    if type(decoded) is bytes
+                                    else _snapshot_bytes(decoded)
+                                )
+                                total += len(decoded_chunk)
+                                if total > max_bytes:
+                                    exceeded = True
+                                    break
+                                chunks.append(decoded_chunk)
+                    else:
+                        with _closing_iter(self.iter_raw()) as raw_stream:
+                            for raw_bytes in raw_stream:
+                                if self._num_bytes_downloaded > max_bytes:
+                                    exceeded = True
+                                    break
+                                decoded = decoder.decode(raw_bytes)
+                                decoded_chunk = (
+                                    decoded
+                                    if type(decoded) is bytes
+                                    else _snapshot_bytes(decoded)
+                                )
+                                if decoded_chunk:
+                                    total += len(decoded_chunk)
+                                    if total > max_bytes:
+                                        exceeded = True
+                                        break
+                                    chunks.append(decoded_chunk)
+                        if not exceeded:
+                            flushed = decoder.flush()
+                            flushed_chunk = (
+                                flushed
+                                if type(flushed) is bytes
+                                else _snapshot_bytes(flushed)
+                            )
+                            if flushed_chunk:
+                                total += len(flushed_chunk)
+                                if total > max_bytes:
+                                    exceeded = True
+                                else:
+                                    chunks.append(flushed_chunk)
+            finally:
+                if not self.is_closed:
+                    self.close()
+        else:
+            try:
+                with _closing_iter(self.iter_bytes()) as byte_stream:
+                    for chunk in byte_stream:
+                        total += len(chunk)
+                        if total > max_bytes or self._num_bytes_downloaded > max_bytes:
+                            exceeded = True
+                            break
+                        chunks.append(chunk)
+            finally:
+                if not self.is_closed:
+                    self.close()
+        if not exceeded:
+            self._content = (
+                chunks[0]
+                if len(chunks) == 1 and type(chunks[0]) is bytes
+                else b"".join(chunks)
+            )
+
     def read(self) -> bytes:
         """
         Read and return the response content.
@@ -2088,6 +2231,129 @@ class Response:
                         _close_stream_iter(self.stream, active_iter)
                 finally:
                     self.stream.close()
+
+    async def _aread_bounded(self, max_bytes: int) -> None:
+        """
+        Async counterpart to `_read_bounded()`: drain up to `max_bytes` of raw
+        and decoded response content, aborting early and closing the connection
+        on oversized or compression-bomb intermediate responses.
+        """
+        if hasattr(self, "_content"):
+            if not self.is_closed:
+                await self.aclose()
+            return
+        if self._content_length_exceeds(max_bytes):
+            await self.aclose()
+            return
+        chunks: list[bytes] = []
+        total = 0
+        exceeded = False
+        if (
+            type(self).aiter_bytes is Response.aiter_bytes
+            and "aiter_bytes" not in self.__dict__
+        ):
+            try:
+                decoder = self._get_content_decoder()
+                with request_context(request=self._request):
+                    if type(decoder) is IdentityDecoder:
+                        async with _aclosing_iter(self.aiter_raw()) as raw_stream:
+                            async for raw_bytes in raw_stream:
+                                total += len(raw_bytes)
+                                if (
+                                    total > max_bytes
+                                    or self._num_bytes_downloaded > max_bytes
+                                ):
+                                    exceeded = True
+                                    break
+                                chunks.append(raw_bytes)
+                    elif _is_streaming_decoder(decoder):
+                        decode_limit = min(
+                            max(max_bytes, 1), _DEFAULT_DECODE_CHUNK_SIZE
+                        )
+                        async with _aclosing_iter(self.aiter_raw()) as raw_stream:
+                            async for raw_bytes in raw_stream:
+                                if self._num_bytes_downloaded > max_bytes:
+                                    exceeded = True
+                                    break
+                                for decoded in decoder._iter_decode(
+                                    raw_bytes, decode_limit
+                                ):
+                                    decoded_chunk = (
+                                        decoded
+                                        if type(decoded) is bytes
+                                        else _snapshot_bytes(decoded)
+                                    )
+                                    total += len(decoded_chunk)
+                                    if total > max_bytes:
+                                        exceeded = True
+                                        break
+                                    chunks.append(decoded_chunk)
+                                if exceeded:
+                                    break
+                        if not exceeded:
+                            for decoded in decoder._iter_flush(decode_limit):
+                                decoded_chunk = (
+                                    decoded
+                                    if type(decoded) is bytes
+                                    else _snapshot_bytes(decoded)
+                                )
+                                total += len(decoded_chunk)
+                                if total > max_bytes:
+                                    exceeded = True
+                                    break
+                                chunks.append(decoded_chunk)
+                    else:
+                        async with _aclosing_iter(self.aiter_raw()) as raw_stream:
+                            async for raw_bytes in raw_stream:
+                                if self._num_bytes_downloaded > max_bytes:
+                                    exceeded = True
+                                    break
+                                decoded = decoder.decode(raw_bytes)
+                                decoded_chunk = (
+                                    decoded
+                                    if type(decoded) is bytes
+                                    else _snapshot_bytes(decoded)
+                                )
+                                if decoded_chunk:
+                                    total += len(decoded_chunk)
+                                    if total > max_bytes:
+                                        exceeded = True
+                                        break
+                                    chunks.append(decoded_chunk)
+                        if not exceeded:
+                            flushed = decoder.flush()
+                            flushed_chunk = (
+                                flushed
+                                if type(flushed) is bytes
+                                else _snapshot_bytes(flushed)
+                            )
+                            if flushed_chunk:
+                                total += len(flushed_chunk)
+                                if total > max_bytes:
+                                    exceeded = True
+                                else:
+                                    chunks.append(flushed_chunk)
+            finally:
+                if not self.is_closed:
+                    await self.aclose()
+        else:
+            try:
+                async with _aclosing_iter(self.aiter_bytes()) as byte_stream:
+                    async for chunk in byte_stream:
+                        total += len(chunk)
+                        if total > max_bytes or self._num_bytes_downloaded > max_bytes:
+                            exceeded = True
+                            break
+                        chunks.append(chunk)
+            finally:
+                if not self.is_closed:
+                    await self.aclose()
+        if not exceeded:
+            self._content = (
+                chunks[0]
+                if len(chunks) == 1 and type(chunks[0]) is bytes
+                else b"".join(chunks)
+            )
 
     async def aread(self) -> bytes:
         """

@@ -926,9 +926,13 @@ class BaseClient:
         """
         client_params = self.params
         if not client_params:
-            if not params:
-                return params
+            if params is None:
+                return None
             if type(params) is QueryParams:
+                return params
+            if not params and isinstance(
+                params, (dict, str, bytes, list, tuple, typing.Mapping)
+            ):
                 return params
             return QueryParams(params)
         base_params = (
@@ -936,7 +940,11 @@ class BaseClient:
             if type(client_params) is QueryParams
             else QueryParams(client_params)
         )
-        if not params:
+        if params is None:
+            return base_params
+        if not params and isinstance(
+            params, (dict, QueryParams, str, bytes, list, tuple, typing.Mapping)
+        ):
             return base_params
         return base_params.merge(params)
 

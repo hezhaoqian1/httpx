@@ -181,10 +181,12 @@ class URL:
                 # than `kwargs["query"] = ""`, so that generated URLs do not
                 # include an empty trailing "?".
                 params = kwargs.pop("params")
-                if type(params) is QueryParams:
-                    query_params: QueryParams | None = params if params else None
+                if params is None:
+                    query_params: QueryParams | None = None
+                elif type(params) is QueryParams:
+                    query_params = params
                 else:
-                    query_params = QueryParams(params) if params else None
+                    query_params = QueryParams(params)
                 kwargs["query"] = str(query_params) if query_params else None
 
             if isinstance(url, str):
@@ -647,6 +649,29 @@ class URL:
         )
 
 
+def _quote_query_plus(value: str) -> str:
+    try:
+        return quote_plus(value)
+    except UnicodeEncodeError as exc:
+        raise InvalidURL(f"Invalid non-UTF-8 character in query: {exc}") from None
+
+
+def _unpack_query_item(item: typing.Any) -> tuple[typing.Any, typing.Any]:
+    if isinstance(
+        item, (str, bytes, bytearray, memoryview, typing.Mapping)
+    ) or not isinstance(item, typing.Iterable):
+        raise TypeError(
+            "Invalid query param item. Expected a (key, value) pair, "
+            f"got {type(item).__name__}."
+        )
+    pair = tuple(item)
+    if len(pair) != 2:
+        raise ValueError(
+            f"Invalid query param item. Expected a 2-tuple, got length {len(pair)}."
+        )
+    return pair[0], pair[1]
+
+
 def _encode_query_dict_fast(params: dict[typing.Any, typing.Any]) -> str | None:
     if not params:
         return ""
@@ -656,8 +681,8 @@ def _encode_query_dict_fast(params: dict[typing.Any, typing.Any]) -> str | None:
     for k, v in params.items():
         if type(k) is not str or type(v) is not str:
             return None
-        ek = k if not k.rstrip(unreserved) else quote_plus(k)
-        ev = v if not v.rstrip(unreserved) else quote_plus(v)
+        ek = k if not k.rstrip(unreserved) else _quote_query_plus(k)
+        ev = v if not v.rstrip(unreserved) else _quote_query_plus(v)
         append(f"{ek}={ev}")
     return "&".join(parts)
 
@@ -714,7 +739,11 @@ class QueryParams(typing.Mapping[str, str]):
                 #     {"a": ["123", "456"], "b": ["789"]}
                 dict_value: dict[typing.Any, list[typing.Any]] = {}
                 for item in value:
-                    dict_value.setdefault(item[0], []).append(item[1])
+                    if type(item) is tuple and len(item) == 2:
+                        item_k, item_v = item
+                    else:
+                        item_k, item_v = _unpack_query_item(item)
+                    dict_value.setdefault(item_k, []).append(item_v)
                 self._dict = {
                     k if type(k) is str else str(k): [
                         x if type(x) is str else primitive_value_to_str(x) for x in v
@@ -725,6 +754,12 @@ class QueryParams(typing.Mapping[str, str]):
             if isinstance(value, QueryParams):
                 self._dict = {k: list(v) for k, v in value._dict.items()}
                 return
+            if not isinstance(value, typing.Mapping):
+                raise TypeError(
+                    "Invalid type for 'params'. Expected QueryParams, mapping, "
+                    "list/tuple of (key, value) pairs, str, bytes, or None, "
+                    f"got {type(value).__name__}."
+                )
 
         # Convert dict / mapping inputs like:
         #    {"a": "123", "b": ["456", "789"]}
@@ -915,9 +950,9 @@ class QueryParams(typing.Mapping[str, str]):
     def __str__(self) -> str:
         parts: list[str] = []
         for k, vals in self._dict.items():
-            ek = k if not k.rstrip(UNRESERVED_CHARACTERS) else quote_plus(k)
+            ek = k if not k.rstrip(UNRESERVED_CHARACTERS) else _quote_query_plus(k)
             for v in vals:
-                ev = v if not v.rstrip(UNRESERVED_CHARACTERS) else quote_plus(v)
+                ev = v if not v.rstrip(UNRESERVED_CHARACTERS) else _quote_query_plus(v)
                 parts.append(f"{ek}={ev}")
         return "&".join(parts)
 

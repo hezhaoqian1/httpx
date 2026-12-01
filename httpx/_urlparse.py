@@ -957,7 +957,11 @@ _FRAG_UNSAFE_SEARCH = _SAFE_CHARS_CACHE[FRAG_SAFE][0].search
 
 
 def PERCENT(string: str) -> str:
-    return "".join([f"%{byte:02X}" for byte in string.encode("utf-8")])
+    try:
+        encoded = string.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise InvalidURL(f"Invalid non-UTF-8 character in URL: {exc}") from None
+    return "".join([f"%{byte:02X}" for byte in encoded])
 
 
 def _escape_chars(string: str, non_escaped_set: frozenset[str]) -> str:

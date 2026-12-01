@@ -516,3 +516,329 @@ def test_allow_nan_false():
         ValueError, match="Out of range float values are not JSON compliant"
     ):
         httpx.Response(200, json=data_with_inf)
+
+
+def test_sync_transport_closes_abandoned_upload_stream_iterators() -> None:
+    import httpcore
+
+    class _EarlyRejectPool:
+        def __init__(self, *, mode: str = "early_413") -> None:
+            self.mode = mode
+            self.resp_closed = False
+
+        def handle_request(self, req: httpcore.Request) -> httpcore.Response:
+            if self.mode == "no_iter":
+                return httpcore.Response(413, content=b"rejected")
+            if self.mode == "error":
+                assert isinstance(req.stream, typing.Iterable)
+                next(iter(req.stream))
+                raise httpcore.WriteError("peer reset")
+            if self.mode == "multi_iter":
+                assert isinstance(req.stream, typing.Iterable)
+                next(iter(req.stream))
+                next(iter(req.stream))
+                return httpcore.Response(413, content=b"rejected")
+            if self.mode == "close_fails":
+                assert isinstance(req.stream, typing.Iterable)
+                next(iter(req.stream))
+                resp = httpcore.Response(413, content=b"rejected")
+
+                def _bad_close() -> None:
+                    self.resp_closed = True
+                    raise RuntimeError("pool close error")
+
+                resp.close = _bad_close  # type: ignore[method-assign]
+                return resp
+            assert isinstance(req.stream, typing.Iterable)
+            next(iter(req.stream))
+            resp = httpcore.Response(413, content=b"rejected")
+            orig_close = resp.close
+
+            def _track_close() -> None:
+                self.resp_closed = True
+                orig_close()
+
+            resp.close = _track_close  # type: ignore[method-assign]
+            return resp
+
+        def close(self) -> None:
+            pass
+
+    # 1. Early 413 closes suspended generator in custom SyncByteStream
+    gen_closed = False
+
+    class _GenStream(httpx.SyncByteStream):
+        def __init__(self, *, raise_on_close: bool = False) -> None:
+            self._raise_on_close = raise_on_close
+
+        def __iter__(self) -> typing.Iterator[bytes]:
+            nonlocal gen_closed
+            try:
+                yield b"chunk-1"
+                yield b"chunk-2"  # pragma: no cover
+            finally:
+                gen_closed = True
+                if self._raise_on_close:
+                    raise RuntimeError("cleanup boom")
+
+    transport = httpx.HTTPTransport(trust_env=False)
+    pool = _EarlyRejectPool()
+    transport._pool = pool  # type: ignore[assignment]
+    req = httpx.Request("POST", "https://example.test/upload", stream=_GenStream())
+    resp = transport.handle_request(req)
+    assert resp.status_code == 413
+    assert gen_closed is True
+
+    # 2. ByteStream bypasses tracking cleanly (both normal and error paths)
+    pool_ok = _EarlyRejectPool(mode="no_iter")
+    transport._pool = pool_ok  # type: ignore[assignment]
+    resp_bs = transport.handle_request(
+        httpx.Request("POST", "https://example.test/upload", content=b"plain")
+    )
+    assert resp_bs.status_code == 413
+
+    pool_err_bs = _EarlyRejectPool(mode="error")
+    transport._pool = pool_err_bs  # type: ignore[assignment]
+    with pytest.raises(httpx.WriteError):
+        transport.handle_request(
+            httpx.Request("POST", "https://example.test/upload", content=b"plain")
+        )
+
+    # 3. Never-iterated custom stream skips close_active_iters cleanly
+    transport._pool = _EarlyRejectPool(mode="no_iter")  # type: ignore[assignment]
+    assert (
+        transport.handle_request(
+            httpx.Request("POST", "https://example.test/upload", stream=_GenStream())
+        ).status_code
+        == 413
+    )
+
+    # 4. Mid-upload WriteError closes suspended generator
+    gen_closed = False
+    transport._pool = _EarlyRejectPool(mode="error")  # type: ignore[assignment]
+    with pytest.raises(httpx.WriteError):
+        transport.handle_request(
+            httpx.Request("POST", "https://example.test/upload", stream=_GenStream())
+        )
+    assert gen_closed is True
+
+    # 5. Iterator finally error closes httpcore response & preserves first exception
+    pool_track = _EarlyRejectPool(mode="multi_iter")
+    transport._pool = pool_track  # type: ignore[assignment]
+    with pytest.raises(RuntimeError, match="cleanup boom"):
+        transport.handle_request(
+            httpx.Request(
+                "POST",
+                "https://example.test/upload",
+                stream=_GenStream(raise_on_close=True),
+            )
+        )
+
+    pool_close_err = _EarlyRejectPool(mode="close_fails")
+    transport._pool = pool_close_err  # type: ignore[assignment]
+    with pytest.raises(RuntimeError, match="cleanup boom"):
+        transport.handle_request(
+            httpx.Request(
+                "POST",
+                "https://example.test/upload",
+                stream=_GenStream(raise_on_close=True),
+            )
+        )
+    assert pool_close_err.resp_closed is True
+
+    # 6. Self-iterable stream & plain iterator without close() are handled safely
+    class _SelfIterStream(httpx.SyncByteStream):
+        def __init__(self) -> None:
+            self.closed = False
+
+        def __iter__(self) -> typing.Iterator[bytes]:
+            return self
+
+        def __next__(self) -> bytes:
+            return b"x"
+
+        def close(self) -> None:
+            self.closed = True  # pragma: no cover
+
+    class _NoCloseIterStream(httpx.SyncByteStream):
+        def __iter__(self) -> typing.Iterator[bytes]:
+            return iter([b"x", b"y"])
+
+    transport._pool = _EarlyRejectPool()  # type: ignore[assignment]
+    self_stream = _SelfIterStream()
+    assert (
+        transport.handle_request(
+            httpx.Request("POST", "https://example.test/upload", stream=self_stream)
+        ).status_code
+        == 413
+    )
+    assert self_stream.closed is False
+    assert (
+        transport.handle_request(
+            httpx.Request(
+                "POST", "https://example.test/upload", stream=_NoCloseIterStream()
+            )
+        ).status_code
+        == 413
+    )
+
+
+@pytest.mark.anyio
+async def test_async_transport_closes_abandoned_upload_stream_iterators() -> None:
+    import httpcore
+
+    class _EarlyRejectAsyncPool:
+        def __init__(self, *, mode: str = "early_413") -> None:
+            self.mode = mode
+            self.resp_closed = False
+
+        async def handle_async_request(
+            self, req: httpcore.Request
+        ) -> httpcore.Response:
+            if self.mode == "no_iter":
+                return httpcore.Response(413, content=b"rejected")
+            if self.mode == "error":
+                assert isinstance(req.stream, typing.AsyncIterable)
+                await anext(aiter(req.stream))
+                raise httpcore.WriteError("peer reset")
+            if self.mode == "multi_iter":
+                assert isinstance(req.stream, typing.AsyncIterable)
+                await anext(aiter(req.stream))
+                await anext(aiter(req.stream))
+                return httpcore.Response(413, content=b"rejected")
+            if self.mode == "close_fails":
+                assert isinstance(req.stream, typing.AsyncIterable)
+                await anext(aiter(req.stream))
+                resp = httpcore.Response(413, content=b"rejected")
+
+                async def _bad_aclose() -> None:
+                    self.resp_closed = True
+                    raise RuntimeError("pool aclose error")
+
+                resp.aclose = _bad_aclose  # type: ignore[method-assign]
+                return resp
+            assert isinstance(req.stream, typing.AsyncIterable)
+            await anext(aiter(req.stream))
+            return httpcore.Response(413, content=b"rejected")
+
+        async def aclose(self) -> None:
+            pass
+
+    agen_closed = False
+
+    class _AGenStream(httpx.AsyncByteStream):
+        def __init__(self, *, raise_on_close: bool = False) -> None:
+            self._raise_on_close = raise_on_close
+
+        async def __aiter__(self) -> typing.AsyncIterator[bytes]:
+            nonlocal agen_closed
+            try:
+                yield b"chunk-1"
+                yield b"chunk-2"  # pragma: no cover
+            finally:
+                agen_closed = True
+                if self._raise_on_close:
+                    raise RuntimeError("async cleanup boom")
+
+    transport = httpx.AsyncHTTPTransport(trust_env=False)
+    transport._pool = _EarlyRejectAsyncPool()  # type: ignore[assignment]
+    resp = await transport.handle_async_request(
+        httpx.Request("POST", "https://example.test/upload", stream=_AGenStream())
+    )
+    assert resp.status_code == 413
+    assert agen_closed is True
+
+    # ByteStream bypasses tracking cleanly (both normal and error paths)
+    transport._pool = _EarlyRejectAsyncPool(mode="no_iter")  # type: ignore[assignment]
+    assert (
+        await transport.handle_async_request(
+            httpx.Request("POST", "https://example.test/upload", content=b"plain")
+        )
+    ).status_code == 413
+
+    transport._pool = _EarlyRejectAsyncPool(mode="error")  # type: ignore[assignment]
+    with pytest.raises(httpx.WriteError):
+        await transport.handle_async_request(
+            httpx.Request("POST", "https://example.test/upload", content=b"plain")
+        )
+
+    # Never-iterated custom stream skips aclose_active_iters cleanly
+    transport._pool = _EarlyRejectAsyncPool(mode="no_iter")  # type: ignore[assignment]
+    assert (
+        await transport.handle_async_request(
+            httpx.Request("POST", "https://example.test/upload", stream=_AGenStream())
+        )
+    ).status_code == 413
+
+    # Mid-upload WriteError closes suspended async generator
+    agen_closed = False
+    transport._pool = _EarlyRejectAsyncPool(mode="error")  # type: ignore[assignment]
+    with pytest.raises(httpx.WriteError):
+        await transport.handle_async_request(
+            httpx.Request("POST", "https://example.test/upload", stream=_AGenStream())
+        )
+    assert agen_closed is True
+
+    # Multiple active iterators raising in finally close httpcore response cleanly
+    transport._pool = _EarlyRejectAsyncPool(mode="multi_iter")  # type: ignore[assignment]
+    with pytest.raises(RuntimeError, match="async cleanup boom"):
+        await transport.handle_async_request(
+            httpx.Request(
+                "POST",
+                "https://example.test/upload",
+                stream=_AGenStream(raise_on_close=True),
+            )
+        )
+
+    pool_close_err = _EarlyRejectAsyncPool(mode="close_fails")
+    transport._pool = pool_close_err  # type: ignore[assignment]
+    with pytest.raises(RuntimeError, match="async cleanup boom"):
+        await transport.handle_async_request(
+            httpx.Request(
+                "POST",
+                "https://example.test/upload",
+                stream=_AGenStream(raise_on_close=True),
+            )
+        )
+    assert pool_close_err.resp_closed is True
+
+    # Self-iterable AsyncByteStream & async iterator without aclose() handled safely
+    class _SelfAIterStream(httpx.AsyncByteStream):
+        def __init__(self) -> None:
+            self.closed = False
+
+        def __aiter__(self) -> typing.AsyncIterator[bytes]:
+            return self
+
+        async def __anext__(self) -> bytes:
+            return b"x"
+
+        async def aclose(self) -> None:
+            self.closed = True  # pragma: no cover
+
+    class _NoACloseIter:
+        def __aiter__(self) -> typing.AsyncIterator[bytes]:
+            return self
+
+        async def __anext__(self) -> bytes:
+            return b"x"
+
+    class _NoACloseStream(httpx.AsyncByteStream):
+        def __aiter__(self) -> typing.AsyncIterator[bytes]:
+            return _NoACloseIter()
+
+    transport._pool = _EarlyRejectAsyncPool()  # type: ignore[assignment]
+    self_astream = _SelfAIterStream()
+    assert (
+        await transport.handle_async_request(
+            httpx.Request("POST", "https://example.test/upload", stream=self_astream)
+        )
+    ).status_code == 413
+    assert self_astream.closed is False
+    assert (
+        await transport.handle_async_request(
+            httpx.Request(
+                "POST", "https://example.test/upload", stream=_NoACloseStream()
+            )
+        )
+    ).status_code == 413

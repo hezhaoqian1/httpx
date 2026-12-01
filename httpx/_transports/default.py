@@ -36,6 +36,7 @@ if typing.TYPE_CHECKING:
     import httpx  # pragma: no cover
 
 from .._config import DEFAULT_LIMITS, Limits, Proxy, create_ssl_context
+from .._content import ByteStream
 from .._exceptions import (
     ConnectError,
     ConnectTimeout,
@@ -116,6 +117,86 @@ def map_httpcore_exceptions() -> typing.Iterator[None]:
 
         message = str(exc)
         raise mapped_exc(message) from exc
+
+
+_SHIELDED_CLOSE_TIMEOUT = 1.0
+
+
+def _close_stream_iter(stream: object, stream_iter: typing.Iterator[bytes]) -> None:
+    if stream_iter is stream:
+        return
+    close = getattr(stream_iter, "close", None)
+    if callable(close):
+        close()
+
+
+async def _aclose_stream_iter(
+    stream: object, stream_iter: typing.AsyncIterator[bytes]
+) -> None:
+    if stream_iter is stream:
+        return
+    aclose = getattr(stream_iter, "aclose", None)
+    if callable(aclose):
+        import anyio
+
+        with anyio.move_on_after(_SHIELDED_CLOSE_TIMEOUT, shield=True):
+            await aclose()
+
+
+class _TrackedSyncRequestStream:
+    __slots__ = ("_stream", "_active_iters")
+
+    def __init__(self, stream: SyncByteStream) -> None:
+        self._stream = stream
+        self._active_iters: list[typing.Iterator[bytes]] = []
+
+    def __iter__(self) -> typing.Iterator[bytes]:
+        stream_iter = iter(self._stream)
+        self._active_iters.append(stream_iter)
+        return stream_iter
+
+    def close_active_iters(self) -> None:
+        if not self._active_iters:
+            return
+        iters = self._active_iters.copy()
+        self._active_iters.clear()
+        first_exc: BaseException | None = None
+        for stream_iter in iters:
+            try:
+                _close_stream_iter(self._stream, stream_iter)
+            except BaseException as exc:
+                if first_exc is None:
+                    first_exc = exc
+        if first_exc is not None:
+            raise first_exc
+
+
+class _TrackedAsyncRequestStream:
+    __slots__ = ("_stream", "_active_iters")
+
+    def __init__(self, stream: AsyncByteStream) -> None:
+        self._stream = stream
+        self._active_iters: list[typing.AsyncIterator[bytes]] = []
+
+    def __aiter__(self) -> typing.AsyncIterator[bytes]:
+        stream_iter = aiter(self._stream)
+        self._active_iters.append(stream_iter)
+        return stream_iter
+
+    async def aclose_active_iters(self) -> None:
+        if not self._active_iters:
+            return
+        iters = self._active_iters.copy()
+        self._active_iters.clear()
+        first_exc: BaseException | None = None
+        for stream_iter in iters:
+            try:
+                await _aclose_stream_iter(self._stream, stream_iter)
+            except BaseException as exc:
+                if first_exc is None:
+                    first_exc = exc
+        if first_exc is not None:
+            raise first_exc
 
 
 class ResponseStream(SyncByteStream):
@@ -234,6 +315,14 @@ class HTTPTransport(BaseTransport):
         assert isinstance(request.stream, SyncByteStream)
         import httpcore
 
+        tracked_stream: _TrackedSyncRequestStream | None = None
+        req_content: typing.Iterable[bytes]
+        if type(request.stream) is ByteStream:
+            req_content = request.stream
+        else:
+            tracked_stream = _TrackedSyncRequestStream(request.stream)
+            req_content = tracked_stream
+
         req = httpcore.Request(
             method=request.method,
             url=httpcore.URL(
@@ -243,11 +332,26 @@ class HTTPTransport(BaseTransport):
                 target=request.url.raw_path,
             ),
             headers=request.headers.raw,
-            content=request.stream,
+            content=req_content,
             extensions=request.extensions,
         )
-        with map_httpcore_exceptions():
-            resp = self._pool.handle_request(req)
+        try:
+            with map_httpcore_exceptions():
+                resp = self._pool.handle_request(req)
+        except BaseException:
+            if tracked_stream is not None:
+                tracked_stream.close_active_iters()
+            raise
+
+        if tracked_stream is not None:
+            try:
+                tracked_stream.close_active_iters()
+            except BaseException:
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+                raise
 
         assert isinstance(resp.stream, typing.Iterable)
 
@@ -378,6 +482,14 @@ class AsyncHTTPTransport(AsyncBaseTransport):
         assert isinstance(request.stream, AsyncByteStream)
         import httpcore
 
+        tracked_stream: _TrackedAsyncRequestStream | None = None
+        req_content: typing.AsyncIterable[bytes]
+        if type(request.stream) is ByteStream:
+            req_content = request.stream
+        else:
+            tracked_stream = _TrackedAsyncRequestStream(request.stream)
+            req_content = tracked_stream
+
         req = httpcore.Request(
             method=request.method,
             url=httpcore.URL(
@@ -387,11 +499,29 @@ class AsyncHTTPTransport(AsyncBaseTransport):
                 target=request.url.raw_path,
             ),
             headers=request.headers.raw,
-            content=request.stream,
+            content=req_content,
             extensions=request.extensions,
         )
-        with map_httpcore_exceptions():
-            resp = await self._pool.handle_async_request(req)
+        try:
+            with map_httpcore_exceptions():
+                resp = await self._pool.handle_async_request(req)
+        except BaseException:
+            if tracked_stream is not None:
+                await tracked_stream.aclose_active_iters()
+            raise
+
+        if tracked_stream is not None:
+            try:
+                await tracked_stream.aclose_active_iters()
+            except BaseException:
+                import anyio
+
+                with anyio.move_on_after(_SHIELDED_CLOSE_TIMEOUT, shield=True):
+                    try:
+                        await resp.aclose()
+                    except Exception:
+                        pass
+                raise
 
         assert isinstance(resp.stream, typing.AsyncIterable)
 

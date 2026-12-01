@@ -3,6 +3,7 @@ from __future__ import annotations
 import ipaddress
 import os
 import re
+import tempfile
 import typing
 from urllib.request import getproxies
 
@@ -97,23 +98,39 @@ def peek_filelike_length(stream: typing.Any) -> int | None:
     Given a file-like stream object, return its length in number of bytes
     without reading it into memory.
     """
-    try:
-        # Is it an actual file?
-        fd = stream.fileno()
-        # Yup, seems to be an actual file.
-        length = os.fstat(fd).st_size
-    except (AttributeError, OSError):
-        # No... Maybe it's something that supports random access, like `io.BytesIO`?
-        try:
-            # Assuming so, go to end of stream to figure out its length,
-            # then put it back in place.
-            offset = stream.tell()
-            length = stream.seek(0, os.SEEK_END)
-            stream.seek(offset)
-        except (AttributeError, OSError):
-            # Not even that? Sorry, we're doomed...
-            return None
+    if getattr(stream, "closed", False) is True:
+        return None
 
+    if not isinstance(stream, tempfile.SpooledTemporaryFile) and not isinstance(
+        getattr(stream, "fileobj", None), tempfile.SpooledTemporaryFile
+    ):
+        try:
+            # Is it an actual file?
+            fd = stream.fileno()
+            # Yup, seems to be an actual file.
+            return os.fstat(fd).st_size
+        except (AttributeError, OSError, ValueError):
+            pass
+
+    # Maybe it's something that supports random access, like `io.BytesIO`
+    # or an unrolled `tempfile.SpooledTemporaryFile`?
+    try:
+        # Assuming so, go to end of stream to figure out its length,
+        # then put it back in place.
+        offset = stream.tell()
+        if not isinstance(offset, int) or isinstance(offset, bool):
+            return None
+        stream.seek(0, os.SEEK_END)
+        try:
+            length = stream.tell()
+        finally:
+            stream.seek(offset)
+    except (AttributeError, OSError, TypeError, ValueError):
+        # Not even that? Sorry, we're doomed...
+        return None
+
+    if not isinstance(length, int) or isinstance(length, bool):
+        return None
     return length
 
 

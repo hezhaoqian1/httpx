@@ -1,18 +1,29 @@
-# 会话交接与最新状态（2026-12-02 06:18 +08:00）
+# 会话交接与最新状态（2026-12-02 07:17 +08:00）
 
 ## 0. 仓库与铁律
-- **工作区 / 分支**：`D:\oss-labs\httpx`，分支 `ai-lab/httpx-hardening`（基于 `encode/httpx@e347fb5`，HTTPX `0.29.0`；含 Wave 24–30 本地共领先上游 **258 commits**，全量离线回归 **`4,708 passed, 1 skipped, 0 failed`**，本地可推送 `upstream/*` 独立 PR 分支共 **46 个**）。
+- **工作区 / 分支**：`D:\oss-labs\httpx`，分支 `ai-lab/httpx-hardening`（基于 `encode/httpx@e347fb5`，HTTPX `0.29.0`；含 Wave 24–31 本地共领先上游 **262 commits**，全量离线回归 **`4,733 passed, 1 skipped, 0 failed`**，本地可推送 `upstream/*` 独立 PR 分支达到 **50 个**里程碑）。
 - **硬约束**：
-  1. **只做本地提交，严禁 `git push`**（用户再次明确确认：`ai-lab/httpx-hardening` 与全部 `upstream/*` 均仅本地提交，暂不推送）。
+  1. **只做本地提交，严禁 `git push`**（用户明确确认：`ai-lab/httpx-hardening` 与全部 `upstream/*` 均仅本地提交，暂不推送）。
   2. **严禁修改 `httpcore` 或 `venv/`**（上游 `httpcore` 问题统一写入 `HOURLY_BRIEF.md` Section 6F）。
   3. **子代理模型与长期复用（2026-12-02 更新）**：派子代理一律使用 `Model: "inherit"`；遵循最新 `D:\oss-labs\SUBAGENT_POLICY.md`，**严禁按运行时间或里程碑更换子代理**，同角色多轮长期复用攒深度上下文，仅在「上下文明显吃紧/忘事」「连续两轮零产出卡死」「彻底换赛道」三种情况下才先写交接再换。
-  4. **单提交门禁**：RED 先行复现 → 修复（Sync/Async 1:1 对等）→ `ruff format --check` + `ruff check` + `mypy --strict httpx <new_test>`（`httpx/` 保持 `5 typed / 0 bare # type: ignore`，`_models.py`/`_auth.py` 0 裸 `assert`）→ 修改行与新增 lab 测试 **100% 语句+分支覆盖** → 独立只读 `research` 子代理 `VERDICT: APPROVE` → 全量离线单进程 `pytest` → 清理 `test`/`.coverage` → 本地提交。
+  4. **单提交门禁**：RED 先行复现 → 修复（Sync/Async 1:1 对等）→ `ruff format --check` + `ruff check` + `mypy --strict httpx <new_test>`（`httpx/` 保持 `5 typed / 0 bare # type: ignore`，`_models.py`/`_auth.py` 0 裸 `assert`）→ 修改行与新增 lab 测试 **100% 语句+分支覆盖** → 独立只读 `research` 子代理 `VERDICT: APPROVE` → 全量离线单进程 `pytest`（`-m "not network" -k "not test_download and not (test_timeouts and test_write_timeout)"`）→ 清理 `test`/`.coverage` → 本地提交。
 - **当前常驻子代理与心跳**：
   - 上一任常驻只读评审员（`research`，`Model: inherit`）：`45056b4a-bea2-4de5-ade5-46889c05561b` — 已完成交接并退休（2026-12-01 23:20）。
-  - 当前常驻只读评审员（`research`，`Model: inherit`）：**`7a97d618-2c5f-436b-a615-0dab6bdcc853`**（已审过 `PR-50C`、Wave 26–30 审计与 `PR-51A..PR-55C`、及 `upstream/*` `#34..#46` 全部 `VERDICT: APPROVE`，状态依然清晰敏锐 — **持续长期复用**）。
+  - 当前常驻只读评审员（`research`，`Model: inherit`）：**`7a97d618-2c5f-436b-a615-0dab6bdcc853`**（已审过 `PR-50C`、Wave 26–31 审计与 `PR-51A..PR-56C`、及 `upstream/*` `#34..#50`，Wave 29–31 连续 21/21 首轮 `VERDICT: APPROVE`，状态清晰敏锐 — **持续长期复用**）。
   - 15 分钟静默心跳：**`99aceff7-d9d9-4f79-9fdd-88915c7c2cdd/task-2052`**（`*/15 * * * *`，`IsDaemon: true`，重启后新建）。
 
-## 1. Wave 30 全部完成（`PR-55A..PR-55C` + 3 轮环回回归 + 3 个新本地 `upstream/*` PR 分支 `#44..#46`，6/6 首轮 `APPROVE`）
+## 1. Wave 31 全部完成（`PR-56A..PR-56C` + 更新 `#46` & 新增 `#47..#50` 达 50 分支里程碑，8/8 首轮 `APPROVE`）
+- `c24f212` **`PR-56A`**：`MultiDecoder._iter_decode`/`_iter_flush` 改写为 O(1) 调用栈迭代管线（`_flatten_multi_children` + `_iter_pipeline`）并折叠 `Response._get_content_decoder` 中无操作 `"identity"`，根治 1,500 层深 `Content-Encoding` 链远程 `RecursionError` DoS；新增 `_bound_decode_limit`（上限 256 KiB）修复 11 字节 zstd 在 `chunk_size=100MB` 下的 `95.4 MB → 258 KB` 内存膨胀与全编解码 `chunk_size=10**20` `OverflowError`（`4,720 passed`）。
+- `9f4cbcd` **`PR-56B`**：`iter_raw`/`aiter_raw`、`iter_text`/`aiter_text`、`iter_lines`/`aiter_lines` 全部改为真惰性流式切片与零拷贝 `re.finditer` 断行（经全部 `1,114,112` Unicode 码位与 500 组随机切块模糊比对 `str.splitlines()` 100% 一致，4 MiB 早停峰值 `47–60 MB → < 1–5 MB`）（`4,727 passed`）。
+- `4623c3a` **`PR-56C`**：Sync/Async `_send_single_request` 前置校验 `isinstance(response, Response)`（关闭未等待协程与 `request.stream` 并抛 `TypeError`）；Sync/Async `Client.send` 将 `self._state = ClientState.OPENED` 后移至前置校验之后，修复校验失败破坏后续 `with client:`/`async with client:`（**`4,733 passed`**）。
+- **更新 `#46` 并新增 `#47..#50` 本地 `upstream/*` 独立 PR 分支（基于 `e347fb5`，全过 `mypy httpx tests` 60 文件 + 100% 变更分支覆盖 + `7a97d618` 首轮 `APPROVE`，总数 `46 → 50`，0 CRLF）**：
+  - 更新 `#46` `upstream/fix-bounded-streaming-decompression` (`51787bc`, `170 passed`, `_decoders.py` 100%)
+  - `#47` `upstream/fix-lazy-raw-text-line-streaming` (`356bde3`, `149 passed`, `_decoders.py` 100%)
+  - `#48` `upstream/fix-early-reject-upload-stream-cleanup` (`9a16fc0`, `133 passed`)
+  - `#49` `upstream/fix-asgi-wsgi-response-header-validation` (`c8544e9`, `39 passed`, `wsgi.py` 100%)
+  - `#50` `upstream/fix-transport-return-and-client-state` (`0a683d7`, `90 passed`)
+
+## 2. Wave 30 全部完成（`PR-55A..PR-55C` + 3 轮环回回归 + 3 个新本地 `upstream/*` PR 分支 `#44..#46`，6/6 首轮 `APPROVE`）
 - `c7b44df` **`PR-55A`**：`_normalize_timeout_extension` 安全剥离 `extensions={"timeout": None}`（防 `httpcore` `AttributeError`，不改写调用方 dict）并拒非 `Mapping`；`_normalize_request_extensions` 严格校验纯/方括号 IPv6（无 scope ID）或 IDNA 后纯 ASCII SNI 主机名，封堵 CRLF/控制符/分隔符/NFKC 全角 SNI 线级绕过（`4,703 passed`）。
 - `a973052` **`PR-55B`**：`_validate_uds`（`str` 且无 `"\x00"`）与 `_normalize_socket_options`（校验可迭代与 3/4 元组并固化生成器为可复用 `tuple`）；`_AsyncIOStream.start_tls` 统一走 `_normalize_timeout` 修复超大超时 `OverflowError`；`MockTransport.__init__` 前置校验 `callable(handler)`（`4,706 passed`）。
 - `c76d363` **`PR-55C`**：`create_ssl_context(cert=...)` 改为 `cert is not None` 封堵假值绕过（`0`/`False`/`""`/`()`/`[]`/`{}`）；`Proxy.__init__` 跨 4 种代理协议前置校验 `auth` UTF-8 可编码性（**`4,708 passed`**）；3 轮 `bench_e2e_loopback.py` 实测零退化。

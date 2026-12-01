@@ -473,14 +473,12 @@ class _AsyncIOStream(httpcore.AsyncNetworkStream):
             self._transport.resume_reading()
 
         try:
+            normalized_timeout = _normalize_timeout(timeout)
+            if normalized_timeout is not None and normalized_timeout <= 0:
+                raise TimeoutError()
             tls_kwargs: dict[str, typing.Any] = {}
-            if (
-                isinstance(timeout, (int, float))
-                and not isinstance(timeout, bool)
-                and math.isfinite(timeout)
-                and timeout > 0
-            ):
-                tls_kwargs["ssl_handshake_timeout"] = timeout
+            if normalized_timeout is not None:
+                tls_kwargs["ssl_handshake_timeout"] = normalized_timeout
             if sys.version_info >= (3, 11):
                 tls_kwargs["ssl_shutdown_timeout"] = 1.0
 
@@ -495,7 +493,7 @@ class _AsyncIOStream(httpcore.AsyncNetworkStream):
             )
             new_transport = await _await_with_timeout(
                 coro,
-                timeout,
+                normalized_timeout,
                 self._loop,
                 on_cancel_cleanup=lambda tr: (
                     _abort_transport(tr) if tr is not None else None

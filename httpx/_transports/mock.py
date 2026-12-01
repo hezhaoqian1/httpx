@@ -15,6 +15,10 @@ __all__ = ["MockTransport"]
 
 class MockTransport(AsyncBaseTransport, BaseTransport):
     def __init__(self, handler: SyncHandler | AsyncHandler) -> None:
+        if not callable(handler):
+            raise TypeError(
+                f"MockTransport handler must be callable, got {type(handler).__name__}."
+            )
         self.handler = handler
 
     def handle_request(

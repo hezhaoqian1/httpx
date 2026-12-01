@@ -144,14 +144,14 @@ def test_pr49a_asyncio_start_tls_rejects_empty_or_none_server_hostname() -> None
         assert s3d._transport.is_closing() is True
         assert s3d._protocol.is_tls is False
 
-        # 3e. Giant int timeout raising OverflowError MUST still close stream
+        # 3e. Invalid NaN timeout raising ValueError MUST still close stream
         s3e = await backend.connect_tcp("127.0.0.1", port, timeout=2.0)
         assert isinstance(s3e, _AsyncIOStream)
-        with pytest.raises(OverflowError):
+        with pytest.raises(ValueError, match="NaN"):
             await s3e.start_tls(
                 client_ctx,
                 server_hostname="evil.example",
-                timeout=10**400,
+                timeout=float("nan"),
             )
         assert s3e._protocol.closed is True
         assert s3e._transport.is_closing() is True

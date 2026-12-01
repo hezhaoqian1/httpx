@@ -776,6 +776,46 @@ def _validate_local_address(local_address: str | None) -> str | None:
     return local_address
 
 
+def _validate_uds(uds: str | None) -> str | None:
+    if uds is None:
+        return None
+    if not isinstance(uds, str):
+        raise TypeError(
+            f"Invalid type for 'uds'. Expected str, got {type(uds).__name__}."
+        )
+    if "\x00" in uds:
+        raise ValueError("Invalid 'uds': must not contain NUL bytes.")
+    return uds
+
+
+def _normalize_socket_options(
+    socket_options: typing.Iterable[SOCKET_OPTION] | None,
+) -> tuple[SOCKET_OPTION, ...] | None:
+    if socket_options is None:
+        return None
+    if isinstance(
+        socket_options, (str, bytes, bytearray, memoryview, typing.Mapping)
+    ) or not isinstance(socket_options, typing.Iterable):
+        raise TypeError(
+            "Invalid type for 'socket_options'. Expected an iterable of socket "
+            f"option tuples or None, got {type(socket_options).__name__}."
+        )
+    normalized: list[SOCKET_OPTION] = []
+    for item in socket_options:
+        if not isinstance(item, tuple):
+            raise TypeError(
+                "Invalid socket option item. Expected a tuple of length 3 or 4, "
+                f"got {type(item).__name__}."
+            )
+        if len(item) not in (3, 4):
+            raise ValueError(
+                "Invalid socket option item. Expected a tuple of length 3 or 4, "
+                f"got length {len(item)}."
+            )
+        normalized.append(item)
+    return tuple(normalized)
+
+
 class HTTPTransport(BaseTransport):
     def __init__(
         self,
@@ -795,7 +835,9 @@ class HTTPTransport(BaseTransport):
         _validate_http_versions(http1, http2)
         limits = _validate_limits(limits)
         proxy = _validate_proxy(proxy)
+        uds = _validate_uds(uds)
         local_address = _validate_local_address(local_address)
+        socket_options = _normalize_socket_options(socket_options)
 
         import httpcore
 
@@ -1078,7 +1120,9 @@ class AsyncHTTPTransport(AsyncBaseTransport):
         _validate_http_versions(http1, http2)
         limits = _validate_limits(limits)
         proxy = _validate_proxy(proxy)
+        uds = _validate_uds(uds)
         local_address = _validate_local_address(local_address)
+        socket_options = _normalize_socket_options(socket_options)
 
         import httpcore
 

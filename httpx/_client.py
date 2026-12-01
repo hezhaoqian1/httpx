@@ -49,6 +49,7 @@ from ._models import (
     _scope_cookies_for_url,
     _shield_cancellation,
     _StrictCookieJar,
+    _validate_default_encoding,
 )
 from ._status_codes import codes
 from ._transports.asgi import ASGITransport
@@ -522,7 +523,7 @@ class BaseClient:
         self.max_redirects = max_redirects
         self._event_hooks = _normalize_event_hooks(event_hooks)
         self._trust_env = trust_env
-        self._default_encoding = default_encoding
+        self._default_encoding = _validate_default_encoding(default_encoding)
         self._state = ClientState.UNOPENED
 
     @property
@@ -761,14 +762,22 @@ class BaseClient:
                 else Timeout(timeout)
             )
             extensions = {"timeout": resolved_timeout.as_dict()}
-        elif "timeout" not in extensions:
-            resolved_timeout = (
-                self.timeout
-                if timeout is USE_CLIENT_DEFAULT
-                or isinstance(timeout, UseClientDefault)
-                else Timeout(timeout)
-            )
-            extensions = {**extensions, "timeout": resolved_timeout.as_dict()}
+        else:
+            if type(extensions) is not dict and not isinstance(
+                extensions, typing.Mapping
+            ):
+                raise TypeError(
+                    "Invalid type for 'extensions'. Expected a mapping or None, "
+                    f"got {type(extensions).__name__}."
+                )
+            if "timeout" not in extensions:
+                resolved_timeout = (
+                    self.timeout
+                    if timeout is USE_CLIENT_DEFAULT
+                    or isinstance(timeout, UseClientDefault)
+                    else Timeout(timeout)
+                )
+                extensions = {**extensions, "timeout": resolved_timeout.as_dict()}
         return Request(
             method,
             url,

@@ -226,7 +226,11 @@ def _normalize_header_key(key: str | bytes, encoding: str | None = None) -> byte
     """
     Coerce str/bytes into a strictly byte-wise HTTP header key.
     """
-    return key if isinstance(key, bytes) else key.encode(encoding or "ascii")
+    if isinstance(key, bytes):
+        return key
+    if not isinstance(key, str):
+        raise TypeError(f"Header key must be str or bytes, not {type(key)}")
+    return key.encode(encoding or "ascii")
 
 
 def _normalize_header_value(value: str | bytes, encoding: str | None = None) -> bytes:
@@ -238,6 +242,22 @@ def _normalize_header_value(value: str | bytes, encoding: str | None = None) -> 
     if not isinstance(value, str):
         raise TypeError(f"Header value must be str or bytes, not {type(value)}")
     return value.encode(encoding or "ascii")
+
+
+def _unpack_header_item(item: typing.Any) -> tuple[typing.Any, typing.Any]:
+    if isinstance(item, (str, bytes, bytearray, memoryview, Mapping)) or not isinstance(
+        item, typing.Iterable
+    ):
+        raise TypeError(
+            "Invalid header item. Expected a (name, value) pair, "
+            f"got {type(item).__name__}."
+        )
+    pair = tuple(item)
+    if len(pair) != 2:
+        raise ValueError(
+            f"Invalid header item. Expected a 2-tuple, got length {len(pair)}."
+        )
+    return pair[0], pair[1]
 
 
 def _parse_content_type_charset(content_type: str) -> str | None:
@@ -468,7 +488,11 @@ class Headers(typing.MutableMapping[str, str]):
             append = header_list.append
             has_non_ascii_key = False
             all_ascii = True
-            for k, v in headers:
+            for item in headers:
+                if type(item) is tuple and len(item) == 2:
+                    k, v = item
+                else:
+                    k, v = _unpack_header_item(item)
                 if type(k) is bytes and type(v) is bytes:
                     if not k.isascii():
                         has_non_ascii_key = True
@@ -509,7 +533,18 @@ class Headers(typing.MutableMapping[str, str]):
                     has_non_ascii_key = True
                 self._list.append((bytes_key, bytes_key.lower(), bytes_value))
         else:
-            for k, v in headers:
+            if isinstance(
+                headers, (str, bytes, bytearray, memoryview)
+            ) or not isinstance(headers, typing.Iterable):
+                raise TypeError(
+                    "Invalid type for 'headers'. Expected a mapping or iterable of "
+                    f"(name, value) pairs, got {type(headers).__name__}."
+                )
+            for item in headers:
+                if type(item) is tuple and len(item) == 2:
+                    k, v = item
+                else:
+                    k, v = _unpack_header_item(item)
                 bytes_key = _normalize_header_key(k, encoding)
                 bytes_value = _normalize_header_value(v, encoding)
                 if not bytes_key.isascii():
@@ -650,6 +685,9 @@ class Headers(typing.MutableMapping[str, str]):
             except KeyError:
                 return default
 
+        if not isinstance(key, str):
+            return default
+
         ascii_compat = (
             not self._explicit_encoding or self._encoding in _ASCII_COMPATIBLE_ENCODINGS
         )
@@ -689,6 +727,8 @@ class Headers(typing.MutableMapping[str, str]):
         If `split_commas=True` is passed, then any comma separated header
         values are split into multiple return strings.
         """
+        if not isinstance(key, str):
+            return []
         if key.isascii() and (
             not self._explicit_encoding or self._encoding in _ASCII_COMPATIBLE_ENCODINGS
         ):
@@ -719,6 +759,15 @@ class Headers(typing.MutableMapping[str, str]):
         return split_values
 
     def update(self, headers: HeaderTypes | None = None) -> None:  # type: ignore[override]
+        if headers is None:
+            return
+        if isinstance(headers, (str, bytes, bytearray, memoryview)) or not isinstance(
+            headers, typing.Iterable
+        ):
+            raise TypeError(
+                "Invalid type for 'headers'. Expected a mapping or iterable of "
+                f"(name, value) pairs, got {type(headers).__name__}."
+            )
         if not headers:
             return
         if not isinstance(headers, Headers):
@@ -822,6 +871,8 @@ class Headers(typing.MutableMapping[str, str]):
         If there are multiple headers with the same key, then we concatenate
         them with commas. See: https://tools.ietf.org/html/rfc7230#section-3.2.2
         """
+        if not isinstance(key, str):
+            raise KeyError(key)
         ascii_compat = (
             not self._explicit_encoding or self._encoding in _ASCII_COMPATIBLE_ENCODINGS
         )
@@ -860,6 +911,10 @@ class Headers(typing.MutableMapping[str, str]):
         Set the header `key` to `value`, removing any duplicate entries.
         Retains insertion order.
         """
+        if not isinstance(key, str):
+            raise TypeError(f"Header key must be str, not {type(key).__name__}")
+        if not isinstance(value, str):
+            raise TypeError(f"Header value must be str, not {type(value).__name__}")
         if not self._explicit_encoding:
             try:
                 set_key = key.encode("ascii")
@@ -921,6 +976,8 @@ class Headers(typing.MutableMapping[str, str]):
         """
         Remove the header `key`.
         """
+        if not isinstance(key, str):
+            raise KeyError(key)
         if key.isascii() and (
             not self._explicit_encoding or self._encoding in _ASCII_COMPATIBLE_ENCODINGS
         ):
@@ -970,7 +1027,7 @@ class Headers(typing.MutableMapping[str, str]):
         return len(self._list)
 
     def __eq__(self, other: typing.Any) -> bool:
-        if other is None or isinstance(other, (str, bytes)):
+        if other is None or isinstance(other, (str, bytes, bytearray, memoryview)):
             return False
         self_encoding = self.encoding
         if isinstance(other, Headers):

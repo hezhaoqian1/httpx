@@ -95,7 +95,7 @@ def test_pr45c_sync_post_pool_failure_closes_response_and_request_streams() -> N
     req_stream_1 = _TrackedSyncRequestStream()
     transport_1 = httpx.HTTPTransport(trust_env=False)
     transport_1._pool = typing.cast(httpcore.ConnectionPool, _StaticSyncPool(hc_resp_1))
-    with pytest.raises(AttributeError):
+    with pytest.raises(TypeError):
         transport_1.handle_request(
             httpx.Request(
                 "POST",
@@ -115,7 +115,7 @@ def test_pr45c_sync_post_pool_failure_closes_response_and_request_streams() -> N
     transport_2._pool = typing.cast(
         httpcore.ConnectionPool, _StaticSyncPool(raw_resp_2)
     )
-    with pytest.raises(AttributeError):
+    with pytest.raises(TypeError):
         transport_2.handle_request(
             httpx.Request(
                 "POST",
@@ -152,7 +152,7 @@ def test_pr45c_sync_post_pool_failure_closes_response_and_request_streams() -> N
     req_stream_4 = _TrackedSyncRequestStream()
     transport_4 = httpx.HTTPTransport(trust_env=False)
     transport_4._pool = typing.cast(httpcore.ConnectionPool, _StaticSyncPool(hc_resp_4))
-    with pytest.raises(AttributeError):
+    with pytest.raises(TypeError):
         transport_4.handle_request(
             httpx.Request(
                 "POST",
@@ -178,7 +178,7 @@ async def test_pr45c_async_post_pool_failure_closes_response_and_request_streams
     transport_1._pool = typing.cast(
         httpcore.AsyncConnectionPool, _StaticAsyncPool(hc_resp_1)
     )
-    with pytest.raises(AttributeError):
+    with pytest.raises(TypeError):
         await transport_1.handle_async_request(
             httpx.Request(
                 "POST",
@@ -198,7 +198,7 @@ async def test_pr45c_async_post_pool_failure_closes_response_and_request_streams
     transport_2._pool = typing.cast(
         httpcore.AsyncConnectionPool, _StaticAsyncPool(raw_resp_2)
     )
-    with pytest.raises(AttributeError):
+    with pytest.raises(TypeError):
         await transport_2.handle_async_request(
             httpx.Request(
                 "POST",
@@ -237,7 +237,7 @@ async def test_pr45c_async_post_pool_failure_closes_response_and_request_streams
     transport_4._pool = typing.cast(
         httpcore.AsyncConnectionPool, _StaticAsyncPool(hc_resp_4)
     )
-    with pytest.raises(AttributeError):
+    with pytest.raises(TypeError):
         await transport_4.handle_async_request(
             httpx.Request(
                 "POST",

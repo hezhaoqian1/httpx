@@ -274,14 +274,14 @@ def test_pr33f_headers_setitem_encoding_duplicates_and_errors() -> None:
     with pytest.raises(UnicodeEncodeError):
         h_exp["X-Bad"] = "\u2603"
 
-    # (f) str subclasses work cleanly; non-str raises AttributeError (not misrouted)
+    # (f) str subclasses work cleanly; non-str raises TypeError (PR-53A)
     h_sub = httpx.Headers({"X-A": "1"})
     h_sub[_StrSub("X-A")] = _StrSub("2")
     h_sub[_StrSub("X-\u00dc")] = _StrSub("caf\u00e9")
     assert h_sub["x-a"] == "2"
     assert h_sub["x-\u00fc"] == "caf\u00e9"
 
-    with pytest.raises(AttributeError):
+    with pytest.raises(TypeError):
         h_sub[typing.cast(typing.Any, 123)] = "v"
-    with pytest.raises(AttributeError):
+    with pytest.raises(TypeError):
         h_sub["X-A"] = typing.cast(typing.Any, 123)

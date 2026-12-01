@@ -1,18 +1,27 @@
-# 会话交接与最新状态（2026-12-02 04:46 +08:00）
+# 会话交接与最新状态（2026-12-02 06:18 +08:00）
 
 ## 0. 仓库与铁律
-- **工作区 / 分支**：`D:\oss-labs\httpx`，分支 `ai-lab/httpx-hardening`（基于 `encode/httpx@e347fb5`，HTTPX `0.29.0`；含 Wave 24–29 本地共领先上游 **254 commits**，全量离线回归 **`4,699 passed, 1 skipped, 0 failed`**，本地可推送 `upstream/*` 独立 PR 分支共 **43 个**）。
+- **工作区 / 分支**：`D:\oss-labs\httpx`，分支 `ai-lab/httpx-hardening`（基于 `encode/httpx@e347fb5`，HTTPX `0.29.0`；含 Wave 24–30 本地共领先上游 **258 commits**，全量离线回归 **`4,708 passed, 1 skipped, 0 failed`**，本地可推送 `upstream/*` 独立 PR 分支共 **46 个**）。
 - **硬约束**：
-  1. **只做本地提交，严禁 `git push`**（用户 GitHub 登录未恢复，且永不推 `origin`）。
+  1. **只做本地提交，严禁 `git push`**（用户再次明确确认：`ai-lab/httpx-hardening` 与全部 `upstream/*` 均仅本地提交，暂不推送）。
   2. **严禁修改 `httpcore` 或 `venv/`**（上游 `httpcore` 问题统一写入 `HOURLY_BRIEF.md` Section 6F）。
   3. **子代理模型与长期复用（2026-12-02 更新）**：派子代理一律使用 `Model: "inherit"`；遵循最新 `D:\oss-labs\SUBAGENT_POLICY.md`，**严禁按运行时间或里程碑更换子代理**，同角色多轮长期复用攒深度上下文，仅在「上下文明显吃紧/忘事」「连续两轮零产出卡死」「彻底换赛道」三种情况下才先写交接再换。
   4. **单提交门禁**：RED 先行复现 → 修复（Sync/Async 1:1 对等）→ `ruff format --check` + `ruff check` + `mypy --strict httpx <new_test>`（`httpx/` 保持 `5 typed / 0 bare # type: ignore`，`_models.py`/`_auth.py` 0 裸 `assert`）→ 修改行与新增 lab 测试 **100% 语句+分支覆盖** → 独立只读 `research` 子代理 `VERDICT: APPROVE` → 全量离线单进程 `pytest` → 清理 `test`/`.coverage` → 本地提交。
 - **当前常驻子代理与心跳**：
   - 上一任常驻只读评审员（`research`，`Model: inherit`）：`45056b4a-bea2-4de5-ade5-46889c05561b` — 已完成交接并退休（2026-12-01 23:20）。
-  - 当前常驻只读评审员（`research`，`Model: inherit`）：**`7a97d618-2c5f-436b-a615-0dab6bdcc853`**（已审过 `PR-50C`、Wave 26–29 审计与 `PR-51A..PR-54C`、及 `upstream/*` `#34..#43` 全部 `VERDICT: APPROVE` — **持续长期复用**）。
-  - 15 分钟静默心跳：**`99aceff7-d9d9-4f79-9fdd-88915c7c2cdd/task-1362`**（`*/15 * * * *`，`IsDaemon: true`，重启后新建）。
+  - 当前常驻只读评审员（`research`，`Model: inherit`）：**`7a97d618-2c5f-436b-a615-0dab6bdcc853`**（已审过 `PR-50C`、Wave 26–30 审计与 `PR-51A..PR-55C`、及 `upstream/*` `#34..#46` 全部 `VERDICT: APPROVE`，状态依然清晰敏锐 — **持续长期复用**）。
+  - 15 分钟静默心跳：**`99aceff7-d9d9-4f79-9fdd-88915c7c2cdd/task-2052`**（`*/15 * * * *`，`IsDaemon: true`，重启后新建）。
 
-## 1. Wave 29 全部完成（`PR-54A..PR-54C` + 4 个新本地 `upstream/*` PR 分支 `#40..#43`，7/7 首轮 `APPROVE`）
+## 1. Wave 30 全部完成（`PR-55A..PR-55C` + 3 轮环回回归 + 3 个新本地 `upstream/*` PR 分支 `#44..#46`，6/6 首轮 `APPROVE`）
+- `c7b44df` **`PR-55A`**：`_normalize_timeout_extension` 安全剥离 `extensions={"timeout": None}`（防 `httpcore` `AttributeError`，不改写调用方 dict）并拒非 `Mapping`；`_normalize_request_extensions` 严格校验纯/方括号 IPv6（无 scope ID）或 IDNA 后纯 ASCII SNI 主机名，封堵 CRLF/控制符/分隔符/NFKC 全角 SNI 线级绕过（`4,703 passed`）。
+- `a973052` **`PR-55B`**：`_validate_uds`（`str` 且无 `"\x00"`）与 `_normalize_socket_options`（校验可迭代与 3/4 元组并固化生成器为可复用 `tuple`）；`_AsyncIOStream.start_tls` 统一走 `_normalize_timeout` 修复超大超时 `OverflowError`；`MockTransport.__init__` 前置校验 `callable(handler)`（`4,706 passed`）。
+- `c76d363` **`PR-55C`**：`create_ssl_context(cert=...)` 改为 `cert is not None` 封堵假值绕过（`0`/`False`/`""`/`()`/`[]`/`{}`）；`Proxy.__init__` 跨 4 种代理协议前置校验 `auth` UTF-8 可编码性（**`4,708 passed`**）；3 轮 `bench_e2e_loopback.py` 实测零退化。
+- **新增 3 个本地 `upstream/*` 独立 PR 分支（基于 `e347fb5`，全过 `mypy httpx tests` 60 文件 + 100% 变更分支覆盖 + `7a97d618` 首轮 `APPROVE`，总数 `43 → 46`，切回后确认 `benchmarks/lab/patches/*.patch` 0 CRLF）**：
+  - `#44` `upstream/fix-transport-socket-options-timeout-and-mock` (`61f02d2`, `100 passed`)
+  - `#45` `upstream/fix-bounded-redirect-drain-and-303` (`1fb9b51`, `121 passed, 1 skipped`)
+  - `#46` `upstream/fix-bounded-streaming-decompression` (`6e90066`, `168 passed`, `httpx/_decoders.py` 100%)
+
+## 2. Wave 29 全部完成（`PR-54A..PR-54C` + 4 个新本地 `upstream/*` PR 分支 `#40..#43`，7/7 首轮 `APPROVE`）
 - `6ae057f` **`PR-54A`**：`_to_credential_bytes` 封堵 `BasicAuth(memoryview(b"a:b"), ...)` RFC 7617 `:` 绕过并统一校验 `BasicAuth`/`NetRCAuth`/`DigestAuth` 凭据类型为 `(str, bytes)`，`FunctionAuth.__init__` 前置校验 `callable(func)`（`4,692 passed`）。
 - `edee117` **`PR-54B`**：`Request.__init__` 与 `BaseClient._merge_cookies` 拒绝假值非法 `cookies` 容器；`Client.send()` / `AsyncClient.send()` 前置 `isinstance(request, Request)` 防清理二次 `AttributeError`（`4,696 passed`）。
 - `5050cd1` **`PR-54C`**：校验 `Request`/`Response` 与 `BaseClient` 的 `extensions`、`history`、`method`、`status_code`（拒 `bool` 保留 `codes`/`HTTPStatus`）、`default_encoding` 与 `Response.encoding.setter`（**`4,699 passed`**）。

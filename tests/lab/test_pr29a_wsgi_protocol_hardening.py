@@ -450,7 +450,7 @@ def test_pr29a_malformed_status_and_headers_and_base_exception() -> None:
     # (d) response_headers=None & malformed response_headers
     bad_headers_cases: tuple[tuple[typing.Any, type[Exception]], ...] = (
         (None, RuntimeError),
-        ([(b"X-Byte", b"1")], AttributeError),
+        ([(b"X-Byte", b"1")], RuntimeError),
         ([("X-Uni", "\u2713")], UnicodeEncodeError),
     )
     for bad_hdrs, expected_exc in bad_headers_cases:

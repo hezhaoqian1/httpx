@@ -3,6 +3,7 @@ from __future__ import annotations
 import collections
 import io
 import itertools
+import re
 import sys
 import typing
 import urllib.parse
@@ -18,6 +19,9 @@ if typing.TYPE_CHECKING:
 
 
 __all__ = ["WSGITransport"]
+
+_HEADER_NAME_TOKEN_MATCH = re.compile(rb"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+\Z").match
+_HEADER_VALUE_FORBIDDEN_SEARCH = re.compile(rb"[\r\n\x00]").search
 
 
 def _skip_leading_empty_chunks(
@@ -88,16 +92,16 @@ def _parse_wsgi_response_headers(
                     "WSGI application passed invalid header item in 'response_headers'."
                 )
             key, value = pair
+        if not isinstance(key, str) or not isinstance(value, str):
+            raise RuntimeError(
+                "WSGI application passed non-str header name or value in"
+                " 'response_headers'."
+            )
         encoded_key = key.encode("latin-1")
         encoded_value = value.encode("latin-1")
         if (
-            not encoded_key
-            or b"\r" in encoded_key
-            or b"\n" in encoded_key
-            or b"\x00" in encoded_key
-            or b"\r" in encoded_value
-            or b"\n" in encoded_value
-            or b"\x00" in encoded_value
+            _HEADER_NAME_TOKEN_MATCH(encoded_key) is None
+            or _HEADER_VALUE_FORBIDDEN_SEARCH(encoded_value) is not None
         ):
             raise RuntimeError(
                 "WSGI application passed invalid header name or value in"

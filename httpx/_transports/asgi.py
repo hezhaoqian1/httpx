@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import collections.abc
 import functools
+import re
 import typing
 
 from .._content import (
@@ -34,6 +35,9 @@ _ASGIApp = typing.Callable[
 ]
 
 __all__ = ["ASGITransport"]
+
+_HEADER_NAME_TOKEN_MATCH = re.compile(rb"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+\Z").match
+_HEADER_VALUE_FORBIDDEN_SEARCH = re.compile(rb"[\r\n\x00]").search
 
 
 def is_running_trio() -> bool:
@@ -153,12 +157,24 @@ class ASGITransport(AsyncBaseTransport):
         async def send(message: typing.MutableMapping[str, typing.Any]) -> None:
             nonlocal status_code, response_headers, response_started
 
-            if message["type"] == "http.response.start":
+            if not isinstance(message, collections.abc.Mapping):
+                raise RuntimeError("ASGI application sent non-mapping message.")
+            msg_type = message.get("type")
+            if not isinstance(msg_type, str):
+                raise RuntimeError(
+                    "ASGI application sent message with missing or non-str 'type'."
+                )
+
+            if msg_type == "http.response.start":
                 if response_started:
                     raise RuntimeError(
                         "ASGI application sent duplicate 'http.response.start' message."
                     )
 
+                if "status" not in message:
+                    raise RuntimeError(
+                        "ASGI 'http.response.start' message is missing 'status'."
+                    )
                 raw_status = message["status"]
                 if not isinstance(raw_status, int) or isinstance(raw_status, bool):
                     raise RuntimeError(
@@ -172,18 +188,40 @@ class ASGITransport(AsyncBaseTransport):
                 raw_headers = message.get("headers", [])
                 if raw_headers is None:
                     raw_headers = []
-                if isinstance(raw_headers, (str, bytes, bytearray, memoryview)):
+                if not isinstance(raw_headers, collections.abc.Iterable) or isinstance(
+                    raw_headers,
+                    (str, bytes, bytearray, memoryview, collections.abc.Mapping),
+                ):
                     raise TypeError(
                         "ASGI 'http.response.start' message 'headers' must be an"
                         " iterable of (name, value) pairs."
                     )
-                validated_headers = Headers(raw_headers)
+                header_items = list(raw_headers)
+                for item in header_items:
+                    if isinstance(
+                        item,
+                        (str, bytes, bytearray, memoryview, collections.abc.Mapping),
+                    ):
+                        raise TypeError(
+                            "ASGI 'http.response.start' message 'headers' must be an"
+                            " iterable of (name, value) pairs."
+                        )
+                validated_headers = Headers(header_items)
+                for raw_key, raw_val in validated_headers.raw:
+                    if (
+                        _HEADER_NAME_TOKEN_MATCH(raw_key) is None
+                        or _HEADER_VALUE_FORBIDDEN_SEARCH(raw_val) is not None
+                    ):
+                        raise RuntimeError(
+                            "ASGI application sent invalid header name or value in"
+                            " 'http.response.start'."
+                        )
 
                 status_code = raw_status
                 response_headers = validated_headers
                 response_started = True
 
-            elif message["type"] == "http.response.body":
+            elif msg_type == "http.response.body":
                 if not response_started:
                     raise RuntimeError(
                         "ASGI application sent 'http.response.body' before"

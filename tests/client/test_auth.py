@@ -770,3 +770,182 @@ def test_sync_auth() -> None:
 
     assert response.status_code == 200
     assert response.json() == {"auth": "sync-auth"}
+
+
+@pytest.mark.anyio
+async def test_mismatched_auth_mode_fails_closed() -> None:
+    class AsyncOnlyAuth(httpx.Auth):
+        async def async_auth_flow(
+            self, request: httpx.Request
+        ) -> typing.AsyncGenerator[httpx.Request, httpx.Response]:
+            request.headers["Authorization"] = "Bearer async"
+            yield request
+
+    class SyncOnlyAuth(httpx.Auth):
+        def sync_auth_flow(
+            self, request: httpx.Request
+        ) -> typing.Generator[httpx.Request, httpx.Response, None]:
+            request.headers["Authorization"] = "Bearer sync"
+            yield request
+
+    dispatched = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal dispatched
+        dispatched += 1
+        return httpx.Response(200)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(RuntimeError, match="async-only Auth"):
+            client.get("https://example.org/", auth=AsyncOnlyAuth())
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler)
+    ) as async_client:
+        with pytest.raises(RuntimeError, match="sync-only Auth"):
+            await async_client.get("https://example.org/", auth=SyncOnlyAuth())
+
+    # Instance-level overrides also fail closed
+    async_override = httpx.Auth()
+
+    async def _inst_async(
+        request: httpx.Request,
+    ) -> typing.AsyncGenerator[httpx.Request, httpx.Response]:
+        yield request  # pragma: no cover
+
+    async_override.async_auth_flow = _inst_async  # type: ignore[method-assign]
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(RuntimeError, match="async-only Auth"):
+            client.get("https://example.org/", auth=async_override)
+
+    sync_override = httpx.Auth()
+
+    def _inst_sync(
+        request: httpx.Request,
+    ) -> typing.Generator[httpx.Request, httpx.Response, None]:
+        yield request  # pragma: no cover
+
+    sync_override.sync_auth_flow = _inst_sync  # type: ignore[method-assign]
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler)
+    ) as async_client:
+        with pytest.raises(RuntimeError, match="sync-only Auth"):
+            await async_client.get("https://example.org/", auth=sync_override)
+
+    assert dispatched == 0
+
+
+@pytest.mark.anyio
+async def test_invalid_and_empty_auth_flows() -> None:
+    class CoroutineAuthFlow(httpx.Auth):
+        async def auth_flow(self, request: httpx.Request) -> typing.Any:  # type: ignore[override]
+            return request  # pragma: no cover
+
+    class NonGenAuthFlow(httpx.Auth):
+        def auth_flow(self, request: httpx.Request) -> typing.Any:
+            return None
+
+    class CoroutineAsyncAuthFlow(httpx.Auth):
+        async def async_auth_flow(self, request: httpx.Request) -> typing.Any:  # type: ignore[override]
+            return request  # pragma: no cover
+
+    class NonGenAsyncAuthFlow(httpx.Auth):
+        def async_auth_flow(self, request: httpx.Request) -> typing.Any:
+            return None
+
+    class EmptyAuthFlow(httpx.Auth):
+        def auth_flow(
+            self, request: httpx.Request
+        ) -> typing.Generator[httpx.Request, httpx.Response, None]:
+            if False:  # pragma: no cover
+                yield request
+
+    class EmptySyncAuthFlow(httpx.Auth):
+        def sync_auth_flow(
+            self, request: httpx.Request
+        ) -> typing.Generator[httpx.Request, httpx.Response, None]:
+            if False:  # pragma: no cover
+                yield request
+
+    class EmptyAsyncAuthFlow(httpx.Auth):
+        async def async_auth_flow(
+            self, request: httpx.Request
+        ) -> typing.AsyncGenerator[httpx.Request, httpx.Response]:
+            if False:  # pragma: no cover
+                yield request
+
+    class NoCloseSyncFlow:
+        def __init__(self, request: httpx.Request) -> None:
+            self._request = request
+            self._done = False
+
+        def __next__(self) -> httpx.Request:
+            if self._done:  # pragma: no cover
+                raise StopIteration
+            self._done = True
+            return self._request
+
+        def send(self, _response: httpx.Response) -> httpx.Request:
+            raise StopIteration
+
+    class NoCloseAsyncFlow:
+        def __init__(self, request: httpx.Request) -> None:
+            self._request = request
+            self._done = False
+
+        async def __anext__(self) -> httpx.Request:
+            if self._done:  # pragma: no cover
+                raise StopAsyncIteration
+            self._done = True
+            return self._request
+
+        async def asend(self, _response: httpx.Response) -> httpx.Request:
+            raise StopAsyncIteration
+
+    class NoCloseAuth(httpx.Auth):
+        def auth_flow(self, request: httpx.Request) -> typing.Any:
+            return NoCloseSyncFlow(request)
+
+    class DirectNoCloseSyncAuth(httpx.Auth):
+        def sync_auth_flow(self, request: httpx.Request) -> typing.Any:
+            return NoCloseSyncFlow(request)
+
+    class DirectNoCloseAsyncAuth(httpx.Auth):
+        def async_auth_flow(self, request: httpx.Request) -> typing.Any:
+            return NoCloseAsyncFlow(request)
+
+    app = App()
+    with httpx.Client(transport=httpx.MockTransport(app)) as client:
+        with pytest.raises(TypeError, match="not a coroutine"):
+            client.get("https://example.org/", auth=CoroutineAuthFlow())
+        with pytest.raises(TypeError, match="must return a generator"):
+            client.get("https://example.org/", auth=NonGenAuthFlow())
+        with pytest.raises(RuntimeError, match="yield at least one Request"):
+            client.get("https://example.org/", auth=EmptyAuthFlow())
+        with pytest.raises(RuntimeError, match="yield at least one Request"):
+            client.get("https://example.org/", auth=EmptySyncAuthFlow())
+        assert client.get("https://example.org/", auth=NoCloseAuth()).status_code == 200
+        assert (
+            client.get("https://example.org/", auth=DirectNoCloseSyncAuth()).status_code
+            == 200
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(app)) as async_client:
+        with pytest.raises(TypeError, match="not a coroutine"):
+            await async_client.get(
+                "https://example.org/", auth=CoroutineAsyncAuthFlow()
+            )
+        with pytest.raises(TypeError, match="must return an async generator"):
+            await async_client.get("https://example.org/", auth=NonGenAsyncAuthFlow())
+        with pytest.raises(RuntimeError, match="yield at least one Request"):
+            await async_client.get("https://example.org/", auth=EmptyAuthFlow())
+        with pytest.raises(RuntimeError, match="yield at least one Request"):
+            await async_client.get("https://example.org/", auth=EmptyAsyncAuthFlow())
+        assert (
+            await async_client.get("https://example.org/", auth=NoCloseAuth())
+        ).status_code == 200
+        assert (
+            await async_client.get(
+                "https://example.org/", auth=DirectNoCloseAsyncAuth()
+            )
+        ).status_code == 200

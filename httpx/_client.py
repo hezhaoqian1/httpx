@@ -10,7 +10,13 @@ from contextlib import asynccontextmanager, contextmanager
 from types import TracebackType
 
 from .__version__ import __version__
-from ._auth import Auth, BasicAuth, FunctionAuth
+from ._auth import (
+    Auth,
+    BasicAuth,
+    FunctionAuth,
+    _validate_async_auth_flow,
+    _validate_sync_auth_flow,
+)
 from ._config import (
     DEFAULT_LIMITS,
     DEFAULT_MAX_REDIRECTS,
@@ -934,9 +940,16 @@ class Client(BaseClient):
         follow_redirects: bool,
         history: list[Response],
     ) -> Response:
-        auth_flow = auth.sync_auth_flow(request)
+        auth_flow = _validate_sync_auth_flow(
+            auth.sync_auth_flow(request), "sync_auth_flow"
+        )
         try:
-            request = next(auth_flow)
+            try:
+                request = next(auth_flow)
+            except StopIteration:
+                raise RuntimeError(
+                    "Auth flow must yield at least one Request."
+                ) from None
 
             while True:
                 response = self._send_handling_redirects(
@@ -959,7 +972,9 @@ class Client(BaseClient):
                     response.close()
                     raise exc
         finally:
-            auth_flow.close()
+            close = getattr(auth_flow, "close", None)
+            if callable(close):
+                close()
 
     def _send_handling_redirects(
         self,
@@ -1649,9 +1664,14 @@ class AsyncClient(BaseClient):
         follow_redirects: bool,
         history: list[Response],
     ) -> Response:
-        auth_flow = auth.async_auth_flow(request)
+        auth_flow = _validate_async_auth_flow(auth.async_auth_flow(request))
         try:
-            request = await auth_flow.__anext__()
+            try:
+                request = await auth_flow.__anext__()
+            except StopAsyncIteration:
+                raise RuntimeError(
+                    "Auth flow must yield at least one Request."
+                ) from None
 
             while True:
                 response = await self._send_handling_redirects(
@@ -1674,7 +1694,9 @@ class AsyncClient(BaseClient):
                     await response.aclose()
                     raise exc
         finally:
-            await auth_flow.aclose()
+            aclose = getattr(auth_flow, "aclose", None)
+            if callable(aclose):
+                await aclose()
 
     async def _send_handling_redirects(
         self,

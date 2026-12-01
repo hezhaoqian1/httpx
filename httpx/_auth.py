@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import os
 import re
 import time
@@ -17,6 +18,55 @@ if typing.TYPE_CHECKING:  # pragma: no cover
 
 
 __all__ = ["Auth", "BasicAuth", "DigestAuth", "FunctionAuth", "NetRCAuth"]
+
+
+def _validate_sync_auth_flow(
+    flow: object, method_name: str
+) -> typing.Generator[Request, Response, None]:
+    if inspect.iscoroutine(flow):
+        flow.close()
+        raise TypeError(
+            f"Auth.{method_name}() must return a generator, not a coroutine."
+        )
+    if not callable(getattr(flow, "__next__", None)) or not callable(
+        getattr(flow, "send", None)
+    ):
+        raise TypeError(
+            f"Auth.{method_name}() must return a generator, got {type(flow).__name__}."
+        )
+    return typing.cast(typing.Generator[Request, Response, None], flow)
+
+
+def _validate_async_auth_flow(
+    flow: object,
+) -> typing.AsyncGenerator[Request, Response]:
+    if inspect.iscoroutine(flow):
+        flow.close()
+        raise TypeError(
+            "Auth.async_auth_flow() must return an async generator, not a coroutine."
+        )
+    if not callable(getattr(flow, "__anext__", None)) or not callable(
+        getattr(flow, "asend", None)
+    ):
+        raise TypeError(
+            "Auth.async_auth_flow() must return an async generator, "
+            f"got {type(flow).__name__}."
+        )
+    return typing.cast(typing.AsyncGenerator[Request, Response], flow)
+
+
+def _is_async_only_auth(auth: Auth) -> bool:
+    return (
+        getattr(auth.auth_flow, "__func__", None) is Auth.auth_flow
+        and getattr(auth.async_auth_flow, "__func__", None) is not Auth.async_auth_flow
+    )
+
+
+def _is_sync_only_auth(auth: Auth) -> bool:
+    return (
+        getattr(auth.auth_flow, "__func__", None) is Auth.auth_flow
+        and getattr(auth.sync_auth_flow, "__func__", None) is not Auth.sync_auth_flow
+    )
 
 
 class Auth:
@@ -68,21 +118,36 @@ class Auth:
         By default, this defers to `.auth_flow()`. You should override this method
         when the authentication scheme does I/O and/or uses concurrency primitives.
         """
+        if _is_async_only_auth(self):
+            raise RuntimeError(
+                "Cannot use an async-only Auth class with a sync Client."
+            )
+
         if self.requires_request_body:
             request.read()
 
-        flow = self.auth_flow(request)
-        request = next(flow)
-
-        while True:
-            response = yield request
-            if self.requires_response_body:
-                response.read()
-
+        flow = _validate_sync_auth_flow(self.auth_flow(request), "auth_flow")
+        try:
             try:
-                request = flow.send(response)
+                request = next(flow)
             except StopIteration:
-                break
+                raise RuntimeError(
+                    "Auth flow must yield at least one Request."
+                ) from None
+
+            while True:
+                response = yield request
+                if self.requires_response_body:
+                    response.read()
+
+                try:
+                    request = flow.send(response)
+                except StopIteration:
+                    break
+        finally:
+            close = getattr(flow, "close", None)
+            if callable(close):
+                close()
 
     async def async_auth_flow(
         self, request: Request
@@ -93,21 +158,34 @@ class Auth:
         By default, this defers to `.auth_flow()`. You should override this method
         when the authentication scheme does I/O and/or uses concurrency primitives.
         """
+        if _is_sync_only_auth(self):
+            raise RuntimeError("Cannot use a sync-only Auth class with an AsyncClient.")
+
         if self.requires_request_body:
             await request.aread()
 
-        flow = self.auth_flow(request)
-        request = next(flow)
-
-        while True:
-            response = yield request
-            if self.requires_response_body:
-                await response.aread()
-
+        flow = _validate_sync_auth_flow(self.auth_flow(request), "auth_flow")
+        try:
             try:
-                request = flow.send(response)
+                request = next(flow)
             except StopIteration:
-                break
+                raise RuntimeError(
+                    "Auth flow must yield at least one Request."
+                ) from None
+
+            while True:
+                response = yield request
+                if self.requires_response_body:
+                    await response.aread()
+
+                try:
+                    request = flow.send(response)
+                except StopIteration:
+                    break
+        finally:
+            close = getattr(flow, "close", None)
+            if callable(close):
+                close()
 
 
 class FunctionAuth(Auth):

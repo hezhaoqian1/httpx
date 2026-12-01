@@ -37,6 +37,8 @@ from ._models import (
     Request,
     Response,
     _cookie_jar_is_empty,
+    _filter_domainless_cookies,
+    _scope_cookies_for_url,
     _shield_cancellation,
     _StrictCookieJar,
 )
@@ -406,6 +408,15 @@ def _strip_body_headers(headers: Headers) -> None:
     headers.pop("Expect", None)
 
 
+def _build_client_cookies(cookies: CookieTypes | None, base_url: URL) -> Cookies:
+    if cookies is not None and base_url.host:
+        scoped = _scope_cookies_for_url(cookies, base_url)
+        if isinstance(scoped, Cookies) and scoped is not cookies:
+            return scoped
+        return Cookies(scoped)
+    return Cookies(cookies)
+
+
 class BaseClient:
     def __init__(
         self,
@@ -429,7 +440,7 @@ class BaseClient:
         self._auth = self._build_auth(auth)
         self._params = QueryParams(params)
         self.headers = Headers(headers)
-        self._cookies = Cookies(cookies)
+        self._cookies = _build_client_cookies(cookies, self._base_url)
         self._timeout = Timeout(timeout)
         self.follow_redirects = follow_redirects
         self.max_redirects = max_redirects
@@ -575,7 +586,7 @@ class BaseClient:
 
     @cookies.setter
     def cookies(self, cookies: CookieTypes) -> None:
-        self._cookies = Cookies(cookies)
+        self._cookies = _build_client_cookies(cookies, self._base_url)
 
     @property
     def params(self) -> QueryParams:
@@ -864,14 +875,20 @@ class BaseClient:
             # when the original request was already GET.
             _strip_body_headers(headers)
             stream = None
-        cookies = self.cookies if self.cookies else None
+        suppress_domainless = request._suppress_domainless_cookies or (
+            not _same_origin(url, request.url)
+            and not _is_https_redirect(request.url, url)
+        )
+        cookies: Cookies | None = self.cookies if self.cookies else None
+        if cookies is not None and suppress_domainless:
+            cookies = _filter_domainless_cookies(cookies)
         extensions = dict(request.extensions)
         extensions.pop("target", None)
         if not _same_origin(url, request.url) and not _is_https_redirect(
             request.url, url
         ):
             extensions.pop("sni_hostname", None)
-        return Request(
+        redirect_request = Request(
             method=method,
             url=url,
             headers=headers,
@@ -879,6 +896,9 @@ class BaseClient:
             stream=stream,
             extensions=extensions,
         )
+        if suppress_domainless:
+            redirect_request._suppress_domainless_cookies = True
+        return redirect_request
 
     def _redirect_method(self, request: Request, response: Response) -> str:
         """

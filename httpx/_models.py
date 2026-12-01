@@ -1009,6 +1009,7 @@ class Headers(typing.MutableMapping[str, str]):
 
 class Request:
     _cookie_header_snapshot: tuple[str, tuple[Cookie, ...]] | None = None
+    _suppress_domainless_cookies: bool = False
 
     def __init__(
         self,
@@ -3146,8 +3147,12 @@ def _scope_cookies_for_url(
             or type(policy) is DefaultCookiePolicy
             or isinstance(policy, _StrictCookiePolicy)
         )
-        if policy is None or type(policy) is DefaultCookiePolicy:
+        if policy is None:
             scoped = Cookies()
+        elif type(policy) is DefaultCookiePolicy:
+            strict_policy = _StrictCookiePolicy()
+            strict_policy.__dict__.update(policy.__dict__)
+            scoped = Cookies(_StrictCookieJar(policy=strict_policy))
         else:
             jar_cls = _StrictCookieJar if use_strict_policy else CookieJar
             scoped = Cookies(jar_cls(policy=policy))
@@ -3213,6 +3218,28 @@ def _scope_cookies_for_url(
             )
         )
     return scoped
+
+
+def _filter_domainless_cookies(cookies: Cookies) -> Cookies | None:
+    source_jar = cookies.jar
+    with _cookie_jar_lock(source_jar):
+        source_cookies = list(source_jar)
+    if not any(cookie.domain == "" for cookie in source_cookies):
+        return cookies
+    scoped_cookies = [cookie for cookie in source_cookies if cookie.domain != ""]
+    if not scoped_cookies:
+        return None
+    policy = getattr(source_jar, "_policy", None)
+    effective_policy = policy if policy is not None else _StrictCookiePolicy()
+    jar_cls = (
+        _StrictCookieJar
+        if isinstance(effective_policy, _StrictCookiePolicy)
+        else CookieJar
+    )
+    filtered = Cookies(jar_cls(policy=effective_policy))
+    for cookie in scoped_cookies:
+        filtered.jar.set_cookie(cookie)
+    return filtered
 
 
 class Cookies(typing.MutableMapping[str, str]):

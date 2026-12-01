@@ -31,6 +31,7 @@ from ._decoders import (
     TextDecoder,
     _bound_decode_limit,
     _is_streaming_decoder,
+    _iter_splitlines,
     _validate_chunk_size,
 )
 from ._exceptions import (
@@ -2248,17 +2249,14 @@ class Response:
                 else:
                     for byte_content in byte_stream:
                         text_content = decoder.decode(byte_content)
-                        for chunk in chunker.decode(text_content):
-                            yield chunk
+                        yield from chunker._iter_decode(text_content)
             text_content = decoder.flush()
             if chunker is None:
                 if text_content:
                     yield text_content  # pragma: no cover
             else:
-                for chunk in chunker.decode(text_content):
-                    yield chunk  # pragma: no cover
-                for chunk in chunker.flush():
-                    yield chunk
+                yield from chunker._iter_decode(text_content)
+                yield from chunker.flush()
 
     def _decode_buffered_text(self) -> str:
         if hasattr(self, "_text"):
@@ -2287,18 +2285,15 @@ class Response:
             with request_context(request=self._request):
                 text = self._decode_buffered_text()
                 if text:
-                    for line in text.splitlines():
-                        yield line
+                    yield from _iter_splitlines(text)
             return
 
         decoder = LineDecoder()
         with request_context(request=self._request):
             with _closing_iter(self.iter_text()) as text_stream:
                 for text in text_stream:
-                    for line in decoder.decode(text):
-                        yield line
-            for line in decoder.flush():
-                yield line
+                    yield from decoder._iter_decode(text)
+            yield from decoder.flush()
 
     def iter_raw(self, chunk_size: int | None = None) -> typing.Iterator[bytes]:
         """
@@ -2338,8 +2333,7 @@ class Response:
                                 else _snapshot_bytes(raw_stream_bytes)
                             )
                             self._num_bytes_downloaded += len(raw_chunk)
-                            for chunk in chunker.decode(raw_chunk):
-                                yield chunk
+                            yield from chunker._iter_decode(raw_chunk)
                 finally:
                     if self._active_stream_iter is stream_iter:
                         self._active_stream_iter = None
@@ -2745,15 +2739,15 @@ class Response:
                 else:
                     async for byte_content in byte_stream:
                         text_content = decoder.decode(byte_content)
-                        for chunk in chunker.decode(text_content):
+                        for chunk in chunker._iter_decode(text_content):
                             yield chunk
             text_content = decoder.flush()
             if chunker is None:
                 if text_content:
                     yield text_content  # pragma: no cover
             else:
-                for chunk in chunker.decode(text_content):
-                    yield chunk  # pragma: no cover
+                for chunk in chunker._iter_decode(text_content):
+                    yield chunk
                 for chunk in chunker.flush():
                     yield chunk
 
@@ -2770,7 +2764,7 @@ class Response:
             with request_context(request=self._request):
                 text = self._decode_buffered_text()
                 if text:
-                    for line in text.splitlines():
+                    for line in _iter_splitlines(text):
                         yield line
             return
 
@@ -2778,7 +2772,7 @@ class Response:
         with request_context(request=self._request):
             async with _aclosing_iter(self.aiter_text()) as text_stream:
                 async for text in text_stream:
-                    for line in decoder.decode(text):
+                    for line in decoder._iter_decode(text):
                         yield line
             for line in decoder.flush():
                 yield line
@@ -2823,7 +2817,7 @@ class Response:
                                 else _snapshot_bytes(raw_stream_bytes)
                             )
                             self._num_bytes_downloaded += len(raw_chunk)
-                            for chunk in chunker.decode(raw_chunk):
+                            for chunk in chunker._iter_decode(raw_chunk):
                                 yield chunk
                 finally:
                     if self._active_stream_aiter is stream_iter:

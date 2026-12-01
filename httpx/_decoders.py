@@ -7,6 +7,7 @@ See: https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Content-Encoding
 from __future__ import annotations
 
 import codecs
+import re
 import typing
 import zlib
 
@@ -879,6 +880,53 @@ class TextChunker:
             self._buffer_len = 0
         return chunks
 
+    def _iter_decode(self, content: str) -> typing.Iterator[str]:
+        if not content:
+            return
+        chunk_size = self._chunk_size
+        if chunk_size is None:
+            yield content
+            return
+
+        buf = self._buffer
+        content_len = len(content)
+        if not buf:
+            if content_len < chunk_size:
+                buf.append(content)
+                self._buffer_len = content_len
+                return
+            if content_len == chunk_size:
+                yield content
+                return
+            end = (content_len // chunk_size) * chunk_size
+            if end < content_len:
+                buf.append(content[end:])
+                self._buffer_len = content_len - end
+            for i in range(0, end, chunk_size):
+                yield content[i : i + chunk_size]
+            return
+
+        buf.append(content)
+        total = self._buffer_len + content_len
+        if total < chunk_size:
+            self._buffer_len = total
+            return
+
+        data = "".join(buf)
+        buf.clear()
+        if total == chunk_size:
+            self._buffer_len = 0
+            yield data
+            return
+        end = (total // chunk_size) * chunk_size
+        if end < total:
+            buf.append(data[end:])
+            self._buffer_len = total - end
+        else:
+            self._buffer_len = 0
+        for i in range(0, end, chunk_size):
+            yield data[i : i + chunk_size]
+
     def flush(self) -> list[str]:
         buf = self._buffer
         if not buf:
@@ -952,6 +1000,16 @@ class TextDecoder:
 
 
 _NEWLINE_CHARS = frozenset("\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029")
+_LINE_BREAK_RE = re.compile(r"\r\n|[\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]")
+
+
+def _iter_splitlines(text: str) -> typing.Iterator[str]:
+    pos = 0
+    for match in _LINE_BREAK_RE.finditer(text):
+        yield text[pos : match.start()]
+        pos = match.end()
+    if pos < len(text):
+        yield text[pos:]
 
 
 class LineDecoder:
@@ -1007,6 +1065,44 @@ class LineDecoder:
             buf.append(lines.pop())
 
         return lines
+
+    def _iter_decode(self, text: str) -> typing.Iterator[str]:
+        if not text:
+            return
+
+        buf = self.buffer
+        pos = 0
+        end = len(text)
+        if self.trailing_cr:
+            self.trailing_cr = False
+            if buf:
+                line = buf[0] if len(buf) == 1 else "".join(buf)
+                buf.clear()
+                yield line
+            else:
+                yield ""
+            if text[0] == "\n":
+                pos = 1
+
+        if pos < end and text[end - 1] == "\r":
+            self.trailing_cr = True
+            end -= 1
+
+        if pos >= end:
+            return
+
+        for match in _LINE_BREAK_RE.finditer(text, pos, end):
+            segment = text[pos : match.start()]
+            if buf:
+                prefix = buf[0] if len(buf) == 1 else "".join(buf)
+                buf.clear()
+                yield prefix + segment
+            else:
+                yield segment
+            pos = match.end()
+
+        if pos < end:
+            buf.append(text if pos == 0 and end == len(text) else text[pos:end])
 
     def flush(self) -> list[str]:
         buf = self.buffer

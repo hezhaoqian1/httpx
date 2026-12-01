@@ -2086,6 +2086,14 @@ class Response:
                     self._content = b"".join(byte_stream)
         return self._content
 
+    def _raise_if_closed_during_sync_iter(self) -> None:
+        if self._active_stream_iter is None and not hasattr(self, "_content"):
+            raise StreamClosed()
+
+    def _raise_if_closed_during_async_iter(self) -> None:
+        if self._active_stream_aiter is None and not hasattr(self, "_content"):
+            raise StreamClosed()
+
     def iter_bytes(self, chunk_size: int | None = None) -> typing.Iterator[bytes]:
         """
         A byte-iterator over the decoded response content.
@@ -2123,6 +2131,8 @@ class Response:
                                 self._num_bytes_downloaded += len(raw_chunk)
                                 if raw_chunk:
                                     yield raw_chunk
+                                    if self.is_closed:
+                                        self._raise_if_closed_during_sync_iter()
                         finally:
                             if self._active_stream_iter is stream_iter:
                                 self._active_stream_iter = None
@@ -2144,6 +2154,8 @@ class Response:
                                         if type(decoded) is bytes
                                         else _snapshot_bytes(decoded)
                                     )
+                                    if self.is_closed:
+                                        self._raise_if_closed_during_sync_iter()
                         for decoded in decoder._iter_flush(_DEFAULT_DECODE_CHUNK_SIZE):
                             yield (
                                 decoded
@@ -2161,6 +2173,8 @@ class Response:
                                 )
                                 if decoded_chunk:
                                     yield decoded_chunk
+                                    if self.is_closed:
+                                        self._raise_if_closed_during_sync_iter()
                         decoded = decoder.flush()
                         flushed_chunk = (
                             decoded
@@ -2186,7 +2200,10 @@ class Response:
                                         if type(decoded) is bytes
                                         else _snapshot_bytes(decoded)
                                     )
-                                    yield from chunker._iter_decode(decoded_chunk)
+                                    for chunk in chunker._iter_decode(decoded_chunk):
+                                        yield chunk
+                                        if self.is_closed:
+                                            self._raise_if_closed_during_sync_iter()
                         for decoded in decoder._iter_flush(decode_limit):
                             flushed_chunk = (
                                 decoded
@@ -2203,7 +2220,10 @@ class Response:
                                     if type(decoded) is bytes
                                     else _snapshot_bytes(decoded)
                                 )
-                                yield from chunker._iter_decode(decoded_chunk)
+                                for chunk in chunker._iter_decode(decoded_chunk):
+                                    yield chunk
+                                    if self.is_closed:
+                                        self._raise_if_closed_during_sync_iter()
                         decoded = decoder.flush()
                         flushed_chunk = (
                             decoded
@@ -2246,10 +2266,15 @@ class Response:
                         text_content = decoder.decode(byte_content)
                         if text_content:
                             yield text_content
+                            if self.is_closed:
+                                self._raise_if_closed_during_sync_iter()
                 else:
                     for byte_content in byte_stream:
                         text_content = decoder.decode(byte_content)
-                        yield from chunker._iter_decode(text_content)
+                        for chunk in chunker._iter_decode(text_content):
+                            yield chunk
+                            if self.is_closed:
+                                self._raise_if_closed_during_sync_iter()
             text_content = decoder.flush()
             if chunker is None:
                 if text_content:
@@ -2292,7 +2317,10 @@ class Response:
         with request_context(request=self._request):
             with _closing_iter(self.iter_text()) as text_stream:
                 for text in text_stream:
-                    yield from decoder._iter_decode(text)
+                    for line in decoder._iter_decode(text):
+                        yield line
+                        if self.is_closed:
+                            self._raise_if_closed_during_sync_iter()
             yield from decoder.flush()
 
     def iter_raw(self, chunk_size: int | None = None) -> typing.Iterator[bytes]:
@@ -2325,6 +2353,8 @@ class Response:
                             self._num_bytes_downloaded += len(raw_chunk)
                             if raw_chunk:
                                 yield raw_chunk
+                                if self.is_closed:
+                                    self._raise_if_closed_during_sync_iter()
                     else:
                         for raw_stream_bytes in stream_iter:
                             raw_chunk = (
@@ -2333,7 +2363,10 @@ class Response:
                                 else _snapshot_bytes(raw_stream_bytes)
                             )
                             self._num_bytes_downloaded += len(raw_chunk)
-                            yield from chunker._iter_decode(raw_chunk)
+                            for chunk in chunker._iter_decode(raw_chunk):
+                                yield chunk
+                                if self.is_closed:
+                                    self._raise_if_closed_during_sync_iter()
                 finally:
                     if self._active_stream_iter is stream_iter:
                         self._active_stream_iter = None
@@ -2606,6 +2639,8 @@ class Response:
                                 self._num_bytes_downloaded += len(raw_chunk)
                                 if raw_chunk:
                                     yield raw_chunk
+                                    if self.is_closed:
+                                        self._raise_if_closed_during_async_iter()
                         finally:
                             if self._active_stream_aiter is stream_iter:
                                 self._active_stream_aiter = None
@@ -2627,6 +2662,8 @@ class Response:
                                         if type(decoded) is bytes
                                         else _snapshot_bytes(decoded)
                                     )
+                                    if self.is_closed:
+                                        self._raise_if_closed_during_async_iter()
                         for decoded in decoder._iter_flush(_DEFAULT_DECODE_CHUNK_SIZE):
                             yield (
                                 decoded
@@ -2644,6 +2681,8 @@ class Response:
                                 )
                                 if decoded_chunk:
                                     yield decoded_chunk
+                                    if self.is_closed:
+                                        self._raise_if_closed_during_async_iter()
                         decoded = decoder.flush()
                         flushed_chunk = (
                             decoded
@@ -2671,6 +2710,8 @@ class Response:
                                     )
                                     for chunk in chunker._iter_decode(decoded_chunk):
                                         yield chunk
+                                        if self.is_closed:
+                                            self._raise_if_closed_during_async_iter()
                         for decoded in decoder._iter_flush(decode_limit):
                             flushed_chunk = (
                                 decoded
@@ -2690,6 +2731,8 @@ class Response:
                                 )
                                 for chunk in chunker._iter_decode(decoded_chunk):
                                     yield chunk
+                                    if self.is_closed:
+                                        self._raise_if_closed_during_async_iter()
                         decoded = decoder.flush()
                         flushed_chunk = (
                             decoded
@@ -2736,11 +2779,15 @@ class Response:
                         text_content = decoder.decode(byte_content)
                         if text_content:
                             yield text_content
+                            if self.is_closed:
+                                self._raise_if_closed_during_async_iter()
                 else:
                     async for byte_content in byte_stream:
                         text_content = decoder.decode(byte_content)
                         for chunk in chunker._iter_decode(text_content):
                             yield chunk
+                            if self.is_closed:
+                                self._raise_if_closed_during_async_iter()
             text_content = decoder.flush()
             if chunker is None:
                 if text_content:
@@ -2774,6 +2821,8 @@ class Response:
                 async for text in text_stream:
                     for line in decoder._iter_decode(text):
                         yield line
+                        if self.is_closed:
+                            self._raise_if_closed_during_async_iter()
             for line in decoder.flush():
                 yield line
 
@@ -2809,6 +2858,8 @@ class Response:
                             self._num_bytes_downloaded += len(raw_chunk)
                             if raw_chunk:
                                 yield raw_chunk
+                                if self.is_closed:
+                                    self._raise_if_closed_during_async_iter()
                     else:
                         async for raw_stream_bytes in stream_iter:
                             raw_chunk = (
@@ -2819,6 +2870,8 @@ class Response:
                             self._num_bytes_downloaded += len(raw_chunk)
                             for chunk in chunker._iter_decode(raw_chunk):
                                 yield chunk
+                                if self.is_closed:
+                                    self._raise_if_closed_during_async_iter()
                 finally:
                     if self._active_stream_aiter is stream_iter:
                         self._active_stream_aiter = None

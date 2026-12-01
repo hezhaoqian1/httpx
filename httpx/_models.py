@@ -3152,7 +3152,7 @@ def _scope_cookies_for_url(
 def _scope_cookies_for_url(
     cookies: CookieTypes | None, url: URL | str
 ) -> CookieTypes | None:
-    if not cookies or not isinstance(cookies, (dict, list, Cookies, CookieJar)):
+    if not cookies or not isinstance(cookies, (Mapping, list, Cookies, CookieJar)):
         return cookies
     if isinstance(cookies, (Cookies, CookieJar)):
         source_jar = cookies.jar if isinstance(cookies, Cookies) else cookies
@@ -3210,7 +3210,7 @@ def _scope_cookies_for_url(
 
     raw_host, domain, secure = _cookie_scope_for_url(url)
     scoped = Cookies()
-    items = cookies.items() if isinstance(cookies, dict) else cookies
+    items = cookies.items() if isinstance(cookies, Mapping) else cookies
     for name, value in items:
         _validate_cookie_name_value(name, value)
         rest = (
@@ -3268,15 +3268,8 @@ class Cookies(typing.MutableMapping[str, str]):
     """
 
     def __init__(self, cookies: CookieTypes | None = None) -> None:
-        if cookies is None or isinstance(cookies, dict):
+        if cookies is None:
             self.jar: CookieJar = _StrictCookieJar(policy=_StrictCookiePolicy())
-            if isinstance(cookies, dict):
-                for key, value in cookies.items():
-                    self.set(key, value)
-        elif isinstance(cookies, list):
-            self.jar = _StrictCookieJar(policy=_StrictCookiePolicy())
-            for key, value in cookies:
-                self.set(key, value)
         elif isinstance(cookies, Cookies):
             policy = getattr(cookies.jar, "_policy", None)
             effective_policy = policy if policy is not None else _StrictCookiePolicy()
@@ -3290,8 +3283,22 @@ class Cookies(typing.MutableMapping[str, str]):
                 copied_cookies = list(cookies.jar)
             for cookie in copied_cookies:
                 self.jar.set_cookie(cookie)
-        else:
+        elif isinstance(cookies, CookieJar):
             self.jar = cookies
+        elif isinstance(cookies, Mapping):
+            self.jar = _StrictCookieJar(policy=_StrictCookiePolicy())
+            for key, value in cookies.items():
+                self.set(key, value)
+        elif isinstance(cookies, list):
+            self.jar = _StrictCookieJar(policy=_StrictCookiePolicy())
+            for key, value in cookies:
+                self.set(key, value)
+        else:
+            raise TypeError(
+                "Invalid type for 'cookies'. Expected Cookies, CookieJar, "
+                "mapping, list of (name, value) tuples, or None, "
+                f"got {type(cookies).__name__}."
+            )
 
     def extract_cookies(self, response: Response) -> None:
         """

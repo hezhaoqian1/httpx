@@ -262,6 +262,33 @@ async def _aclose_async_request_streams_on_error(
         await _aclose_async_request_stream(next_request.stream, suppress_errors=True)
 
 
+def _close_sync_content_on_error(content: object) -> None:
+    if isinstance(content, SyncByteStream):
+        _close_sync_request_stream(content, suppress_errors=True)
+    elif (
+        inspect.isgenerator(content)
+        and inspect.getgeneratorstate(content) == inspect.GEN_SUSPENDED
+    ):
+        try:
+            content.close()
+        except Exception:
+            pass
+
+
+async def _aclose_async_content_on_error(content: object) -> None:
+    if isinstance(content, AsyncByteStream):
+        await _aclose_async_request_stream(content, suppress_errors=True)
+    elif (
+        inspect.isasyncgen(content)
+        and inspect.getasyncgenstate(content) == inspect.AGEN_SUSPENDED
+    ):
+        with _shield_cancellation():
+            try:
+                await content.aclose()
+            except Exception:
+                pass
+
+
 def _validate_auth_yielded_request(value: object) -> Request:
     if isinstance(value, Request):
         return value
@@ -1324,27 +1351,31 @@ class Client(BaseClient):
 
         [0]: /advanced/clients/#merging-of-configuration
         """
-        if cookies is not None:
-            message = (
-                "Setting per-request cookies=<...> is being deprecated, because "
-                "the expected behaviour on cookie persistence is ambiguous. Set "
-                "cookies directly on the client instance instead."
-            )
-            warnings.warn(message, DeprecationWarning, stacklevel=2)
+        try:
+            if cookies is not None:
+                message = (
+                    "Setting per-request cookies=<...> is being deprecated, because "
+                    "the expected behaviour on cookie persistence is ambiguous. Set "
+                    "cookies directly on the client instance instead."
+                )
+                warnings.warn(message, DeprecationWarning, stacklevel=2)
 
-        request = self.build_request(
-            method=method,
-            url=url,
-            content=content,
-            data=data,
-            files=files,
-            json=json,
-            params=params,
-            headers=headers,
-            cookies=cookies,
-            timeout=timeout,
-            extensions=extensions,
-        )
+            request = self.build_request(
+                method=method,
+                url=url,
+                content=content,
+                data=data,
+                files=files,
+                json=json,
+                params=params,
+                headers=headers,
+                cookies=cookies,
+                timeout=timeout,
+                extensions=extensions,
+            )
+        except BaseException:
+            _close_sync_content_on_error(content)
+            raise
         return self.send(request, auth=auth, follow_redirects=follow_redirects)
 
     @contextmanager
@@ -1375,27 +1406,31 @@ class Client(BaseClient):
 
         [0]: /quickstart#streaming-responses
         """
-        if cookies is not None:
-            message = (
-                "Setting per-request cookies=<...> is being deprecated, because "
-                "the expected behaviour on cookie persistence is ambiguous. Set "
-                "cookies directly on the client instance instead."
-            )
-            warnings.warn(message, DeprecationWarning, stacklevel=2)
+        try:
+            if cookies is not None:
+                message = (
+                    "Setting per-request cookies=<...> is being deprecated, because "
+                    "the expected behaviour on cookie persistence is ambiguous. Set "
+                    "cookies directly on the client instance instead."
+                )
+                warnings.warn(message, DeprecationWarning, stacklevel=2)
 
-        request = self.build_request(
-            method=method,
-            url=url,
-            content=content,
-            data=data,
-            files=files,
-            json=json,
-            params=params,
-            headers=headers,
-            cookies=cookies,
-            timeout=timeout,
-            extensions=extensions,
-        )
+            request = self.build_request(
+                method=method,
+                url=url,
+                content=content,
+                data=data,
+                files=files,
+                json=json,
+                params=params,
+                headers=headers,
+                cookies=cookies,
+                timeout=timeout,
+                extensions=extensions,
+            )
+        except BaseException:
+            _close_sync_content_on_error(content)
+            raise
         response = self.send(
             request=request,
             auth=auth,
@@ -2234,27 +2269,31 @@ class AsyncClient(BaseClient):
         [0]: /advanced/clients/#merging-of-configuration
         """
 
-        if cookies is not None:
-            message = (
-                "Setting per-request cookies=<...> is being deprecated, because "
-                "the expected behaviour on cookie persistence is ambiguous. Set "
-                "cookies directly on the client instance instead."
-            )
-            warnings.warn(message, DeprecationWarning, stacklevel=2)
+        try:
+            if cookies is not None:
+                message = (
+                    "Setting per-request cookies=<...> is being deprecated, because "
+                    "the expected behaviour on cookie persistence is ambiguous. Set "
+                    "cookies directly on the client instance instead."
+                )
+                warnings.warn(message, DeprecationWarning, stacklevel=2)
 
-        request = self.build_request(
-            method=method,
-            url=url,
-            content=content,
-            data=data,
-            files=files,
-            json=json,
-            params=params,
-            headers=headers,
-            cookies=cookies,
-            timeout=timeout,
-            extensions=extensions,
-        )
+            request = self.build_request(
+                method=method,
+                url=url,
+                content=content,
+                data=data,
+                files=files,
+                json=json,
+                params=params,
+                headers=headers,
+                cookies=cookies,
+                timeout=timeout,
+                extensions=extensions,
+            )
+        except BaseException:
+            await _aclose_async_content_on_error(content)
+            raise
         return await self.send(request, auth=auth, follow_redirects=follow_redirects)
 
     @asynccontextmanager
@@ -2285,27 +2324,31 @@ class AsyncClient(BaseClient):
 
         [0]: /quickstart#streaming-responses
         """
-        if cookies is not None:
-            message = (
-                "Setting per-request cookies=<...> is being deprecated, because "
-                "the expected behaviour on cookie persistence is ambiguous. Set "
-                "cookies directly on the client instance instead."
-            )
-            warnings.warn(message, DeprecationWarning, stacklevel=2)
+        try:
+            if cookies is not None:
+                message = (
+                    "Setting per-request cookies=<...> is being deprecated, because "
+                    "the expected behaviour on cookie persistence is ambiguous. Set "
+                    "cookies directly on the client instance instead."
+                )
+                warnings.warn(message, DeprecationWarning, stacklevel=2)
 
-        request = self.build_request(
-            method=method,
-            url=url,
-            content=content,
-            data=data,
-            files=files,
-            json=json,
-            params=params,
-            headers=headers,
-            cookies=cookies,
-            timeout=timeout,
-            extensions=extensions,
-        )
+            request = self.build_request(
+                method=method,
+                url=url,
+                content=content,
+                data=data,
+                files=files,
+                json=json,
+                params=params,
+                headers=headers,
+                cookies=cookies,
+                timeout=timeout,
+                extensions=extensions,
+            )
+        except BaseException:
+            await _aclose_async_content_on_error(content)
+            raise
         response = await self.send(
             request=request,
             auth=auth,

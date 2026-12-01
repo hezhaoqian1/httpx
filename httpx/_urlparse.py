@@ -476,7 +476,11 @@ def normalize_path(path: str) -> str:
 
 
 def PERCENT(string: str) -> str:
-    return "".join([f"%{byte:02X}" for byte in string.encode("utf-8")])
+    try:
+        encoded = string.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise InvalidURL(f"Invalid non-UTF-8 character in URL: {exc}") from None
+    return "".join([f"%{byte:02X}" for byte in encoded])
 
 
 def percent_encoded(string: str, safe: str) -> str:

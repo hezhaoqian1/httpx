@@ -440,6 +440,10 @@ class BaseClient:
         if params or self.params:
             merged_queryparams = QueryParams(self.params)
             return merged_queryparams.merge(params)
+        if params is not None and not isinstance(
+            params, (dict, QueryParams, str, bytes, list, tuple, typing.Mapping)
+        ):
+            return QueryParams(params)
         return params
 
     def _build_auth(self, auth: AuthTypes | None) -> Auth | None:

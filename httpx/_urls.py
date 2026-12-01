@@ -5,6 +5,7 @@ from urllib.parse import parse_qs, unquote, urlencode
 
 import idna
 
+from ._exceptions import InvalidURL
 from ._types import QueryParamTypes
 from ._urlparse import urlparse
 from ._utils import primitive_value_to_str
@@ -111,7 +112,8 @@ class URL:
                 # than `kwargs["query"] = ""`, so that generated URLs do not
                 # include an empty trailing "?".
                 params = kwargs.pop("params")
-                kwargs["query"] = None if not params else str(QueryParams(params))
+                query_params = None if params is None else QueryParams(params)
+                kwargs["query"] = str(query_params) if query_params else None
 
         if isinstance(url, str):
             self._uri_reference = urlparse(url, **kwargs)
@@ -417,6 +419,22 @@ class URL:
         )
 
 
+def _unpack_query_item(item: typing.Any) -> tuple[typing.Any, typing.Any]:
+    if isinstance(
+        item, (str, bytes, bytearray, memoryview, typing.Mapping)
+    ) or not isinstance(item, typing.Iterable):
+        raise TypeError(
+            "Invalid query param item. Expected a (key, value) pair, "
+            f"got {type(item).__name__}."
+        )
+    pair = tuple(item)
+    if len(pair) != 2:
+        raise ValueError(
+            f"Invalid query param item. Expected a 2-tuple, got length {len(pair)}."
+        )
+    return pair[0], pair[1]
+
+
 class QueryParams(typing.Mapping[str, str]):
     """
     URL query parameters, as a multi-dict.
@@ -441,8 +459,18 @@ class QueryParams(typing.Mapping[str, str]):
                 # To a dict representation, like:
                 #     {"a": ["123", "456"], "b": ["789"]}
                 for item in value:
-                    dict_value.setdefault(item[0], []).append(item[1])
+                    if type(item) is tuple and len(item) == 2:
+                        item_k, item_v = item
+                    else:
+                        item_k, item_v = _unpack_query_item(item)
+                    dict_value.setdefault(item_k, []).append(item_v)
             else:
+                if not isinstance(value, typing.Mapping):
+                    raise TypeError(
+                        "Invalid type for 'params'. Expected QueryParams, mapping, "
+                        "list/tuple of (key, value) pairs, str, bytes, or None, "
+                        f"got {type(value).__name__}."
+                    )
                 # Convert dict inputs like:
                 #    {"a": "123", "b": ["456", "789"]}
                 # To dict inputs where values are always lists, like:
@@ -621,7 +649,10 @@ class QueryParams(typing.Mapping[str, str]):
         return sorted(self.multi_items()) == sorted(other.multi_items())
 
     def __str__(self) -> str:
-        return urlencode(self.multi_items())
+        try:
+            return urlencode(self.multi_items())
+        except UnicodeEncodeError as exc:
+            raise InvalidURL(f"Invalid non-UTF-8 character in query: {exc}") from None
 
     def __repr__(self) -> str:
         class_name = self.__class__.__name__

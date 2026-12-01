@@ -1,3 +1,6 @@
+import typing
+from types import MappingProxyType
+
 import pytest
 
 import httpx
@@ -134,3 +137,73 @@ def test_queryparams_are_hashable():
     )
 
     assert len(set(params)) == 2
+
+
+def test_queryparams_validation():
+    bad_items: list[typing.Any] = [
+        ["abc"],
+        ["ab"],
+        [b"ab"],
+        [bytearray(b"ab")],
+        [memoryview(b"ab")],
+        [{"a": "1", "b": "2"}],
+        [123],
+    ]
+    for bad in bad_items:
+        with pytest.raises(TypeError, match="Invalid query param item"):
+            httpx.QueryParams(bad)
+
+    bad_lengths: list[typing.Any] = [[("a", "1", "extra")], [("only-one",)]]
+    for bad_len in bad_lengths:
+        with pytest.raises(ValueError, match="Expected a 2-tuple"):
+            httpx.QueryParams(bad_len)
+
+    bad_containers: list[typing.Any] = [
+        123,
+        0,
+        False,
+        0.0,
+        bytearray(b""),
+        memoryview(b""),
+        set(),
+        object(),
+    ]
+    with (
+        httpx.Client(trust_env=False) as c_empty,
+        httpx.Client(params={"base": "1"}, trust_env=False) as c_with,
+    ):
+        for bad in bad_containers:
+            with pytest.raises(TypeError, match="Invalid type for 'params'"):
+                httpx.QueryParams(bad)
+            with pytest.raises(TypeError, match="Invalid type for 'params'"):
+                httpx.URL("https://example.com", params=bad)
+            with pytest.raises(TypeError, match="Invalid type for 'params'"):
+                c_empty.build_request("GET", "https://example.com", params=bad)
+            with pytest.raises(TypeError, match="Invalid type for 'params'"):
+                c_with.build_request("GET", "https://example.com", params=bad)
+
+        valid_empty: list[typing.Any] = [
+            None,
+            {},
+            [],
+            (),
+            "",
+            b"",
+            httpx.QueryParams(),
+        ]
+        for empty in valid_empty:
+            assert str(httpx.URL("https://example.com?a=1", params=empty)) == (
+                "https://example.com"
+            )
+            assert (
+                str(
+                    c_empty.build_request(
+                        "GET", "https://example.com", params=empty
+                    ).url
+                )
+                == "https://example.com"
+            )
+
+    valid_list: typing.Any = [["a", "1"], ("b", 2)]
+    assert httpx.QueryParams(valid_list).multi_items() == [("a", "1"), ("b", "2")]
+    assert httpx.QueryParams(MappingProxyType({"m": "1"})).multi_items() == [("m", "1")]

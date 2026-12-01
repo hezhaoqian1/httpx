@@ -861,3 +861,30 @@ def test_ipv6_url_copy_with_host(url_str, new_host):
     assert url.host == "::ffff:192.168.0.1"
     assert url.netloc == b"[::ffff:192.168.0.1]:1234"
     assert str(url) == "http://[::ffff:192.168.0.1]:1234"
+
+
+@pytest.mark.parametrize(
+    "raw_url",
+    [
+        "https://example.com/\ud800",
+        "https://example.com/?a=\ud800",
+        "https://example.com/#\ud800",
+        "https://\ud800:pass@example.com/",
+        "https://user:\udfff@example.com/",
+    ],
+)
+def test_url_lone_surrogates_raise_invalid_url(raw_url):
+    with pytest.raises(httpx.InvalidURL):
+        httpx.URL(raw_url)
+
+
+def test_url_copy_with_and_params_lone_surrogates():
+    base = httpx.URL("https://example.com")
+    with pytest.raises(httpx.InvalidURL):
+        base.copy_with(path="/\ud800")
+    with pytest.raises(httpx.InvalidURL):
+        base.copy_with(fragment="\ud800")
+    with pytest.raises(httpx.InvalidURL):
+        base.copy_set_param("k", "\ud800")
+    with pytest.raises(httpx.InvalidURL):
+        str(httpx.QueryParams({"k": "\ud800"}))

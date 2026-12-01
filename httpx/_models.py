@@ -12,6 +12,7 @@ from http.cookiejar import Cookie, CookieJar
 
 from ._content import ByteStream, UnattachedStream, encode_request, encode_response
 from ._decoders import (
+    _DEFAULT_DECODE_CHUNK_SIZE,
     SUPPORTED_DECODERS,
     ByteChunker,
     ContentDecoder,
@@ -20,6 +21,8 @@ from ._decoders import (
     MultiDecoder,
     TextChunker,
     TextDecoder,
+    _bound_decode_limit,
+    _is_streaming_decoder,
 )
 from ._exceptions import (
     CookieConflict,
@@ -708,7 +711,8 @@ class Response:
                 value = value.strip().lower()
                 try:
                     decoder_cls = SUPPORTED_DECODERS[value]
-                    decoders.append(decoder_cls())
+                    if decoder_cls is not IdentityDecoder:
+                        decoders.append(decoder_cls())
                 except KeyError:
                     continue
 
@@ -894,13 +898,29 @@ class Response:
             decoder = self._get_content_decoder()
             chunker = ByteChunker(chunk_size=chunk_size)
             with request_context(request=self._request):
-                for raw_bytes in self.iter_raw():
-                    decoded = decoder.decode(raw_bytes)
-                    for chunk in chunker.decode(decoded):
+                if _is_streaming_decoder(decoder):
+                    decode_limit = (
+                        _DEFAULT_DECODE_CHUNK_SIZE
+                        if chunk_size is None
+                        else _bound_decode_limit(
+                            max(chunk_size, _DEFAULT_DECODE_CHUNK_SIZE)
+                        )
+                    )
+                    for raw_bytes in self.iter_raw():
+                        for decoded in decoder._iter_decode(raw_bytes, decode_limit):
+                            for chunk in chunker._iter_decode(decoded):
+                                yield chunk
+                    for decoded in decoder._iter_flush(decode_limit):
+                        for chunk in chunker._iter_decode(decoded):
+                            yield chunk
+                else:
+                    for raw_bytes in self.iter_raw():
+                        decoded = decoder.decode(raw_bytes)
+                        for chunk in chunker._iter_decode(decoded):
+                            yield chunk
+                    decoded = decoder.flush()
+                    for chunk in chunker._iter_decode(decoded):
                         yield chunk
-                decoded = decoder.flush()
-                for chunk in chunker.decode(decoded):
-                    yield chunk  # pragma: no cover
                 for chunk in chunker.flush():
                     yield chunk
 
@@ -994,13 +1014,29 @@ class Response:
             decoder = self._get_content_decoder()
             chunker = ByteChunker(chunk_size=chunk_size)
             with request_context(request=self._request):
-                async for raw_bytes in self.aiter_raw():
-                    decoded = decoder.decode(raw_bytes)
-                    for chunk in chunker.decode(decoded):
+                if _is_streaming_decoder(decoder):
+                    decode_limit = (
+                        _DEFAULT_DECODE_CHUNK_SIZE
+                        if chunk_size is None
+                        else _bound_decode_limit(
+                            max(chunk_size, _DEFAULT_DECODE_CHUNK_SIZE)
+                        )
+                    )
+                    async for raw_bytes in self.aiter_raw():
+                        for decoded in decoder._iter_decode(raw_bytes, decode_limit):
+                            for chunk in chunker._iter_decode(decoded):
+                                yield chunk
+                    for decoded in decoder._iter_flush(decode_limit):
+                        for chunk in chunker._iter_decode(decoded):
+                            yield chunk
+                else:
+                    async for raw_bytes in self.aiter_raw():
+                        decoded = decoder.decode(raw_bytes)
+                        for chunk in chunker._iter_decode(decoded):
+                            yield chunk
+                    decoded = decoder.flush()
+                    for chunk in chunker._iter_decode(decoded):
                         yield chunk
-                decoded = decoder.flush()
-                for chunk in chunker.decode(decoded):
-                    yield chunk  # pragma: no cover
                 for chunk in chunker.flush():
                     yield chunk
 

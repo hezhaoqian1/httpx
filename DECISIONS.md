@@ -228,6 +228,12 @@ User directives logged:
    - `ea53af3` (`PR-53D`, **`4,690 passed`**): Prevented `SpooledTemporaryFile` disk rollover (both direct and through wrappers like `gzip.GzipFile(fileobj=spooled)`), rejected closed streams & `Mock`/`MagicMock(spec=SpooledTemporaryFile)` safely, added `try/finally` cursor restoration and `(AttributeError, OSError, TypeError, ValueError)` guarding in `peek_filelike_length()`, and validated positional `timeout` when all 4 kwargs are given in `Timeout.__init__()`.
 2. **All 4 PRs Strictly Verified**: RED-first reproducer → fix → `ruff` + `mypy --strict httpx <new_test>` (`5 typed / 0 bare # type: ignore` in `httpx/`) → 100% modified/lab stmt+branch coverage → persistent reviewer `7a97d618` `VERDICT: APPROVE` → full single-process offline `pytest` → local commit only (NO `git push`).
 
+## 2026-12-02 04:46 (+08:00) — Wave 29 Completion (`PR-54A..PR-54C` + `#40..#43`) & Wave 30 Transport/OOM Direction
+1. **Wave 29 Complete (7/7 1st-Try `APPROVE`s from `7a97d618`, Local Only)**:
+   - **Part A (`PR-54A..PR-54C`)**: Resolved all 6 live-reproduced audit findings across `httpx/_auth.py`, `_models.py`, and `_client.py` (`6ae057f` `BasicAuth` `memoryview` RFC 7617 `:` bypass + `DigestAuth`/`FunctionAuth` validation, `4,692 passed`; `edee117` falsy invalid `cookies` + `Client.send`/`AsyncClient.send` `isinstance(request, Request)`, `4,696 passed`; `5050cd1` `extensions`/`history`/`method`/`status_code`/`default_encoding`/`Response.encoding.setter`, **`4,699 passed / 1 skipped / 0 failed`**).
+   - **Part B (`#40..#43`)**: Cut 4 standalone local `upstream/*` PR branches directly on `origin/master@e347fb5` (total **43** ready local branches, all 4 passing full upstream `mypy httpx tests` 60 files, 100% modified-line coverage, targeted pytest, and `7a97d618` 1st-try `APPROVE`); verified `.gitattributes` preserved `0` CRLF across all 4 patch files after branch switching.
+2. **Wave 30 Direction Selected (Highest User Impact, Auto-Started)**: Audit remaining transport/SSL/proxy surface (`_transports/default.py`, `_transports/_asyncio_backend.py`, `_transports/mock.py`, `_config.py`) with `7a97d618`, cut high-impact upstream OOM-defense branches (`#44+`: `PR-48A` bounded streaming decompression + `PR-49E`/`PR-50A` bounded redirect drain), and run a post-Wave-29 loopback regression check.
+
 
 
 

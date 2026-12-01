@@ -445,3 +445,199 @@ async def test_async_invalid_redirect():
             await client.get(
                 "http://example.org/invalid_redirect", follow_redirects=True
             )
+
+
+@pytest.mark.anyio
+async def test_bounded_redirect_drain_max_redirects_precheck_and_303_get() -> None:
+    class _CountingSyncStream(httpx.SyncByteStream):
+        def __init__(self, chunks: list[bytes]) -> None:
+            self._chunks = chunks
+            self.yielded = 0
+            self.closed = False
+
+        def __iter__(self) -> typing.Iterator[bytes]:
+            for chunk in self._chunks:
+                self.yielded += 1
+                yield chunk
+
+        def close(self) -> None:
+            self.closed = True
+
+    class _CountingAsyncStream(httpx.AsyncByteStream):
+        def __init__(self, chunks: list[bytes]) -> None:
+            self._chunks = chunks
+            self.yielded = 0
+            self.closed = False
+
+        async def __aiter__(self) -> typing.AsyncIterator[bytes]:
+            for chunk in self._chunks:
+                self.yielded += 1
+                yield chunk
+
+        async def aclose(self) -> None:
+            self.closed = True
+
+    sync_streams: list[_CountingSyncStream] = []
+    seen_sync_requests: list[httpx.Request] = []
+
+    def sync_handler(request: httpx.Request) -> httpx.Response:
+        seen_sync_requests.append(request)
+        if request.url.path == "/fat-cl":
+            st = _CountingSyncStream([b"x" * 16384] * 10)
+            sync_streams.append(st)
+            return httpx.Response(
+                302,
+                headers={"Location": "/done", "Content-Length": str(10 * 16384)},
+                stream=st,
+            )
+        if request.url.path == "/fat-chunked":
+            st = _CountingSyncStream([b"x" * 16384] * 10)
+            sync_streams.append(st)
+            return httpx.Response(302, headers={"Location": "/done"}, stream=st)
+        if request.url.path == "/small":
+            st = _CountingSyncStream([b"small-body"])
+            sync_streams.append(st)
+            return httpx.Response(
+                302,
+                headers={"Location": "/done", "Content-Length": "10, invalid"},
+                stream=st,
+            )
+        if request.url.path == "/head-big-cl":
+            st = _CountingSyncStream([])
+            sync_streams.append(st)
+            return httpx.Response(
+                302,
+                headers={"Location": "/done", "Content-Length": "99999999"},
+                stream=st,
+            )
+        if request.url.path == "/see-other":
+            return httpx.Response(303, headers={"Location": "/done"})
+        return httpx.Response(200, content=b"ok")
+
+    with httpx.Client(
+        transport=httpx.MockTransport(sync_handler), follow_redirects=True
+    ) as client:
+        # 1. Oversized Content-Length redirect closes immediately without reading chunks
+        r_cl = client.get("https://example.com/fat-cl")
+        assert r_cl.status_code == 200
+        assert sync_streams[-1].yielded == 0
+        assert sync_streams[-1].closed is True
+        assert not hasattr(r_cl.history[0], "_content")
+
+        # 2. Oversized chunked redirect aborts after > 64 KiB and closes stream
+        r_chunked = client.get("https://example.com/fat-chunked")
+        assert r_chunked.status_code == 200
+        assert 5 <= sync_streams[-1].yielded < 10
+        assert sync_streams[-1].closed is True
+        assert not hasattr(r_chunked.history[0], "_content")
+
+        # 3. Small redirect body still buffered in history
+        r_small = client.get("https://example.com/small")
+        assert r_small.history[0].content == b"small-body"
+
+        # 4. HEAD with large Content-Length still drains cleanly (no body expected)
+        r_head = client.head("https://example.com/head-big-cl")
+        assert r_head.status_code == 200
+        assert r_head.history[0].content == b""
+
+        # 5. max_redirects=0 pre-checks BEFORE draining fat redirect body
+        with httpx.Client(
+            transport=httpx.MockTransport(sync_handler),
+            follow_redirects=True,
+            max_redirects=0,
+        ) as limited:
+            with pytest.raises(httpx.TooManyRedirects) as exc_info:
+                limited.get("https://example.com/fat-chunked")
+            assert exc_info.value.request.url == httpx.URL("https://example.com/done")
+            assert sync_streams[-1].yielded == 0
+            assert sync_streams[-1].closed is True
+
+        # 6. Response hook partially consuming intermediate redirect does not crash
+        def partial_hook(resp: httpx.Response) -> None:
+            if resp.status_code == 302:
+                next(resp.iter_bytes())
+
+        with httpx.Client(
+            transport=httpx.MockTransport(sync_handler),
+            follow_redirects=True,
+            event_hooks={"response": [partial_hook]},
+        ) as hooked:
+            r_hook = hooked.get("https://example.com/fat-chunked")
+            assert r_hook.status_code == 200
+            assert sync_streams[-1].closed is True
+
+        # 7. 303 See Other strips body and body headers even on GET -> GET
+        seen_sync_requests.clear()
+        r_303 = client.request(
+            "GET",
+            "https://example.com/see-other",
+            content=b"secret-body",
+            headers={"Content-Type": "text/plain"},
+        )
+        assert r_303.status_code == 200
+        final_req = seen_sync_requests[-1]
+        assert final_req.read() == b""
+        assert "content-type" not in final_req.headers
+        assert "content-length" not in final_req.headers
+
+    # Async parity across oversized CL, oversized chunked, small, max_redirects=0, hook
+    async_streams: list[_CountingAsyncStream] = []
+
+    async def async_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/fat-cl":
+            st = _CountingAsyncStream([b"x" * 16384] * 10)
+            async_streams.append(st)
+            return httpx.Response(
+                302,
+                headers={"Location": "/done", "Content-Length": "9" * 20},
+                stream=st,
+            )
+        if request.url.path == "/fat-chunked":
+            st = _CountingAsyncStream([b"x" * 16384] * 10)
+            async_streams.append(st)
+            return httpx.Response(302, headers={"Location": "/done"}, stream=st)
+        if request.url.path == "/small":
+            st = _CountingAsyncStream([b"small-async"])
+            async_streams.append(st)
+            return httpx.Response(302, headers={"Location": "/done"}, stream=st)
+        return httpx.Response(200, content=b"ok")
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(async_handler), follow_redirects=True
+    ) as aclient:
+        ar_cl = await aclient.get("https://example.com/fat-cl")
+        assert ar_cl.status_code == 200
+        assert async_streams[-1].yielded == 0
+        assert async_streams[-1].closed is True
+
+        ar_chunked = await aclient.get("https://example.com/fat-chunked")
+        assert ar_chunked.status_code == 200
+        assert 5 <= async_streams[-1].yielded < 10
+        assert async_streams[-1].closed is True
+
+        ar_small = await aclient.get("https://example.com/small")
+        assert ar_small.history[0].content == b"small-async"
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(async_handler),
+        follow_redirects=True,
+        max_redirects=0,
+    ) as alimited:
+        with pytest.raises(httpx.TooManyRedirects) as aexc:
+            await alimited.get("https://example.com/fat-chunked")
+        assert aexc.value.request.url == httpx.URL("https://example.com/done")
+        assert async_streams[-1].yielded == 0
+        assert async_streams[-1].closed is True
+
+    async def async_partial_hook(resp: httpx.Response) -> None:
+        if resp.status_code == 302:
+            await resp.aiter_bytes().__anext__()
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(async_handler),
+        follow_redirects=True,
+        event_hooks={"response": [async_partial_hook]},
+    ) as ahooked:
+        ar_hook = await ahooked.get("https://example.com/fat-chunked")
+        assert ar_hook.status_code == 200
+        assert async_streams[-1].closed is True

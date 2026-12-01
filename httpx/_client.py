@@ -185,6 +185,18 @@ class BoundAsyncStream(AsyncByteStream):
 EventHook = typing.Callable[..., typing.Any]
 
 
+_MAX_INTERMEDIATE_BODY_SIZE = 65_536
+
+
+def _strip_body_headers(headers: Headers) -> None:
+    headers.pop("Content-Length", None)
+    headers.pop("Transfer-Encoding", None)
+    headers.pop("Content-Type", None)
+    headers.pop("Content-Encoding", None)
+    headers.pop("Content-Language", None)
+    headers.pop("Content-Location", None)
+
+
 class BaseClient:
     def __init__(
         self,
@@ -481,6 +493,13 @@ class BaseClient:
         url = self._redirect_url(request, response)
         headers = self._redirect_headers(request, url, method)
         stream = self._redirect_stream(request, method)
+        if (
+            response.status_code == codes.SEE_OTHER
+            and method == "GET"
+            and request.method == "GET"
+        ):
+            _strip_body_headers(headers)
+            stream = None
         cookies = Cookies(self.cookies)
         return Request(
             method=method,
@@ -561,8 +580,7 @@ class BaseClient:
         if method != request.method and method == "GET":
             # If we've switch to a 'GET' request, then strip any headers which
             # are only relevant to the request body.
-            headers.pop("Content-Length", None)
-            headers.pop("Transfer-Encoding", None)
+            _strip_body_headers(headers)
 
         # We should use the client cookie store to determine any cookie header,
         # rather than whatever was on the original outgoing request.
@@ -951,7 +969,7 @@ class Client(BaseClient):
                         return response
 
                     response.history = list(history)
-                    response.read()
+                    response._read_bounded(_MAX_INTERMEDIATE_BODY_SIZE)
                     request = next_request
                     history.append(response)
 
@@ -989,7 +1007,11 @@ class Client(BaseClient):
                 history = history + [response]
 
                 if follow_redirects:
-                    response.read()
+                    if len(history) > self.max_redirects:
+                        raise TooManyRedirects(
+                            "Exceeded maximum allowed redirects.", request=request
+                        )
+                    response._read_bounded(_MAX_INTERMEDIATE_BODY_SIZE)
                 else:
                     response.next_request = request
                     return response
@@ -1666,7 +1688,7 @@ class AsyncClient(BaseClient):
                         return response
 
                     response.history = list(history)
-                    await response.aread()
+                    await response._aread_bounded(_MAX_INTERMEDIATE_BODY_SIZE)
                     request = next_request
                     history.append(response)
 
@@ -1705,7 +1727,11 @@ class AsyncClient(BaseClient):
                 history = history + [response]
 
                 if follow_redirects:
-                    await response.aread()
+                    if len(history) > self.max_redirects:
+                        raise TooManyRedirects(
+                            "Exceeded maximum allowed redirects.", request=request
+                        )
+                    await response._aread_bounded(_MAX_INTERMEDIATE_BODY_SIZE)
                 else:
                     response.next_request = request
                     return response

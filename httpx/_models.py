@@ -873,6 +873,51 @@ class Response:
         self.extensions = {}
         self.stream = UnattachedStream()
 
+    def _content_length_exceeds(self, max_bytes: int) -> bool:
+        request = self._request
+        if (
+            (request is not None and request.method == "HEAD")
+            or 100 <= self.status_code < 200
+            or self.status_code in (204, 304)
+        ):
+            return False
+        for raw_val in self.headers.get_list("content-length", split_commas=True):
+            stripped = raw_val.strip()
+            if stripped.isascii() and stripped.isdigit():
+                trimmed = stripped.lstrip("0")
+                if len(trimmed) > 18 or (trimmed and int(trimmed) > max_bytes):
+                    return True
+        return False
+
+    def _read_bounded(self, max_bytes: int) -> None:
+        """
+        Drain up to `max_bytes` of an intermediate response body (redirect /
+        auth challenge) so small bodies remain buffered and keep-alive pools
+        stay reusable, while oversized bodies abort early and close the stream.
+        """
+        if hasattr(self, "_content") or self.is_closed or self.is_stream_consumed:
+            if not self.is_closed:
+                self.close()
+            return
+        if self._content_length_exceeds(max_bytes):
+            self.close()
+            return
+        chunks: list[bytes] = []
+        total = 0
+        exceeded = False
+        try:
+            for chunk in self.iter_bytes():
+                total += len(chunk)
+                if total > max_bytes or self._num_bytes_downloaded > max_bytes:
+                    exceeded = True
+                    break
+                chunks.append(chunk)
+        finally:
+            if not self.is_closed:
+                self.close()
+        if not exceeded:
+            self._content = b"".join(chunks)
+
     def read(self) -> bytes:
         """
         Read and return the response content.
@@ -970,6 +1015,33 @@ class Response:
             self.is_closed = True
             with request_context(request=self._request):
                 self.stream.close()
+
+    async def _aread_bounded(self, max_bytes: int) -> None:
+        """
+        Async counterpart to `_read_bounded()`.
+        """
+        if hasattr(self, "_content") or self.is_closed or self.is_stream_consumed:
+            if not self.is_closed:
+                await self.aclose()
+            return
+        if self._content_length_exceeds(max_bytes):
+            await self.aclose()
+            return
+        chunks: list[bytes] = []
+        total = 0
+        exceeded = False
+        try:
+            async for chunk in self.aiter_bytes():
+                total += len(chunk)
+                if total > max_bytes or self._num_bytes_downloaded > max_bytes:
+                    exceeded = True
+                    break
+                chunks.append(chunk)
+        finally:
+            if not self.is_closed:
+                await self.aclose()
+        if not exceeded:
+            self._content = b"".join(chunks)
 
     async def aread(self) -> bytes:
         """

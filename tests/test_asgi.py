@@ -1,4 +1,5 @@
 import json
+import typing
 
 import pytest
 
@@ -222,3 +223,86 @@ async def test_asgi_exc_no_raise():
         response = await client.get("http://www.example.org/")
 
         assert response.status_code == 500
+
+
+@pytest.mark.anyio
+async def test_asgi_message_and_response_header_validation() -> None:
+    async def _run(messages: typing.Sequence[typing.Any]) -> httpx.Response:
+        async def app(scope, receive, send):
+            for msg in messages:
+                await send(msg)
+
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app)) as client:
+            return await client.get("http://www.example.org/")
+
+    # Valid None headers and unknown ASGI message types are accepted cleanly.
+    resp = await _run(
+        [
+            {"type": "http.response.start", "status": 200, "headers": None},
+            {"type": "http.response.hint"},
+            {"type": "http.response.body", "body": b"ok", "more_body": False},
+        ]
+    )
+    assert resp.status_code == 200
+    assert resp.content == b"ok"
+
+    # Malformed ASGI messages raise RuntimeError.
+    bad_message_cases: tuple[list[typing.Any], ...] = (
+        ["not-a-mapping"],
+        [{}],
+        [{"type": 123}],
+        [{"type": "http.response.start"}],
+        [{"type": "http.response.start", "status": "200"}],
+        [{"type": "http.response.start", "status": True}],
+        [
+            {"type": "http.response.start", "status": 200, "headers": []},
+            {"type": "http.response.start", "status": 200, "headers": []},
+        ],
+        [
+            {
+                "type": "http.response.start",
+                "status": 200,
+                "headers": [(b"Bad Name", b"val")],
+            }
+        ],
+        [
+            {
+                "type": "http.response.start",
+                "status": 200,
+                "headers": [(b"x-test", b"bad\r\nInjected: 1")],
+            }
+        ],
+        [
+            {
+                "type": "http.response.start",
+                "status": 200,
+                "headers": [(b"x-test", b"bad\x00val")],
+            }
+        ],
+    )
+    for bad_messages in bad_message_cases:
+        with pytest.raises(RuntimeError):
+            await _run(bad_messages)
+
+    # Invalid headers containers / items raise TypeError.
+    for bad_headers in (
+        123,
+        "ab",
+        b"ab",
+        bytearray(b"ab"),
+        memoryview(b"ab"),
+        {"a": "b"},
+        ["ab"],
+        [b"ab"],
+        [{"a": "b"}],
+    ):
+        with pytest.raises(TypeError):
+            await _run(
+                [
+                    {
+                        "type": "http.response.start",
+                        "status": 200,
+                        "headers": bad_headers,
+                    }
+                ]
+            )

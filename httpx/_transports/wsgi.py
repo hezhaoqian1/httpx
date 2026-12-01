@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import itertools
+import re
 import sys
 import typing
 
@@ -17,6 +18,33 @@ _T = typing.TypeVar("_T")
 
 
 __all__ = ["WSGITransport"]
+
+_HEADER_NAME_TOKEN_MATCH = re.compile(rb"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+\Z").match
+_HEADER_VALUE_FORBIDDEN_SEARCH = re.compile(rb"[\r\n\x00]").search
+
+
+def _parse_wsgi_response_headers(
+    response_headers: typing.Iterable[tuple[str, str]],
+) -> list[tuple[bytes, bytes]]:
+    headers: list[tuple[bytes, bytes]] = []
+    for key, value in response_headers:
+        if not isinstance(key, str) or not isinstance(value, str):
+            raise RuntimeError(
+                "WSGI application passed non-str header name or value in"
+                " 'response_headers'."
+            )
+        encoded_key = key.encode("ascii")
+        encoded_value = value.encode("ascii")
+        if (
+            _HEADER_NAME_TOKEN_MATCH(encoded_key) is None
+            or _HEADER_VALUE_FORBIDDEN_SEARCH(encoded_value) is not None
+        ):
+            raise RuntimeError(
+                "WSGI application passed invalid header name or value in"
+                " 'response_headers'."
+            )
+        headers.append((encoded_key, encoded_value))
+    return headers
 
 
 def _skip_leading_empty_chunks(body: typing.Iterable[_T]) -> typing.Iterable[_T]:
@@ -141,9 +169,10 @@ class WSGITransport(BaseTransport):
             raise seen_exc_info[1]
 
         status_code = int(seen_status.split()[0])
-        headers = [
-            (key.encode("ascii"), value.encode("ascii"))
-            for key, value in seen_response_headers
-        ]
+        try:
+            headers = _parse_wsgi_response_headers(seen_response_headers)
+        except BaseException:
+            stream.close()
+            raise
 
         return Response(status_code, headers=headers, stream=stream)

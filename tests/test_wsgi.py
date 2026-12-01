@@ -201,3 +201,33 @@ def test_wsgi_server_protocol():
     assert response.status_code == 200
     assert response.text == "success"
     assert server_protocol == "HTTP/1.1"
+
+
+def test_wsgi_response_header_validation_and_stream_cleanup() -> None:
+    for bad_headers in (
+        [(b"X-Test", "val")],
+        [("X-Test", b"val")],
+        [("Bad Name", "val")],
+        [("", "val")],
+        [("X-Test", "bad\r\nInjected: 1")],
+        [("X-Test", "bad\x00val")],
+    ):
+        closed = False
+
+        class _ClosableBody:
+            def __iter__(self):
+                return iter([b"body"])
+
+            def close(self) -> None:
+                nonlocal closed
+                closed = True
+
+        def app(environ, start_response, hdrs=bad_headers):
+            start_response("200 OK", hdrs)
+            return _ClosableBody()
+
+        transport = httpx.WSGITransport(app=app)
+        with httpx.Client(transport=transport) as client:
+            with pytest.raises(RuntimeError):
+                client.get("http://www.example.org/")
+        assert closed is True

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import datetime
 import enum
+import inspect
 import logging
 import time
 import typing
@@ -19,6 +20,7 @@ from ._config import (
     Proxy,
     Timeout,
 )
+from ._content import AsyncIteratorByteStream, IteratorByteStream
 from ._decoders import SUPPORTED_DECODERS
 from ._exceptions import (
     InvalidURL,
@@ -57,6 +59,45 @@ __all__ = ["USE_CLIENT_DEFAULT", "AsyncClient", "Client"]
 # https://www.python.org/dev/peps/pep-0484/#annotating-instance-and-class-methods
 T = typing.TypeVar("T", bound="Client")
 U = typing.TypeVar("U", bound="AsyncClient")
+
+
+def _close_sync_request_stream(stream: SyncByteStream | AsyncByteStream) -> None:
+    if isinstance(stream, SyncByteStream):
+        try:
+            stream.close()
+        except Exception:
+            pass
+        if (
+            isinstance(stream, IteratorByteStream)
+            and inspect.isgenerator(stream._stream)
+            and inspect.getgeneratorstate(stream._stream) == inspect.GEN_SUSPENDED
+        ):
+            try:
+                stream._stream.close()
+            except Exception:
+                pass
+
+
+async def _aclose_async_request_stream(
+    stream: SyncByteStream | AsyncByteStream,
+) -> None:
+    if isinstance(stream, AsyncByteStream):
+        import anyio
+
+        with anyio.move_on_after(1.0, shield=True):
+            try:
+                await stream.aclose()
+            except Exception:
+                pass
+            if (
+                isinstance(stream, AsyncIteratorByteStream)
+                and inspect.isasyncgen(stream._stream)
+                and inspect.getasyncgenstate(stream._stream) == inspect.AGEN_SUSPENDED
+            ):
+                try:
+                    await stream._stream.aclose()
+                except Exception:
+                    pass
 
 
 def _is_https_redirect(url: URL, location: URL) -> bool:
@@ -900,16 +941,20 @@ class Client(BaseClient):
         if self._state == ClientState.CLOSED:
             raise RuntimeError("Cannot send a request, as the client has been closed.")
 
-        self._state = ClientState.OPENED
-        follow_redirects = (
-            self.follow_redirects
-            if isinstance(follow_redirects, UseClientDefault)
-            else follow_redirects
-        )
+        try:
+            follow_redirects = (
+                self.follow_redirects
+                if isinstance(follow_redirects, UseClientDefault)
+                else follow_redirects
+            )
 
-        self._set_timeout(request)
+            self._set_timeout(request)
 
-        auth = self._build_request_auth(request, auth)
+            auth = self._build_request_auth(request, auth)
+            self._state = ClientState.OPENED
+        except BaseException:
+            _close_sync_request_stream(request.stream)
+            raise
 
         response = self._send_handling_auth(
             request,
@@ -1012,6 +1057,14 @@ class Client(BaseClient):
 
         with request_context(request=request):
             response = transport.handle_request(request)
+
+        if not isinstance(response, Response):
+            if inspect.iscoroutine(response):
+                response.close()
+            _close_sync_request_stream(request.stream)
+            raise TypeError(
+                f"Transport must return a Response, got {type(response).__name__}."
+            )
 
         assert isinstance(response.stream, SyncByteStream)
 
@@ -1615,16 +1668,20 @@ class AsyncClient(BaseClient):
         if self._state == ClientState.CLOSED:
             raise RuntimeError("Cannot send a request, as the client has been closed.")
 
-        self._state = ClientState.OPENED
-        follow_redirects = (
-            self.follow_redirects
-            if isinstance(follow_redirects, UseClientDefault)
-            else follow_redirects
-        )
+        try:
+            follow_redirects = (
+                self.follow_redirects
+                if isinstance(follow_redirects, UseClientDefault)
+                else follow_redirects
+            )
 
-        self._set_timeout(request)
+            self._set_timeout(request)
 
-        auth = self._build_request_auth(request, auth)
+            auth = self._build_request_auth(request, auth)
+            self._state = ClientState.OPENED
+        except BaseException:
+            await _aclose_async_request_stream(request.stream)
+            raise
 
         response = await self._send_handling_auth(
             request,
@@ -1728,6 +1785,14 @@ class AsyncClient(BaseClient):
 
         with request_context(request=request):
             response = await transport.handle_async_request(request)
+
+        if not isinstance(response, Response):
+            if inspect.iscoroutine(response):
+                response.close()
+            await _aclose_async_request_stream(request.stream)
+            raise TypeError(
+                f"Transport must return a Response, got {type(response).__name__}."
+            )
 
         assert isinstance(response.stream, AsyncByteStream)
         response.request = request

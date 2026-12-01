@@ -460,3 +460,95 @@ def test_client_decode_text_using_explicit_encoding():
         assert response.reason_phrase == "OK"
         assert response.encoding == "ISO-8859-1"
         assert response.text == text
+
+
+def test_sync_transport_non_response_and_send_validation_state() -> None:
+    async def _dummy_coro() -> httpx.Response:
+        return httpx.Response(200)  # pragma: no cover
+
+    class _BadSyncTransport(httpx.BaseTransport):
+        def __init__(self, factory: typing.Callable[[], object]) -> None:
+            self._factory = factory
+
+        def handle_request(self, request: httpx.Request) -> httpx.Response:
+            assert isinstance(request.stream, httpx.SyncByteStream)
+            next(iter(request.stream))
+            return typing.cast(httpx.Response, self._factory())
+
+    for factory, raise_in_finally in (
+        (lambda: None, False),
+        (lambda: "bad", True),
+        (lambda: _dummy_coro(), False),
+    ):
+        gen_closed = False
+
+        def _body(should_raise: bool = raise_in_finally) -> typing.Iterator[bytes]:
+            nonlocal gen_closed
+            try:
+                yield b"chunk"
+            finally:
+                gen_closed = True
+                if should_raise:
+                    raise RuntimeError("ignore close error")
+
+        with httpx.Client(transport=_BadSyncTransport(factory)) as client:
+            with pytest.raises(TypeError, match="Transport must return a Response"):
+                client.post("https://example.test/upload", content=_body())
+        assert gen_closed is True
+
+    # Custom SyncByteStream whose close() raises is handled cleanly.
+    class _FailingCloseStream(httpx.SyncByteStream):
+        def __iter__(self) -> typing.Iterator[bytes]:
+            yield b"x"
+
+        def close(self) -> None:
+            raise RuntimeError("stream close boom")
+
+    with httpx.Client(transport=_BadSyncTransport(lambda: None)) as client:
+        with pytest.raises(TypeError, match="Transport must return a Response"):
+            client.send(
+                httpx.Request(
+                    "POST", "https://example.test/upload", stream=_FailingCloseStream()
+                )
+            )
+
+    # Pre-send validation failure does not transition UNOPENED -> OPENED.
+    client = httpx.Client(
+        transport=httpx.MockTransport(lambda req: httpx.Response(200, text="ok"))
+    )
+    gen_closed = False
+
+    def _body2() -> typing.Iterator[bytes]:
+        nonlocal gen_closed
+        try:
+            yield b"a"
+        finally:
+            gen_closed = True
+
+    gen = _body2()
+    assert next(gen) == b"a"
+    with pytest.raises(TypeError):
+        client.send(
+            httpx.Request("POST", "https://example.test/x", content=gen),
+            auth=typing.cast(httpx.Auth, 123),
+        )
+    assert gen_closed is True
+
+    with client:
+        resp = client.get("https://example.test/ok")
+        assert resp.status_code == 200
+        assert resp.text == "ok"
+
+    # Non-sync stream passed on pre-send error is ignored safely.
+    class _AsyncOnlyStream(httpx.AsyncByteStream):
+        async def __aiter__(self) -> typing.AsyncIterator[bytes]:
+            yield b"a"  # pragma: no cover
+
+    client2 = httpx.Client(
+        transport=httpx.MockTransport(lambda req: httpx.Response(200))
+    )
+    with pytest.raises(TypeError):
+        client2.send(
+            httpx.Request("POST", "https://example.test/x", stream=_AsyncOnlyStream()),
+            auth=typing.cast(httpx.Auth, 123),
+        )

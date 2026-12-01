@@ -373,3 +373,98 @@ async def test_server_extensions(server):
         response = await client.get(url)
     assert response.status_code == 200
     assert response.extensions["http_version"] == b"HTTP/1.1"
+
+
+@pytest.mark.anyio
+async def test_async_transport_non_response_and_send_validation_state() -> None:
+    async def _dummy_coro() -> httpx.Response:
+        return httpx.Response(200)  # pragma: no cover
+
+    class _BadAsyncTransport(httpx.AsyncBaseTransport):
+        def __init__(self, factory: typing.Callable[[], object]) -> None:
+            self._factory = factory
+
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            assert isinstance(request.stream, httpx.AsyncByteStream)
+            await anext(aiter(request.stream))
+            return typing.cast(httpx.Response, self._factory())
+
+    for factory, raise_in_finally in (
+        (lambda: None, False),
+        (lambda: 123, True),
+        (lambda: _dummy_coro(), False),
+    ):
+        agen_closed = False
+
+        async def _abody(
+            should_raise: bool = raise_in_finally,
+        ) -> typing.AsyncIterator[bytes]:
+            nonlocal agen_closed
+            try:
+                yield b"chunk"
+            finally:
+                agen_closed = True
+                if should_raise:
+                    raise RuntimeError("ignore aclose error")
+
+        async with httpx.AsyncClient(transport=_BadAsyncTransport(factory)) as client:
+            with pytest.raises(TypeError, match="Transport must return a Response"):
+                await client.post("https://example.test/upload", content=_abody())
+        assert agen_closed is True
+
+    # Custom AsyncByteStream whose aclose() raises is handled cleanly.
+    class _FailingACloseStream(httpx.AsyncByteStream):
+        async def __aiter__(self) -> typing.AsyncIterator[bytes]:
+            yield b"x"
+
+        async def aclose(self) -> None:
+            raise RuntimeError("stream aclose boom")
+
+    async with httpx.AsyncClient(transport=_BadAsyncTransport(lambda: None)) as client:
+        with pytest.raises(TypeError, match="Transport must return a Response"):
+            await client.send(
+                httpx.Request(
+                    "POST", "https://example.test/upload", stream=_FailingACloseStream()
+                )
+            )
+
+    # Pre-send validation failure does not transition UNOPENED -> OPENED.
+    client = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda req: httpx.Response(200, text="ok"))
+    )
+    agen_closed = False
+
+    async def _abody2() -> typing.AsyncIterator[bytes]:
+        nonlocal agen_closed
+        try:
+            yield b"a"
+        finally:
+            agen_closed = True
+
+    agen = _abody2()
+    assert await anext(agen) == b"a"
+    with pytest.raises(TypeError):
+        await client.send(
+            httpx.Request("POST", "https://example.test/x", content=agen),
+            auth=typing.cast(httpx.Auth, 123),
+        )
+    assert agen_closed is True
+
+    async with client:
+        resp = await client.get("https://example.test/ok")
+        assert resp.status_code == 200
+        assert resp.text == "ok"
+
+    # Non-async stream passed on pre-send error is ignored safely.
+    class _SyncOnlyStream(httpx.SyncByteStream):
+        def __iter__(self) -> typing.Iterator[bytes]:
+            yield b"a"  # pragma: no cover
+
+    client2 = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda req: httpx.Response(200))
+    )
+    with pytest.raises(TypeError):
+        await client2.send(
+            httpx.Request("POST", "https://example.test/x", stream=_SyncOnlyStream()),
+            auth=typing.cast(httpx.Auth, 123),
+        )

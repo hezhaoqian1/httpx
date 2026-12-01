@@ -840,16 +840,15 @@ class BaseClient:
         request: Request,
         auth: AuthTypes | UseClientDefault | None = USE_CLIENT_DEFAULT,
     ) -> Auth:
-        resolved_auth = (
-            self._auth
-            if auth is USE_CLIENT_DEFAULT or isinstance(auth, UseClientDefault)
-            else self._build_auth(auth)
-        )
+        if auth is USE_CLIENT_DEFAULT or isinstance(auth, UseClientDefault):
+            resolved_auth = None if request._suppress_client_auth else self._auth
+        else:
+            resolved_auth = self._build_auth(auth)
 
         if resolved_auth is not None:
             return resolved_auth
 
-        if request.url._uri_reference.userinfo:
+        if not request._is_redirect and request.url._uri_reference.userinfo:
             username, password = request.url.username, request.url.password
             if username or password:
                 return BasicAuth(username=username, password=password)
@@ -875,18 +874,18 @@ class BaseClient:
             # when the original request was already GET.
             _strip_body_headers(headers)
             stream = None
+        cross_origin = not _same_origin(url, request.url)
+        https_upgrade = cross_origin and _is_https_redirect(request.url, url)
         suppress_domainless = request._suppress_domainless_cookies or (
-            not _same_origin(url, request.url)
-            and not _is_https_redirect(request.url, url)
+            cross_origin and not https_upgrade
         )
+        suppress_client_auth = request._suppress_client_auth or cross_origin
         cookies: Cookies | None = self.cookies if self.cookies else None
         if cookies is not None and suppress_domainless:
             cookies = _filter_domainless_cookies(cookies)
         extensions = dict(request.extensions)
         extensions.pop("target", None)
-        if not _same_origin(url, request.url) and not _is_https_redirect(
-            request.url, url
-        ):
+        if cross_origin and not https_upgrade:
             extensions.pop("sni_hostname", None)
         redirect_request = Request(
             method=method,
@@ -896,8 +895,11 @@ class BaseClient:
             stream=stream,
             extensions=extensions,
         )
+        redirect_request._is_redirect = True
         if suppress_domainless:
             redirect_request._suppress_domainless_cookies = True
+        if suppress_client_auth:
+            redirect_request._suppress_client_auth = True
         return redirect_request
 
     def _redirect_method(self, request: Request, response: Response) -> str:

@@ -1010,6 +1010,8 @@ class Headers(typing.MutableMapping[str, str]):
 class Request:
     _cookie_header_snapshot: tuple[str, tuple[Cookie, ...]] | None = None
     _suppress_domainless_cookies: bool = False
+    _is_redirect: bool = False
+    _suppress_client_auth: bool = False
 
     def __init__(
         self,

@@ -1,7 +1,7 @@
-# 会话交接与最新状态（2026-12-01 23:40 +08:00）
+# 会话交接与最新状态（2026-12-02 00:52 +08:00）
 
 ## 0. 仓库与铁律
-- **工作区 / 分支**：`D:\oss-labs\httpx`，分支 `ai-lab/httpx-hardening`（基于 `encode/httpx@e347fb5`，HTTPX `0.29.0`；含 Wave 24 + Wave 25 本地共领先上游 **237 commits**，全量离线回归 **`4,586 passed, 1 skipped, 0 failed`**）。
+- **工作区 / 分支**：`D:\oss-labs\httpx`，分支 `ai-lab/httpx-hardening`（基于 `encode/httpx@e347fb5`，HTTPX `0.29.0`；含 Wave 24 + Wave 25 + Wave 26 本地共领先上游 **242 commits**，全量离线回归 **`4,671 passed, 1 skipped, 0 failed`**）。
 - **硬约束**：
   1. **只做本地提交，严禁 `git push`**（用户 GitHub 登录未恢复，且永不推 `origin`）。
   2. **严禁修改 `httpcore` 或 `venv/`**（上游 `httpcore` 问题统一写入 `HOURLY_BRIEF.md` Section 6F）。
@@ -9,16 +9,22 @@
   4. **单提交门禁**：RED 先行复现 → 修复（Sync/Async 1:1 对等）→ `ruff format --check` + `ruff check` + `mypy --strict httpx <new_test>`（`httpx/` 保持 `5 typed / 0 bare # type: ignore`，`_models.py`/`_auth.py` 0 裸 `assert`）→ 修改行与新增 lab 测试 **100% 语句+分支覆盖** → 独立只读 `research` 子代理 `VERDICT: APPROVE` → 全量离线单进程 `pytest` → 清理 `test`/`.coverage` → 本地提交。
 - **当前常驻子代理与心跳**：
   - 上一任常驻只读评审员（`research`，`Model: inherit`）：`45056b4a-bea2-4de5-ade5-46889c05561b` — **已完成交接并按用户指示退休（2026-12-01 23:20）**：完成了 Wave 24 全部 5 项提交（`PR-49A..E`）复审（全 `VERDICT: APPROVE`）、Wave 25 4 面源码深度审计（实锤 8 项真问题）、以及 `PR-50A` (`f6f67bf`) 和 `PR-50B` (`fb56f2f`) 的 `VERDICT: APPROVE`，无未完成任务。
-  - 新任常驻只读评审员（`research`，`Model: inherit`）：`7a97d618-2c5f-436b-a615-0dab6bdcc853`（自 `PR-50C` 审查起接棒，已审过 `PR-50C` v2 `VERDICT: APPROVE`，状态 `idle`）。
+  - 新任常驻只读评审员（`research`，`Model: inherit`）：`7a97d618-2c5f-436b-a615-0dab6bdcc853`（自 `PR-50C` 审查起接棒，已完成 `PR-50C` `APPROVE`、Wave 26 外层边界全量审计（实锤 9 项并确认 `_decoders.py` 0 缺陷）及 `PR-51A..PR-51D` 全部 4 项 `VERDICT: APPROVE`，状态 `idle`）。
   - 15 分钟静默心跳：`99aceff7-d9d9-4f79-9fdd-88915c7c2cdd/task-456`（`*/15 * * * *`，`IsDaemon: true`）。
 
-## 1. Wave 25 全部完成（`PR-50A..PR-50C`，3 项本地提交 + 实时 H2 压测与环回回归全绿）
+## 1. Wave 26 全部完成（`PR-51A..PR-51D`，4 项本地提交，9 项实锤外层边界缺陷全清）
+- `db9235f` **`PR-51A`**：ASGI 响应消息/头容器与逐项类型校验（拒绝 `str`/`bytes`/`bytearray`/`memoryview`/`Mapping`）+ RFC 9110 头名与 `\r`/`\n`/`\x00` 原子拒收；WSGI 头键值 `str` 校验与 RFC 9110 头名校验（`4,634 passed`）。
+- `513d239` **`PR-51B`**：`Cookies.__init__` / `_scope_cookies_for_url` 支持任意 `Mapping` 并对非法类型抛 `TypeError`；`Client`/`AsyncClient` `request`/`stream`（含 `-W error` 下的 `DeprecationWarning`）及 `_api.py` `request`/`stream` 发送前异常确定性单次关闭 `content` 流（`4,644 passed`）。
+- `27e50a8` **`PR-51C`**：`FileField._rewind_for_read` 在 `seek(0)` 失败且 `tell() != 0` 时重抛防静默截断；`_iter_file_items` 校验 `files` 容器与非 `Mapping` 元素；`IteratorByteStream`/`AsyncIteratorByteStream` 校验 `.read`/`.aread` 可调用；`encode_text`/`encode_html` 校验 `str`；multipart 参数转义 DEL `0x7F -> %7F`（`4,667 passed`）。
+- `b312540` **`PR-51D`**：CLI `print_response`/`validate_json` 捕获 `RecursionError`；`_format_download_name` 安全处理缺失/`None`/`bytes`/`bytearray`/`int` `.name` 并转义 Rich 标记；`main()` 捕获可选依赖 `ImportError` 优雅退出（**`4,671 passed`**）。
+
+## 2. Wave 25 全部完成（`PR-50A..PR-50C`，3 项本地提交 + 实时 H2 压测与环回回归全绿）
 - `f6f67bf` **`PR-50A`**：`_read_bounded()`/`_aread_bounded()` 保护已消费/已关闭中间响应防 Hook 触发 `StreamConsumed`/`StreamClosed`；`BaseClient.base_url.setter` 重限定已有无域名 Cookie；相对/无主机 URL 带 Cookie 安全短路；`_send_single_request()` 捕获 `_transport_for_url` 异常关闭 `request.stream`（`4,568 passed`）。
 - `fb56f2f` **`PR-50B`**：共享 `_is_async_only_auth`/`_is_sync_only_auth`（含实例级覆盖与 `requires_request_body` 单次关闭）对跨模式 `Auth` fail-closed；`_validate_sync_auth_flow`/`_validate_async_auth_flow` 校验非生成器/关闭未等待协程/安全 `finally` 并将空 flow 统一为 `RuntimeError`（`4,580 passed`）。
 - `ff7c412` **`PR-50C`**：`_normalize_event_hooks()` 统一校验 `__init__` 与 setter（支持 `None` 重置、拒未知键及 `str`/`bytes`/`memoryview`/`Mapping`/非可调用），`_invoke_async_event_hook()` 拒绝同步 Hook，派发前快照 `list(...)`；`_asyncio_backend.py` 用 `_normalize_timeout()` 与加固 `sleep()` 拒绝 `bool`/`NaN`/非数字且无 `OverflowError`（**`4,586 passed`**）。
 - **Wave 25 压测与基准**：`run_w25_stress.py` `findings: []`、`sockets_delta=0`、`warnings_count=0`、全池 `0/0/0`、`W1..W5` 全 `true`；`bench_e2e_loopback.py --rounds 3`（default & opt-in `asyncio`）确认 Wave 21–24 零退化；确认 `httpcore 1.0.9` Section 6F Issue 3 H2 肥包重定向流控窗口死锁并补充归档。
 
-## 2. Wave 24 全部完成（`PR-49A..PR-49E`，5 项本地提交 + 压测复验全绿）
+## 3. Wave 24 全部完成（`PR-49A..PR-49E`，5 项本地提交 + 压测复验全绿）
 - `ab11a6e` **`PR-49A`**：`_AsyncIOStream.start_tls()` 拒绝 `check_hostname=True` 下空/`None` `server_hostname`、防 `OverflowError` 泄漏、透传 `ssl_handshake_timeout`；`create_ssl_context(verify="")` 抛 `ValueError`；`SSLKEYLOGFILE` + `trust_env=False` 按 Python `>= 3.13` 保持 `VERIFY_X509_PARTIAL_CHAIN | VERIFY_X509_STRICT`（`4,527 passed`）。
 - `0191c1a` **`PR-49B`**：出站传输层在非明文 HTTP 正向代理路径一律剥离 `Proxy-Authorization`；`https://` 代理传输层校验后剥离 `extensions["sni_hostname"]` 防外层 MITM 证书混淆；`NO_PROXY` 大写协议与 `scheme://*` 归一化（`4,532 passed`）。
 - `8cf84a8` **`PR-49E`**：重定向与 401/认证中间响应改用 `<= 64 KiB` 有界流式排空（复用 `PR-48A` 防 80 MiB 肥包与 16 MiB gzip 炸弹 OOM）；`max_redirects` 前置拦截（保留 `TooManyRedirects.request = next_request`）；`303 See Other` 对 `GET` 也剥离请求体与相关头（`4,539 passed`）。
@@ -26,7 +32,7 @@
 - `93242b3` **`PR-49C`**：`_build_redirect_request()` 标记 `_is_redirect` 与粘性 `_suppress_client_auth`，隔离手动 `client.send(response.next_request)` 下的 `Client(auth=...)`、`DigestAuth` 跨源 401 及 `Location` userinfo（`4,549 passed`）。
 - **Wave 24 扩展安全压测复验（`run_sec_stress_post.py`）**：`findings: []`（2 P1 → 0）、`sockets_delta = 0`、`warnings_count = 0`、所有 `post_close_pool = 0/0/0`、`D3` 20×4 MiB 肥包链 `history_buffered_mib: 80.0 → 0.0`（`traced_peak_delta: 0.35 MiB`, `rss_delta: 0.29 MiB`）、`B2/B3` `true → false`、`B6` MITM 代理 0 凭据泄露、`E1/E2` 全 `false`。
 
-## 2. 历史关键提交摘要（Wave 21–23，基准 `4,523 passed`）
+## 4. 历史关键提交摘要（Wave 21–23，基准 `4,523 passed`）
 - **Wave 21（URL 冲突校验 & `DigestAuth` 401 多路径 Cookie）**：
   - `af03c3d` `PR-46A`：拒绝 `raw_path` 与 `path`/`query`/`params`、`query` 与 `params`、`netloc` 与 `host`/`port` 等冲突参数。
   - `024c629` `PR-46B`：`DigestAuth` 401 重试通过 `Request._cookie_header_snapshot` 保留同域名其他路径未被撤销的同名 Cookie。
@@ -38,7 +44,8 @@
   - `a2bff4f` `PR-48A`：`gzip`/`deflate`/`br`/`zstd`/`MultiDecoder` 64 KiB 有界增量流式解压（128 MiB gzip 峰值 `207 → 1.4 MiB`，`-99.3%`）。
   - `ec8085a` `PR-48B`：`HTTPTransport`/`AsyncHTTPTransport` 跟踪上传迭代器，早拒 `413`/取消/异常确定性关闭。
   - `8cd2870`：记录 Wave 23 及 1 GiB 实测（RSS 全程平直 `45–58 MiB`，`sockets_delta=0`）。
-## 3. 踩过的坑（务必避雷）
+
+## 5. 踩过的坑（务必避雷）
 - **PowerShell 5.1**：不支持 `&&` / `||`，命令串联必须用 `; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }`；多行内联 Python 用 `@' ... '@ | .\venv\Scripts\python.exe -`。
 - **根目录残留文件**：跑 `tests/test_config.py::test_load_ssl_with_keylog` 会在根目录生成空文件 `test`，跑覆盖率会生成 `.coverage`；每次提交前务必删除。
 - **覆盖率 `--source` 语法**：必须传**点分模块名**（如 `httpx._config,httpx._transports._asyncio_backend`），传斜杠路径会报 `module-not-imported` 导致无数据。
@@ -46,12 +53,12 @@
 - **契约与不变量**：`httpx/_models.py` 与 `httpx/_auth.py` 禁裸 `assert`（`test_pr36g` 强检）；`test_pr1`/`test_pr12`/`test_pr32d` 在 `MockTransport` 上断言同源重定向保留 `Proxy-Authorization`（因此 `PR-49B` 在出站传输层而非 `MockTransport` 剥离）；`test_sync_async_parity` 断言 `TooManyRedirects.request` 为 `next_request`（`PR-49E` 先构建并设置超时后再前置校验 `max_redirects`）。
 - **压测脚本位置**：Wave 24 扩展后置安全压测位于 `C:\Users\hezha\.gemini\antigravity-cli\brain\99aceff7-d9d9-4f79-9fdd-88915c7c2cdd\scratch\sec_tls_proxy_redirect_w24\run_sec_stress_post.py`。
 
-## 4. 下一步候选（Wave 25）
-1. **Wave 25 安全/并发深化**：HTTP/2 TLS 1.3 重定向/认证/取消压测、`407` 代理认证边缘行为、Event Hook 异常与变更安全审计。
-2. **Wave 25 性能与分配回测**：跑 `bench_e2e_loopback.py` / `bench_h2_tls_loopback.py` 确认 Wave 21–24 零性能回归并定位下一个 `httpx` 自有热点。
-3. **上游 PR 分支整理（仅本地，待 GitHub 恢复后推送）**：为高价值修复（`PR-48A`、`PR-49B`、`PR-49E` 等）基于 `origin/master@e347fb5` 切独立 `upstream/*` 分支。
+## 6. 下一步主线（Wave 27）
+1. **`httpx` 自有热路径 `cProfile`/分配剖析与优化**：对 Wave 21–26 后的 `Client`/`AsyncClient` 请求构造、`Headers`/`Cookies` 合并与 `Response` 路径做剖析，定位并落地产出可量化收益的 `httpx` 自有优化。
+2. **Wave 23–26 高价值修复的本地 `upstream/*` 独立 PR 分支批整理**（仅本地，待 GitHub 恢复后推送）：基于 `origin/master@e347fb5` 为 `PR-48A`、`PR-49B`、`PR-49E`+`PR-50A`、`PR-49C`/`49D`、`PR-50B` 等切干净独立分支并逐一过审。
+3. **备选**：剩余工具模块（`_urls.py`/`_config.py`/`_utils.py`/`Cookies(["ab"])` 列表项校验）定向边界审计。
 
-## 5. 常用测试与基准命令
+## 7. 常用测试与基准命令
 ```powershell
 # 1) 静态检查（格式 + lint + strict 类型检查）
 .\venv\Scripts\ruff.exe format --check httpx tests/lab/test_pr49a_tls_verification_hardening.py; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .\venv\Scripts\ruff.exe check httpx tests/lab/test_pr49a_tls_verification_hardening.py; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; .\venv\Scripts\mypy.exe --strict httpx

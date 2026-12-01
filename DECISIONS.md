@@ -208,6 +208,10 @@ User directives logged:
 3. **Reviewer Subagent Rotation**: Per user directive after ~4h runtime, retired `45056b4a-bea2-4de5-ade5-46889c05561b` cleanly after recording handover in `MEMORY.md`, and spawned fresh persistent read-only reviewer `7a97d618-2c5f-436b-a615-0dab6bdcc853` (`Model: "inherit"`, starting from `PR-50C`).
 4. **Test-File Strict `mypy` Gate Adopted**: Per `7a97d618`'s `PR-50C` review, run `mypy --strict httpx <new_lab_test.py>` (not just `httpx`) on every PR so `scripts/check` stays 100% green.
 
+## 2026-12-02 00:52 (+08:00) — Wave 26 Completion & Wave 27 Direction
+1. **Wave 26 Complete (`PR-51A..PR-51D`)**: Resolved all 9 live-reproduced outer-boundary audit findings (`db9235f` ASGI/WSGI response-header validation, `513d239` `Cookies` `Mapping`/type validation & pre-send stream cleanup in `_client.py`/`_api.py`, `27e50a8` multipart rewind truncation/`files` validation/callable `read`&`aread`/`text`&`html` checks/DEL `%7F`, `b312540` CLI `RecursionError`/`ImportError`/non-`str` download names), all independently `APPROVE`d by `7a97d618` with 100% modified/lab branch coverage and **`4,671 passed / 1 skipped / 0 failed`** offline (242 commits ahead of `e347fb5`). `_decoders.py` independently re-confirmed 0 bugs.
+2. **Wave 27 Direction**: Run a post-Wave-26 `cProfile` / allocation audit on `httpx`-owned request/response hot paths (target measurable `httpx`-owned speedup if any exists with 100% compatibility) and cut a clean local batch of standalone `upstream/*` PR branches from `origin/master@e347fb5` for the highest-impact Wave 23–26 fixes (local only; NEVER `git push` until GitHub auth is restored).
+
 
 
 

@@ -180,7 +180,7 @@ def test_pr33d_boundary_validation_exact_256_byte_parity() -> None:
 
 
 def test_pr33d_format_form_param_exact_ascii_and_unicode_parity() -> None:
-    expected_map = {'"': "%22", "\\": "\\\\"}
+    expected_map = {'"': "%22", "\\": "\\\\", "\x7f": "%7F"}
     expected_map.update({chr(c): f"%{c:02X}" for c in range(0x1F + 1) if c != 0x1B})
 
     for cp in list(range(128)) + [0x0085, 0x00E9, 0x2028, 0x65E5, 0x1F600]:

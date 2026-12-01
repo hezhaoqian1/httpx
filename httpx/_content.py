@@ -9,6 +9,7 @@ from typing import (
     AsyncGenerator,
     AsyncIterable,
     AsyncIterator,
+    Awaitable,
     Callable,
     Generator,
     Iterable,
@@ -59,7 +60,11 @@ class IteratorByteStream(SyncByteStream):
         self._iter_gen: Generator[bytes, None, None] | None = None
         self._closed = False
         self._rewind: tuple[Callable[[int], Any], int] | None = None
-        if hasattr(stream, "read"):
+        read_method = getattr(stream, "read", None)
+        self._read: Callable[[int], bytes] | None = (
+            read_method if callable(read_method) else None
+        )
+        if self._read is not None:
             tell = getattr(stream, "tell", None)
             seek = getattr(stream, "seek", None)
             if callable(seek) and callable(tell):
@@ -70,7 +75,7 @@ class IteratorByteStream(SyncByteStream):
                     pass
         self._is_one_shot = (
             self._rewind is None
-            if hasattr(stream, "read")
+            if self._read is not None
             else isinstance(stream, collections.abc.Iterator)
         )
 
@@ -89,13 +94,13 @@ class IteratorByteStream(SyncByteStream):
                 seek(offset)
 
         self._is_stream_consumed = True
-        if hasattr(self._stream, "read"):
+        if self._read is not None:
             # File-like interfaces should use 'read' directly.
             try:
-                chunk = self._stream.read(self.CHUNK_SIZE)
+                chunk = self._read(self.CHUNK_SIZE)
                 while chunk:
                     yield chunk
-                    chunk = self._stream.read(self.CHUNK_SIZE)
+                    chunk = self._read(self.CHUNK_SIZE)
             finally:
                 self._iter_gen = None
         else:
@@ -139,7 +144,11 @@ class AsyncIteratorByteStream(AsyncByteStream):
         self._stream = stream
         self._is_stream_consumed = False
         self._is_generator = inspect.isasyncgen(stream)
-        self._is_one_shot = hasattr(stream, "aread") or isinstance(
+        aread_method = getattr(stream, "aread", None)
+        self._aread: Callable[[int], Awaitable[bytes]] | None = (
+            aread_method if callable(aread_method) else None
+        )
+        self._is_one_shot = self._aread is not None or isinstance(
             stream, collections.abc.AsyncIterator
         )
         self._aiter_gen: AsyncGenerator[bytes, None] | None = None
@@ -156,13 +165,13 @@ class AsyncIteratorByteStream(AsyncByteStream):
             raise StreamConsumed()
 
         self._is_stream_consumed = True
-        if hasattr(self._stream, "aread"):
+        if self._aread is not None:
             # File-like interfaces should use 'aread' directly.
             try:
-                chunk = await self._stream.aread(self.CHUNK_SIZE)
+                chunk = await self._aread(self.CHUNK_SIZE)
                 while chunk:
                     yield chunk
-                    chunk = await self._stream.aread(self.CHUNK_SIZE)
+                    chunk = await self._aread(self.CHUNK_SIZE)
             finally:
                 self._aiter_gen = None
         else:
@@ -325,6 +334,8 @@ def encode_multipart_data(
 
 
 def encode_text(text: str) -> tuple[dict[str, str], ByteStream]:
+    if not isinstance(text, str):
+        raise TypeError(f"Expected str for 'text', got {type(text).__name__}.")
     body = text.encode("utf-8")
     content_length = str(len(body))
     content_type = "text/plain; charset=utf-8"
@@ -333,6 +344,8 @@ def encode_text(text: str) -> tuple[dict[str, str], ByteStream]:
 
 
 def encode_html(html: str) -> tuple[dict[str, str], ByteStream]:
+    if not isinstance(html, str):
+        raise TypeError(f"Expected str for 'html', got {type(html).__name__}.")
     body = html.encode("utf-8")
     content_length = str(len(body))
     content_type = "text/html; charset=utf-8"

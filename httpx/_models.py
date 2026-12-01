@@ -19,6 +19,7 @@ import idna
 
 from ._content import ByteStream, UnattachedStream, encode_request, encode_response
 from ._decoders import (
+    _DEFAULT_DECODE_CHUNK_SIZE,
     _DISALLOWED_TEXT_ENCODINGS,
     SUPPORTED_DECODERS,
     ByteChunker,
@@ -28,6 +29,7 @@ from ._decoders import (
     MultiDecoder,
     TextChunker,
     TextDecoder,
+    _is_streaming_decoder,
     _validate_chunk_size,
 )
 from ._exceptions import (
@@ -1846,43 +1848,83 @@ class Response:
 
             if chunk_size is None:
                 with request_context(request=self._request):
-                    with _closing_iter(self.iter_raw()) as raw_stream:
-                        for raw_bytes in raw_stream:
-                            decoded = decoder.decode(raw_bytes)
-                            decoded_chunk = (
+                    if _is_streaming_decoder(decoder):
+                        with _closing_iter(self.iter_raw()) as raw_stream:
+                            for raw_bytes in raw_stream:
+                                for decoded in decoder._iter_decode(
+                                    raw_bytes, _DEFAULT_DECODE_CHUNK_SIZE
+                                ):
+                                    yield (
+                                        decoded
+                                        if type(decoded) is bytes
+                                        else _snapshot_bytes(decoded)
+                                    )
+                        for decoded in decoder._iter_flush(_DEFAULT_DECODE_CHUNK_SIZE):
+                            yield (
                                 decoded
                                 if type(decoded) is bytes
                                 else _snapshot_bytes(decoded)
                             )
-                            if decoded_chunk:
-                                yield decoded_chunk
-                    decoded = decoder.flush()
-                    flushed_chunk = (
-                        decoded if type(decoded) is bytes else _snapshot_bytes(decoded)
-                    )
-                    if flushed_chunk:
-                        yield flushed_chunk
+                    else:
+                        with _closing_iter(self.iter_raw()) as raw_stream:
+                            for raw_bytes in raw_stream:
+                                decoded = decoder.decode(raw_bytes)
+                                decoded_chunk = (
+                                    decoded
+                                    if type(decoded) is bytes
+                                    else _snapshot_bytes(decoded)
+                                )
+                                if decoded_chunk:
+                                    yield decoded_chunk
+                        decoded = decoder.flush()
+                        flushed_chunk = (
+                            decoded
+                            if type(decoded) is bytes
+                            else _snapshot_bytes(decoded)
+                        )
+                        if flushed_chunk:
+                            yield flushed_chunk
             else:
                 chunker = ByteChunker(chunk_size=chunk_size)
                 with request_context(request=self._request):
-                    with _closing_iter(self.iter_raw()) as raw_stream:
-                        for raw_bytes in raw_stream:
-                            decoded = decoder.decode(raw_bytes)
-                            decoded_chunk = (
+                    if _is_streaming_decoder(decoder):
+                        decode_limit = max(chunk_size, _DEFAULT_DECODE_CHUNK_SIZE)
+                        with _closing_iter(self.iter_raw()) as raw_stream:
+                            for raw_bytes in raw_stream:
+                                for decoded in decoder._iter_decode(
+                                    raw_bytes, decode_limit
+                                ):
+                                    decoded_chunk = (
+                                        decoded
+                                        if type(decoded) is bytes
+                                        else _snapshot_bytes(decoded)
+                                    )
+                                    yield from chunker._iter_decode(decoded_chunk)
+                        for decoded in decoder._iter_flush(decode_limit):
+                            flushed_chunk = (
                                 decoded
                                 if type(decoded) is bytes
                                 else _snapshot_bytes(decoded)
                             )
-                            for chunk in chunker.decode(decoded_chunk):
-                                yield chunk
-                    decoded = decoder.flush()
-                    flushed_chunk = (
-                        decoded if type(decoded) is bytes else _snapshot_bytes(decoded)
-                    )
-                    for chunk in chunker.decode(flushed_chunk):
-                        yield chunk
-                    for chunk in chunker.flush():
-                        yield chunk
+                            yield from chunker._iter_decode(flushed_chunk)
+                    else:
+                        with _closing_iter(self.iter_raw()) as raw_stream:
+                            for raw_bytes in raw_stream:
+                                decoded = decoder.decode(raw_bytes)
+                                decoded_chunk = (
+                                    decoded
+                                    if type(decoded) is bytes
+                                    else _snapshot_bytes(decoded)
+                                )
+                                yield from chunker._iter_decode(decoded_chunk)
+                        decoded = decoder.flush()
+                        flushed_chunk = (
+                            decoded
+                            if type(decoded) is bytes
+                            else _snapshot_bytes(decoded)
+                        )
+                        yield from chunker._iter_decode(flushed_chunk)
+                    yield from chunker.flush()
 
     def iter_text(self, chunk_size: int | None = None) -> typing.Iterator[str]:
         """
@@ -2167,41 +2209,86 @@ class Response:
 
             if chunk_size is None:
                 with request_context(request=self._request):
-                    async with _aclosing_iter(self.aiter_raw()) as raw_stream:
-                        async for raw_bytes in raw_stream:
-                            decoded = decoder.decode(raw_bytes)
-                            decoded_chunk = (
+                    if _is_streaming_decoder(decoder):
+                        async with _aclosing_iter(self.aiter_raw()) as raw_stream:
+                            async for raw_bytes in raw_stream:
+                                for decoded in decoder._iter_decode(
+                                    raw_bytes, _DEFAULT_DECODE_CHUNK_SIZE
+                                ):
+                                    yield (
+                                        decoded
+                                        if type(decoded) is bytes
+                                        else _snapshot_bytes(decoded)
+                                    )
+                        for decoded in decoder._iter_flush(_DEFAULT_DECODE_CHUNK_SIZE):
+                            yield (
                                 decoded
                                 if type(decoded) is bytes
                                 else _snapshot_bytes(decoded)
                             )
-                            if decoded_chunk:
-                                yield decoded_chunk
-                    decoded = decoder.flush()
-                    flushed_chunk = (
-                        decoded if type(decoded) is bytes else _snapshot_bytes(decoded)
-                    )
-                    if flushed_chunk:
-                        yield flushed_chunk
+                    else:
+                        async with _aclosing_iter(self.aiter_raw()) as raw_stream:
+                            async for raw_bytes in raw_stream:
+                                decoded = decoder.decode(raw_bytes)
+                                decoded_chunk = (
+                                    decoded
+                                    if type(decoded) is bytes
+                                    else _snapshot_bytes(decoded)
+                                )
+                                if decoded_chunk:
+                                    yield decoded_chunk
+                        decoded = decoder.flush()
+                        flushed_chunk = (
+                            decoded
+                            if type(decoded) is bytes
+                            else _snapshot_bytes(decoded)
+                        )
+                        if flushed_chunk:
+                            yield flushed_chunk
             else:
                 chunker = ByteChunker(chunk_size=chunk_size)
                 with request_context(request=self._request):
-                    async with _aclosing_iter(self.aiter_raw()) as raw_stream:
-                        async for raw_bytes in raw_stream:
-                            decoded = decoder.decode(raw_bytes)
-                            decoded_chunk = (
+                    if _is_streaming_decoder(decoder):
+                        decode_limit = max(chunk_size, _DEFAULT_DECODE_CHUNK_SIZE)
+                        async with _aclosing_iter(self.aiter_raw()) as raw_stream:
+                            async for raw_bytes in raw_stream:
+                                for decoded in decoder._iter_decode(
+                                    raw_bytes, decode_limit
+                                ):
+                                    decoded_chunk = (
+                                        decoded
+                                        if type(decoded) is bytes
+                                        else _snapshot_bytes(decoded)
+                                    )
+                                    for chunk in chunker._iter_decode(decoded_chunk):
+                                        yield chunk
+                        for decoded in decoder._iter_flush(decode_limit):
+                            flushed_chunk = (
                                 decoded
                                 if type(decoded) is bytes
                                 else _snapshot_bytes(decoded)
                             )
-                            for chunk in chunker.decode(decoded_chunk):
+                            for chunk in chunker._iter_decode(flushed_chunk):
                                 yield chunk
-                    decoded = decoder.flush()
-                    flushed_chunk = (
-                        decoded if type(decoded) is bytes else _snapshot_bytes(decoded)
-                    )
-                    for chunk in chunker.decode(flushed_chunk):
-                        yield chunk
+                    else:
+                        async with _aclosing_iter(self.aiter_raw()) as raw_stream:
+                            async for raw_bytes in raw_stream:
+                                decoded = decoder.decode(raw_bytes)
+                                decoded_chunk = (
+                                    decoded
+                                    if type(decoded) is bytes
+                                    else _snapshot_bytes(decoded)
+                                )
+                                for chunk in chunker._iter_decode(decoded_chunk):
+                                    yield chunk
+                        decoded = decoder.flush()
+                        flushed_chunk = (
+                            decoded
+                            if type(decoded) is bytes
+                            else _snapshot_bytes(decoded)
+                        )
+                        for chunk in chunker._iter_decode(flushed_chunk):
+                            yield chunk
                     for chunk in chunker.flush():
                         yield chunk
 

@@ -212,6 +212,13 @@ User directives logged:
 1. **Wave 26 Complete (`PR-51A..PR-51D`)**: Resolved all 9 live-reproduced outer-boundary audit findings (`db9235f` ASGI/WSGI response-header validation, `513d239` `Cookies` `Mapping`/type validation & pre-send stream cleanup in `_client.py`/`_api.py`, `27e50a8` multipart rewind truncation/`files` validation/callable `read`&`aread`/`text`&`html` checks/DEL `%7F`, `b312540` CLI `RecursionError`/`ImportError`/non-`str` download names), all independently `APPROVE`d by `7a97d618` with 100% modified/lab branch coverage and **`4,671 passed / 1 skipped / 0 failed`** offline (242 commits ahead of `e347fb5`). `_decoders.py` independently re-confirmed 0 bugs.
 2. **Wave 27 Direction**: Run a post-Wave-26 `cProfile` / allocation audit on `httpx`-owned request/response hot paths (target measurable `httpx`-owned speedup if any exists with 100% compatibility) and cut a clean local batch of standalone `upstream/*` PR branches from `origin/master@e347fb5` for the highest-impact Wave 23–26 fixes (local only; NEVER `git push` until GitHub auth is restored).
 
+## 2026-12-02 02:16 (+08:00) — Wave 27 Completion, Updated `SUBAGENT_POLICY.md` Reuse Mandate & Heartbeat Rebuild
+1. **Subagent Reuse Policy Reaffirmed & Strengthened (`D:\oss-labs\SUBAGENT_POLICY.md`)**: Per user directive withdrawing time-based subagent rotation, persistently reuse the same role-pinned subagent (`7a97d618-2c5f-436b-a615-0dab6bdcc853`, `Model: "inherit"`) across multiple consecutive waves to accumulate deep project context; replace ONLY on (1) clear context exhaustion/forgetting/compaction loops, (2) 2 consecutive zero-output stalled rounds, or (3) a complete switch to an unrelated domain.
+2. **Heartbeat Rebuilt After Server Restart**: Recreated 15-minute silent daemon heartbeat (`99aceff7-d9d9-4f79-9fdd-88915c7c2cdd/task-1362`, `*/15 * * * *`, `IsDaemon: true`).
+3. **Wave 27 Complete**:
+   - **Part A (`bf721a5`, `PR-52A`)**: Landed verified `httpx`-owned hot-path optimizations (`_normalize_timeout_extension` `4.17×`, `Cookies.extract_cookies` `1.44×`, single-shot `BaseClient.build_request` `1.24×`, allocation-free `Request._prepare` + `ParseResult.netloc`), `7a97d618` 1st-try `APPROVE`, **`4,678 passed / 1 skipped / 0 failed`** offline (244 commits ahead of `e347fb5`).
+   - **Part B (`#34..#39`)**: Cut 6 standalone local `upstream/*` PR branches directly on `origin/master@e347fb5` (total **39** ready local branches), all 6 verified and independently **`VERDICT: APPROVE`**d by `7a97d618` (catching & fixing `CookieTypes` `Mapping[str, str]` in `#38` `993c729` for full upstream `mypy httpx tests` 60-file cleanliness). Local only; no `git push`.
+
 
 
 

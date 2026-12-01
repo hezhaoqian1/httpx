@@ -1,18 +1,28 @@
-# 会话交接与最新状态（2026-12-02 00:52 +08:00）
+# 会话交接与最新状态（2026-12-02 02:16 +08:00）
 
 ## 0. 仓库与铁律
-- **工作区 / 分支**：`D:\oss-labs\httpx`，分支 `ai-lab/httpx-hardening`（基于 `encode/httpx@e347fb5`，HTTPX `0.29.0`；含 Wave 24 + Wave 25 + Wave 26 本地共领先上游 **242 commits**，全量离线回归 **`4,671 passed, 1 skipped, 0 failed`**）。
+- **工作区 / 分支**：`D:\oss-labs\httpx`，分支 `ai-lab/httpx-hardening`（基于 `encode/httpx@e347fb5`，HTTPX `0.29.0`；含 Wave 24–27 本地共领先上游 **244 commits**，全量离线回归 **`4,678 passed, 1 skipped, 0 failed`**，本地可推送 `upstream/*` 独立 PR 分支共 **39 个**）。
 - **硬约束**：
   1. **只做本地提交，严禁 `git push`**（用户 GitHub 登录未恢复，且永不推 `origin`）。
   2. **严禁修改 `httpcore` 或 `venv/`**（上游 `httpcore` 问题统一写入 `HOURLY_BRIEF.md` Section 6F）。
-  3. **子代理模型**：派子代理一律使用 `Model: "inherit"`（不单独指定模型），遵循 `D:\oss-labs\SUBAGENT_POLICY.md` 复用常驻角色会话。
+  3. **子代理模型与长期复用（2026-12-02 更新）**：派子代理一律使用 `Model: "inherit"`；遵循最新 `D:\oss-labs\SUBAGENT_POLICY.md`，**严禁按运行时间或里程碑更换子代理**，同角色多轮长期复用攒深度上下文，仅在「上下文明显吃紧/忘事」「连续两轮零产出卡死」「彻底换赛道」三种情况下才先写交接再换。
   4. **单提交门禁**：RED 先行复现 → 修复（Sync/Async 1:1 对等）→ `ruff format --check` + `ruff check` + `mypy --strict httpx <new_test>`（`httpx/` 保持 `5 typed / 0 bare # type: ignore`，`_models.py`/`_auth.py` 0 裸 `assert`）→ 修改行与新增 lab 测试 **100% 语句+分支覆盖** → 独立只读 `research` 子代理 `VERDICT: APPROVE` → 全量离线单进程 `pytest` → 清理 `test`/`.coverage` → 本地提交。
 - **当前常驻子代理与心跳**：
-  - 上一任常驻只读评审员（`research`，`Model: inherit`）：`45056b4a-bea2-4de5-ade5-46889c05561b` — **已完成交接并按用户指示退休（2026-12-01 23:20）**：完成了 Wave 24 全部 5 项提交（`PR-49A..E`）复审（全 `VERDICT: APPROVE`）、Wave 25 4 面源码深度审计（实锤 8 项真问题）、以及 `PR-50A` (`f6f67bf`) 和 `PR-50B` (`fb56f2f`) 的 `VERDICT: APPROVE`，无未完成任务。
-  - 新任常驻只读评审员（`research`，`Model: inherit`）：`7a97d618-2c5f-436b-a615-0dab6bdcc853`（自 `PR-50C` 审查起接棒，已完成 `PR-50C` `APPROVE`、Wave 26 外层边界全量审计（实锤 9 项并确认 `_decoders.py` 0 缺陷）及 `PR-51A..PR-51D` 全部 4 项 `VERDICT: APPROVE`，状态 `idle`）。
-  - 15 分钟静默心跳：`99aceff7-d9d9-4f79-9fdd-88915c7c2cdd/task-456`（`*/15 * * * *`，`IsDaemon: true`）。
+  - 上一任常驻只读评审员（`research`，`Model: inherit`）：`45056b4a-bea2-4de5-ade5-46889c05561b` — 已完成交接并退休（2026-12-01 23:20）。
+  - 当前常驻只读评审员（`research`，`Model: inherit`）：**`7a97d618-2c5f-436b-a615-0dab6bdcc853`**（已审过 `PR-50C`、Wave 26 审计 + `PR-51A..D`、`PR-52A`、及 `upstream/*` `#34..#39` 全部 `VERDICT: APPROVE`，状态 `idle` — **持续长期复用**）。
+  - 15 分钟静默心跳：**`99aceff7-d9d9-4f79-9fdd-88915c7c2cdd/task-1362`**（`*/15 * * * *`，`IsDaemon: true`，重启后新建）。
 
-## 1. Wave 26 全部完成（`PR-51A..PR-51D`，4 项本地提交，9 项实锤外层边界缺陷全清）
+## 1. Wave 27 全部完成（`PR-52A` + 6 个新本地 `upstream/*` PR 分支 `#34..#39`）
+- `bf721a5` **`PR-52A`**：基于 `cProfile` 剖析落地 4 处 `httpx` 自有热路径优化——`_normalize_timeout_extension` `dict[str, float]` 快路径（`-76.1% / 4.17×`）、`Cookies.extract_cookies` 仅解 `Set-Cookie`/`Set-Cookie2`（`-30.7% / 1.44×`）、`BaseClient.build_request` 单次合并 `base_url` + `/path` + `params`（`-19.3% / 1.24×`）、`Request._prepare` 免集合分配 + `ParseResult.netloc` 免列表拼接（`7a97d618` 首轮 `APPROVE`，**`4,678 passed`**，3 轮环回实测无退化）。
+- **新增 6 个本地 `upstream/*` 独立 PR 分支（均基于 `e347fb5`，零实验文档，全过 `7a97d618` `VERDICT: APPROVE`，总数 `33 → 39`）**：
+  - `#34` `upstream/fix-cli-json-import-and-download-name` (`9562cd7`)
+  - `#35` `upstream/fix-auth-fail-closed-mode-mismatch` (`48124e2`)
+  - `#36` `upstream/fix-event-hooks-validation` (`cee1ed4`)
+  - `#37` `upstream/fix-manual-redirect-auth-isolation` (`1b6fb2f`)
+  - `#38` `upstream/fix-cookies-type-and-presend-stream-cleanup` (`993c729`，顺带修复上游 `httpx/_types.py` `CookieTypes` 为 `Mapping[str, str]`，`mypy httpx tests` 60 文件全绿)
+  - `#39` `upstream/fix-proxy-auth-and-sni-isolation` (`617487b`)
+
+## 2. Wave 26 全部完成（`PR-51A..PR-51D`，4 项本地提交，9 项实锤外层边界缺陷全清）
 - `db9235f` **`PR-51A`**：ASGI 响应消息/头容器与逐项类型校验（拒绝 `str`/`bytes`/`bytearray`/`memoryview`/`Mapping`）+ RFC 9110 头名与 `\r`/`\n`/`\x00` 原子拒收；WSGI 头键值 `str` 校验与 RFC 9110 头名校验（`4,634 passed`）。
 - `513d239` **`PR-51B`**：`Cookies.__init__` / `_scope_cookies_for_url` 支持任意 `Mapping` 并对非法类型抛 `TypeError`；`Client`/`AsyncClient` `request`/`stream`（含 `-W error` 下的 `DeprecationWarning`）及 `_api.py` `request`/`stream` 发送前异常确定性单次关闭 `content` 流（`4,644 passed`）。
 - `27e50a8` **`PR-51C`**：`FileField._rewind_for_read` 在 `seek(0)` 失败且 `tell() != 0` 时重抛防静默截断；`_iter_file_items` 校验 `files` 容器与非 `Mapping` 元素；`IteratorByteStream`/`AsyncIteratorByteStream` 校验 `.read`/`.aread` 可调用；`encode_text`/`encode_html` 校验 `str`；multipart 参数转义 DEL `0x7F -> %7F`（`4,667 passed`）。

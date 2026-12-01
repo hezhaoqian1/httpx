@@ -1,6 +1,6 @@
 # HTTPX Hardening Lab — Executive Overview & Hourly Brief
 
-- **Updated**: `2026-12-02 00:52 +08:00` | **Branch**: `ai-lab/httpx-hardening` (base `encode/httpx@e347fb5`, HTTPX `0.29.0`; **242 commits** ahead of `e347fb5`, **4,671 passed / 1 skipped / 0 failed** offline; fork remote `github` push paused until local credentials are restored)
+- **Updated**: `2026-12-02 02:16 +08:00` | **Branch**: `ai-lab/httpx-hardening` (base `encode/httpx@e347fb5`, HTTPX `0.29.0`; **244 commits** ahead of `e347fb5`, **4,678 passed / 1 skipped / 0 failed** offline; fork remote `github` push paused until local credentials are restored)
 - **Quality Gate**: Every commit passes `ruff format --diff`, `ruff check`, `mypy --strict` (**5 typed / 0 bare `# type: ignore`** in `httpx/`), single-process `pytest` + **100% stmt+branch coverage** on modified/lab lines, AND explicit independent read-only reviewer `VERDICT: APPROVE`.
 
 > ## Executive Summary (Relative to Upstream `encode/httpx@e347fb5`)
@@ -13,11 +13,11 @@
 > - **Static Typing & Complexity (`PR-11`)**: Eliminated 5 of 10 `# type: ignore`s (**0 bare ignores** in `httpx/`), fixed CLI empty-`cookies` `DeprecationWarning` (`tests/test_main.py` 10/10 green), slashed `urlparse` cyclomatic complexity **`50 → 16 (-68%)`**.
 > - **Decoder Exception-Swallowing Audit — Final Conclusion (CLOSED, 0 Remaining Paths)**: Exhaustive audit of `httpx/_decoders.py`, `httpx/_models.py`, and all 155 `except`/`errors=` sites across `httpx/` plus adversarial live probes (1-byte same/next-chunk trailing `0x00`/`0x06`/`0xff`, multi-member truncation, corrupt CRC/ISIZE/Adler-32/xxhash, Zstd skippable+garbage, split-chunk BOM-less UTF-16/32, non-text/disallowed codecs) confirmed **all discovered swallowing/silent-degradation paths are fixed and closed** across PR-15A (`86bba3a`), PR-15B (`131339b`), and PR-17B (`5e39b75`); every corrupt/truncated stream raises `DecodingError`/`LookupError` and closes the underlying stream deterministically.
 > - **Ready to Submit Upstream Right Now**:
->   - **33 standalone `encode/httpx` PR branches cut cleanly from `origin/master@e347fb5`** (3 already pushed to `github` fork + 30 locally verified & `APPROVE`d, ready to push once GCM re-auth completes): see Section 1 below and [UPSTREAM_CANDIDATES.md](file:///D:/oss-labs/httpx/UPSTREAM_CANDIDATES.md).
+>   - **39 standalone `encode/httpx` PR branches cut cleanly from `origin/master@e347fb5`** (3 already pushed to `github` fork + 36 locally verified & `APPROVE`d, ready to push once GCM re-auth completes): see Section 1 below and [UPSTREAM_CANDIDATES.md](file:///D:/oss-labs/httpx/UPSTREAM_CANDIDATES.md).
 >   - **Full upstream candidate catalogue + `encode/httpcore` unified patch (`D3`) & `agronholm/anyio` proposal (`D2`)**: documented with reproducers, risk matrices, and benchmarks in [UPSTREAM_CANDIDATES.md](file:///D:/oss-labs/httpx/UPSTREAM_CANDIDATES.md).
 
 ## 1. Standalone Upstream PR Branches Cut on `origin/master@e347fb5` (Ready for `encode/httpx` PRs)
-All **33** branches are cut directly from latest upstream `origin/master` (`e347fb5`), contain zero lab docs, passed `ruff`, `mypy --strict`, 100% modified-line coverage, upstream offline pytest, and independent read-only reviewer `VERDICT: APPROVE` (never pushed to `origin`):
+All **39** branches are cut directly from latest upstream `origin/master` (`e347fb5`), contain zero lab docs, passed `ruff`, `mypy --strict`, 100% modified-line coverage, upstream offline pytest, and independent read-only reviewer `VERDICT: APPROVE` (never pushed to `origin`):
 
 | # | Branch | Commit | Scope | Upstream Offline Pytest | Push Status (`github`) |
 |---:|---|---|---|---|---|
@@ -54,6 +54,12 @@ All **33** branches are cut directly from latest upstream `origin/master` (`e347
 | 31 | `upstream/fix-nonseekable-gzip-upload-truncation` | `1187bc9` | `httpx/_utils.py`, `httpx/_multipart.py`, `tests/test_utils.py`, `tests/test_multipart.py`, `tests/test_content.py` | **952 passed** | Local ready |
 | 32 | `upstream/fix-cookiejar-thread-safety` | `945c06f` | `httpx/_models.py`, `tests/models/test_cookies.py` | **141 passed** | Local ready |
 | 33 | `upstream/fix-bytestream-subclass-cleanup` | `8c04a7d` | `httpx/_models.py`, `tests/models/test_requests.py` | **296 passed, 1 skipped** | Local ready |
+| 34 | `upstream/fix-cli-json-import-and-download-name` | `9562cd7` | `httpx/_main.py`, `tests/test_main.py` | **14 passed** | Local ready |
+| 35 | `upstream/fix-auth-fail-closed-mode-mismatch` | `48124e2` | `httpx/_auth.py`, `httpx/_client.py`, `tests/client/test_auth.py` | **83 passed, 1 skipped** | Local ready |
+| 36 | `upstream/fix-event-hooks-validation` | `cee1ed4` | `httpx/_client.py`, `tests/client/test_event_hooks.py` | **13 passed** | Local ready |
+| 37 | `upstream/fix-manual-redirect-auth-isolation` | `1b6fb2f` | `httpx/_models.py`, `httpx/_client.py`, `tests/client/test_redirects.py` | **33 passed** | Local ready |
+| 38 | `upstream/fix-cookies-type-and-presend-stream-cleanup` | `993c729` | `httpx/_types.py`, `httpx/_models.py`, `httpx/_client.py`, `httpx/_api.py`, `tests/models/test_cookies.py`, `tests/client/test_client.py` | **57 passed (`mypy httpx tests` 60 files)** | Local ready |
+| 39 | `upstream/fix-proxy-auth-and-sni-isolation` | `617487b` | `httpx/_transports/default.py`, `httpx/_utils.py`, `tests/client/test_proxies.py`, `tests/test_utils.py` | **112 passed (`mypy httpx tests` 60 files)** | Local ready |
 
 ## 2. Formal 5-Round `httpcore` O(1) `AsyncConnectionPool` Prototype Proof (`proto_httpcore_pool.py --rounds 5 --profile`)
 Rotating paired same-process rounds against `127.0.0.1:0` `h11` loopback (`httpcore 1.0.9`, `aiohttp 3.14.5`, `trust_env=False`, zero edits to `venv/` or `httpx/`):
@@ -515,3 +521,18 @@ Completed all **5** Wave 24 security PRs (`PR-49A..PR-49E`, resolving all **9** 
   - `b312540` (**PR-51D**, `_main.py`, `test_pr51d_cli_resilience_hardening.py`): Finding `#6` — `print_response()` and `validate_json()` catch `(ValueError, RecursionError)` so deeply nested JSON payloads fall back to `response.text` or raise `click.BadParameter("Not valid JSON")`; added `_format_download_name()` handling missing/`None`/`bytes`/`bytearray`/`int` `.name` attributes safely with UTF-8 `errors="replace"` and `rich.markup.escape()`; `main()` catches `ImportError` alongside `(RequestError, InvalidURL, ValueError)` so missing optional deps (`h2`, `socksio`, etc.) print clean CLI errors (`7a97d618` 1st-try `APPROVE`, **`4,671 passed`**).
 - **Wave 27 Direction (Selected — Pending Only User Override)**:
   - **Direction Rationale**: After three consecutive hardening waves (Waves 23–26) landed major security and reliability defenses while the 33 `upstream/*` branches still stop at Wave 22, Wave 27 pairs a post-Wave-26 `cProfile`/allocation hot-path audit on `httpx`-owned code (`Client`/`AsyncClient` request/response/headers/cookies) with cutting a clean local batch of standalone `upstream/*` PR branches from `origin/master@e347fb5` for the highest-impact Wave 23–26 fixes (ready to push immediately once GitHub auth is restored).
+
+## 6K. Wave 27 (`PR-52A` + 6 New Standalone `upstream/*` PR Branches `#34..#39` — COMPLETE)
+- **Direction Rationale**: Paired a post-Wave-26 `cProfile`/allocation audit of `httpx`-owned hot paths with cutting 6 standalone local `upstream/*` PR branches on `origin/master@e347fb5` so Waves 24–26's highest-impact security/reliability fixes are push-ready while eliminating measurable Python CPU overhead in request construction, cookie extraction, and timeout validation.
+- **Part A — `httpx`-Owned Hot-Path Optimizations (`bf721a5`, `PR-52A`)**:
+  - `bf721a5` (**PR-52A**, `_urlparse.py`, `_urls.py`, `_client.py`, `_models.py`, `_transports/default.py`, `test_pr52a_hotpath_fastpaths_and_parity.py`):
+    - `_normalize_timeout_extension`: added `type(timeout) is dict` + IEEE-754-safe `0.0 <= value <= _MAX_FINITE_TIMEOUT` fast path (**`-76.1%` / `4.17×` faster**, `48.5 ms → 11.6 ms` per 50k calls).
+    - `Cookies.extract_cookies`: added `__slots__` `_CookieHeadersInfo`/`_FastCookieCompatResponse` decoding only `Set-Cookie`/`Set-Cookie2` for exact `CookieJar`/`_StrictCookieJar` without instance overrides (reusing single existing `# type: ignore[arg-type]`, keeping `httpx/` at **5 typed / 0 bare**; **`-30.7%` / `1.44×` faster**, `300.4 ms → 208.1 ms` per 10k 12-header responses).
+    - `BaseClient.build_request` + `_encode_query_dict_fast`: single-shot `base_url` + `/path` + `params` merge avoiding duplicate `URL`/`ParseResult`/`_check_url_length` & intermediate `QueryParams` (**`-19.3%` / `1.24×` faster**, `163.2 ms → 131.7 ms` per 30k calls).
+    - `Request._prepare` (bodyless non-POST/PUT/PATCH allocation-free `Host` check) + `ParseResult.netloc` (no temporary list/join).
+    - **Verification**: `180 passed`, **100% stmt+branch coverage** on all modified lines & `test_pr52a` (`157/157 + 6/6`), `7a97d618` 1st-try **`VERDICT: APPROVE`** (471 passed across 17 suites + exhaustive ASCII/Unicode/RFC 2965/IEEE-754 fuzzing with 0 divergences), full offline regression **`4,678 passed / 1 skipped / 0 failed`**, post-`PR-52A` 3-round `bench_e2e_loopback.py` verified clean (`256 KiB multipart 87.5 / 64.8 MB/s`, `2 MiB gzip 156.1 / 133.6 MB/s`).
+- **Part B — 6 New Standalone `origin/master@e347fb5` Upstream PR Branches (`#34..#39`, Total `33 → 39` Local Ready)**:
+  - All 6 branches are single clean commits directly on `e347fb5`, zero lab docs / `tests/lab/`, passed `ruff`, `mypy --strict` (full `mypy httpx tests` 60 files on `#38`/`#39`), 100% modified-line branch coverage, targeted upstream pytest, AND independent read-only `7a97d618` **`VERDICT: APPROVE` (6/6)**:
+    - `#34` `upstream/fix-cli-json-import-and-download-name` (`9562cd7`), `#35` `upstream/fix-auth-fail-closed-mode-mismatch` (`48124e2`), `#36` `upstream/fix-event-hooks-validation` (`cee1ed4`), `#37` `upstream/fix-manual-redirect-auth-isolation` (`1b6fb2f`), `#38` `upstream/fix-cookies-type-and-presend-stream-cleanup` (`993c729`, incl. `CookieTypes` `Mapping[str, str]` fix caught by `7a97d618`!), `#39` `upstream/fix-proxy-auth-and-sni-isolation` (`617487b`).
+- **Wave 28 Candidate Direction**:
+  - Sync `CookieTypes` (`Mapping[str, str]`) back to `ai-lab/httpx-hardening`'s `httpx/_types.py` + run a focused deep audit with persistent reviewer `7a97d618` across the remaining core utility/config/URL/cookie edge surfaces (`httpx/_urls.py`, `httpx/_urlparse.py`, `httpx/_config.py`, `httpx/_utils.py`, plus `Cookies(["ab"])` / `Cookies([{"a":"1","b":"2"}])` list-item validation).

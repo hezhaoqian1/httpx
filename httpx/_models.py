@@ -8,6 +8,7 @@ import ipaddress
 import json as jsonlib
 import re
 import threading
+import time
 import typing
 import urllib.parse
 import urllib.request
@@ -1005,6 +1006,8 @@ class Headers(typing.MutableMapping[str, str]):
 
 
 class Request:
+    _cookie_header_snapshot: tuple[str, tuple[Cookie, ...]] | None = None
+
     def __init__(
         self,
         method: str,
@@ -2514,6 +2517,12 @@ class _StrictCookiePolicy(DefaultCookiePolicy):
     protections.
     """
 
+    def return_ok(self, cookie: Cookie, request: urllib.request.Request) -> bool:
+        ok = super().return_ok(cookie, request)
+        if ok and isinstance(request, Cookies._CookieCompatRequest):
+            request._matched_cookies.append(cookie)
+        return ok
+
     def return_ok_domain(self, cookie: Cookie, request: urllib.request.Request) -> bool:
         if cookie.domain == "":
             return super().return_ok_domain(cookie, request)
@@ -2583,6 +2592,14 @@ _STDLIB_COOKIE_FROM_TUPLE: typing.Callable[
     ],
     Cookie | None,
 ] = CookieJar.__dict__["_cookie_from_cookie_tuple"]
+_STDLIB_COOKIES_FOR_REQUEST: typing.Callable[
+    [CookieJar, urllib.request.Request],
+    list[Cookie],
+] = CookieJar.__dict__["_cookies_for_request"]
+_STDLIB_COOKIE_ATTRS: typing.Callable[
+    [CookieJar, list[Cookie]],
+    list[str],
+] = CookieJar.__dict__["_cookie_attrs"]
 
 
 class _StrictCookieJar(CookieJar):
@@ -2911,7 +2928,36 @@ class Cookies(typing.MutableMapping[str, str]):
             return
 
         urllib_request = self._CookieCompatRequest(request)
+        if type(self.jar) is CookieJar and not isinstance(
+            getattr(self.jar, "_policy", None), _StrictCookiePolicy
+        ):
+            with _cookie_jar_lock(self.jar):
+                policy = self.jar.__dict__["_policy"]
+                policy._now = self.jar.__dict__["_now"] = int(time.time())
+                matched = list(_STDLIB_COOKIES_FOR_REQUEST(self.jar, urllib_request))
+                attrs = _STDLIB_COOKIE_ATTRS(self.jar, matched)
+                if attrs and not urllib_request.has_header("Cookie"):
+                    urllib_request.add_unredirected_header("Cookie", "; ".join(attrs))
+                if (
+                    policy.rfc2965
+                    and not policy.hide_cookie2
+                    and not urllib_request.has_header("Cookie2")
+                    and any(cookie.version != 1 for cookie in matched)
+                ):
+                    urllib_request.add_unredirected_header("Cookie2", '$Version="1"')
+            self.jar.clear_expired_cookies()
+            cookie_header = urllib_request._cookie_header_value
+            if cookie_header is not None and matched:
+                request._cookie_header_snapshot = (cookie_header, tuple(matched))
+            return
+
         self.jar.add_cookie_header(urllib_request)
+        cookie_header = urllib_request._cookie_header_value
+        if cookie_header is not None and urllib_request._matched_cookies:
+            request._cookie_header_snapshot = (
+                cookie_header,
+                tuple(urllib_request._matched_cookies),
+            )
 
     def set(self, name: str, value: str, domain: str = "", path: str = "/") -> None:
         """
@@ -3114,6 +3160,8 @@ class Cookies(typing.MutableMapping[str, str]):
         def __init__(self, request: Request) -> None:
             self.request = request
             self._removed_headers: set[str] | None = None
+            self._matched_cookies: list[Cookie] = []
+            self._cookie_header_value: str | None = None
             compat_url = request.url
             if compat_url._uri_reference.userinfo:
                 compat_url = compat_url.copy_with(userinfo=None)
@@ -3179,6 +3227,8 @@ class Cookies(typing.MutableMapping[str, str]):
             if self._removed_headers is not None:
                 self._removed_headers.discard(key.capitalize())
             super().add_unredirected_header(key, value)
+            if key == "Cookie":
+                self._cookie_header_value = value
             self.request.headers[key] = value
 
         def remove_header(self, header_name: str) -> None:

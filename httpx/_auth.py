@@ -8,6 +8,7 @@ import threading
 import time
 import typing
 from base64 import b64encode
+from http.cookiejar import Cookie
 from urllib.parse import quote_from_bytes
 
 import idna
@@ -255,20 +256,9 @@ class _RevocationTrackingCookieJar(_StrictCookieJar):
         super().clear(domain, path, name)
 
 
-def _merge_response_cookies(request: Request, response: Response) -> None:
-    """
-    Merge any cookies set or revoked by a 401 response onto `request` without
-    clobbering unrelated pre-existing Cookie headers.
-    """
-    request_host = canonical_host(request.url.raw_host).decode("ascii").lower()
-    request_path = request.url.raw_path.partition(b"?")[0].decode("ascii")
-    tracker_jar = _RevocationTrackingCookieJar(
-        request_host,
-        request_path,
-        is_secure=request.url.scheme == "https",
-    )
-    tracker_cookies = Cookies(tracker_jar)
-    step_request = response._request or request
+def _extract_response_cookies_ordered(
+    target_cookies: Cookies, response: Response, step_request: Request
+) -> None:
     header_encoding = response.headers.encoding
     if header_encoding.lower() in _ASCII_COMPATIBLE_ENCODINGS:
         for raw_name, raw_val in response.headers.raw:
@@ -281,7 +271,7 @@ def _merge_response_cookies(request: Request, response: Response) -> None:
                     ),
                     request=step_request,
                 )
-                tracker_cookies.extract_cookies(step_response)
+                target_cookies.extract_cookies(step_response)
     else:
         for name, val in response.headers.multi_items():
             if name.lower() in ("set-cookie", "set-cookie2"):
@@ -290,9 +280,83 @@ def _merge_response_cookies(request: Request, response: Response) -> None:
                     headers=Headers([(name, val)], encoding="utf-8"),
                     request=step_request,
                 )
-                tracker_cookies.extract_cookies(step_response)
+                target_cookies.extract_cookies(step_response)
 
+
+def _merge_response_cookies(request: Request, response: Response) -> None:
+    """
+    Merge any cookies set or revoked by a 401 response onto `request` without
+    clobbering unrelated pre-existing Cookie headers or same-name cookies
+    scoped to other paths or domains.
+    """
+    request_host = canonical_host(request.url.raw_host).decode("ascii").lower()
+    step_request = response._request or request
     existing_cookies = request.headers.get_list("cookie")
+    snapshot = request._cookie_header_snapshot
+    if snapshot is not None and existing_cookies == [snapshot[0]]:
+        request_domain = f"[{request_host}]" if ":" in request_host else request_host
+        merged_jar = _StrictCookieJar(policy=_StrictCookiePolicy())
+        for cookie in snapshot[1]:
+            rest = dict(getattr(cookie, "_rest", {}))
+            domain = cookie.domain
+            domain_specified = cookie.domain_specified
+            domain_initial_dot = cookie.domain_initial_dot
+            if domain == "" and request_domain:
+                domain = request_domain
+                domain_specified = False
+                domain_initial_dot = False
+                rest["_httpx_host"] = request_host
+            elif (
+                not domain_specified
+                and request_domain
+                and "." not in request_domain
+                and domain.lower() == f"{request_domain}.local"
+            ):
+                domain = request_domain
+                rest["_httpx_host"] = request_host
+            merged_jar.set_cookie(
+                Cookie(
+                    version=cookie.version,
+                    name=cookie.name,
+                    value=cookie.value,
+                    port=cookie.port,
+                    port_specified=cookie.port_specified,
+                    domain=domain,
+                    domain_specified=domain_specified,
+                    domain_initial_dot=domain_initial_dot,
+                    path=cookie.path,
+                    path_specified=cookie.path_specified,
+                    secure=cookie.secure,
+                    expires=cookie.expires,
+                    discard=cookie.discard,
+                    comment=cookie.comment,
+                    comment_url=cookie.comment_url,
+                    rest=rest,
+                    rfc2109=cookie.rfc2109,
+                )
+            )
+        merged_cookies = Cookies(merged_jar)
+        _extract_response_cookies_ordered(merged_cookies, response, step_request)
+        probe_request = Request(request.method, request.url)
+        merged_cookies.set_cookie_header(request=probe_request)
+        merged_cookie_header = probe_request.headers.get("cookie")
+        if merged_cookie_header is not None:
+            request.headers["Cookie"] = merged_cookie_header
+            request._cookie_header_snapshot = probe_request._cookie_header_snapshot
+        else:
+            request.headers.pop("cookie", None)
+            request._cookie_header_snapshot = None
+        return
+
+    request_path = request.url.raw_path.partition(b"?")[0].decode("ascii")
+    tracker_jar = _RevocationTrackingCookieJar(
+        request_host,
+        request_path,
+        is_secure=request.url.scheme == "https",
+    )
+    tracker_cookies = Cookies(tracker_jar)
+    _extract_response_cookies_ordered(tracker_cookies, response, step_request)
+
     if not existing_cookies:
         tracker_cookies.set_cookie_header(request=request)
         return

@@ -434,24 +434,54 @@ class _AsyncIOStream(httpcore.AsyncNetworkStream):
                 "Nested TLS-in-TLS requires Python 3.11 or newer."
             )
 
+        if not isinstance(ssl_context, ssl.SSLContext):
+            await self.aclose()
+            raise TypeError(
+                "ssl_context is expected to be an instance of ssl.SSLContext, "
+                f"got {ssl_context!r}"
+            )
+        if server_hostname is not None and not isinstance(
+            server_hostname, (str, bytes)
+        ):
+            await self.aclose()
+            raise TypeError(
+                "server_hostname must be str, bytes, or None, "
+                f"got {type(server_hostname).__name__}."
+            )
+        if ssl_context.check_hostname and not server_hostname:
+            await self.aclose()
+            raise ValueError("check_hostname requires server_hostname")
+        if server_hostname is not None and not server_hostname:
+            await self.aclose()
+            raise ValueError(
+                "server_hostname cannot be an empty string or start with a leading dot."
+            )
+
         if proto.reading_paused:
             proto.reading_paused = False
             self._transport.resume_reading()
 
-        tls_kwargs: dict[str, typing.Any] = {}
-        if sys.version_info >= (3, 11):
-            tls_kwargs["ssl_shutdown_timeout"] = 1.0
-
-        proto.is_tls = True
-        coro = self._loop.start_tls(
-            self._transport,
-            proto,
-            ssl_context,
-            server_hostname=server_hostname,
-            server_side=False,
-            **tls_kwargs,
-        )
         try:
+            tls_kwargs: dict[str, typing.Any] = {}
+            if (
+                isinstance(timeout, (int, float))
+                and not isinstance(timeout, bool)
+                and math.isfinite(timeout)
+                and timeout > 0
+            ):
+                tls_kwargs["ssl_handshake_timeout"] = timeout
+            if sys.version_info >= (3, 11):
+                tls_kwargs["ssl_shutdown_timeout"] = 1.0
+
+            proto.is_tls = True
+            coro = self._loop.start_tls(
+                self._transport,
+                proto,
+                ssl_context,
+                server_hostname=server_hostname,
+                server_side=False,
+                **tls_kwargs,
+            )
             new_transport = await _await_with_timeout(
                 coro,
                 timeout,

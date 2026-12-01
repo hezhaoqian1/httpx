@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import os
+import sys
 import typing
 
 from ._models import Headers, _obfuscate_sensitive_headers
@@ -38,10 +39,11 @@ def create_ssl_context(
             context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
             context.verify_mode = ssl.CERT_REQUIRED
             context.check_hostname = True
-            if cafile or capath:
-                context.load_verify_locations(cafile=cafile, capath=capath)
-            else:
-                context.load_default_certs(ssl.Purpose.SERVER_AUTH)
+            if sys.version_info >= (3, 13):
+                context.verify_flags |= getattr(
+                    ssl, "VERIFY_X509_PARTIAL_CHAIN", 0
+                ) | getattr(ssl, "VERIFY_X509_STRICT", 0)
+            context.load_verify_locations(cafile=cafile, capath=capath)
             return context
         return ssl.create_default_context(cafile=cafile, capath=capath)
 
@@ -64,6 +66,10 @@ def create_ssl_context(
             "or `verify=ssl.create_default_context(capath=...)` instead."
         )
         warnings.warn(message, DeprecationWarning)
+        if not verify:
+            raise ValueError(
+                "Invalid 'verify' path: expected a non-empty file or directory path."
+            )
         if os.path.isdir(verify):
             ctx = _create_client_ssl_context(capath=verify)
         else:

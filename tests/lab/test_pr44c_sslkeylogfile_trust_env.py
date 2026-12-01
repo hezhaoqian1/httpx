@@ -58,7 +58,7 @@ def test_pr44c_create_ssl_context_trust_env_false_never_opens_keylog(
     _run_memory_tls_handshake(ctx_no_env, server_ctx)
     assert not keylog_path.exists()
 
-    # 2. verify=False, verify=<cafile>, verify=<capath>, verify="" with trust_env=False
+    # 2. verify=False, verify=<cafile>, verify=<capath> with trust_env=False
     #    all leave keylog_path untouched on disk.
     ctx_noverify = httpx.create_ssl_context(verify=False, trust_env=False)
     assert ctx_noverify.keylog_filename is None
@@ -128,10 +128,12 @@ async def test_pr44c_nonexistent_sslkeylogfile_dir_does_not_fail_when_trust_env_
         ctx_dir = httpx.create_ssl_context(verify=str(ca_dir), trust_env=False)
     assert ctx_dir.keylog_filename is None
 
-    # Empty string verify="" exercises the load_default_certs fallback branch
-    with pytest.warns(DeprecationWarning):
-        ctx_empty = httpx.create_ssl_context(verify="", trust_env=False)
-    assert ctx_empty.keylog_filename is None
+    # Empty string verify="" fails closed without touching SSLKEYLOGFILE
+    with (
+        pytest.warns(DeprecationWarning),
+        pytest.raises(ValueError, match="non-empty"),
+    ):
+        httpx.create_ssl_context(verify="", trust_env=False)
 
     with httpx.HTTPTransport(trust_env=False) as sync_transport:
         assert isinstance(sync_transport._pool, httpcore.ConnectionPool)

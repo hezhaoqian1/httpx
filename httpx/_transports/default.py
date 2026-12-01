@@ -248,6 +248,62 @@ async def _aclose_request_stream_on_error(stream: AsyncByteStream) -> None:
             await stream.aclose()
 
 
+class _TrackedSyncRequestStream:
+    __slots__ = ("_stream", "_active_iters")
+
+    def __init__(self, stream: SyncByteStream) -> None:
+        self._stream = stream
+        self._active_iters: list[typing.Iterator[bytes]] = []
+
+    def __iter__(self) -> typing.Iterator[bytes]:
+        stream_iter = iter(self._stream)
+        self._active_iters.append(stream_iter)
+        return stream_iter
+
+    def close_active_iters(self) -> None:
+        if not self._active_iters:
+            return
+        iters = self._active_iters.copy()
+        self._active_iters.clear()
+        first_exc: BaseException | None = None
+        for stream_iter in iters:
+            try:
+                _close_stream_iter(self._stream, stream_iter)
+            except BaseException as exc:
+                if first_exc is None:
+                    first_exc = exc
+        if first_exc is not None:
+            raise first_exc
+
+
+class _TrackedAsyncRequestStream:
+    __slots__ = ("_stream", "_active_iters")
+
+    def __init__(self, stream: AsyncByteStream) -> None:
+        self._stream = stream
+        self._active_iters: list[typing.AsyncIterator[bytes]] = []
+
+    def __aiter__(self) -> typing.AsyncIterator[bytes]:
+        stream_iter = aiter(self._stream)
+        self._active_iters.append(stream_iter)
+        return stream_iter
+
+    async def aclose_active_iters(self) -> None:
+        if not self._active_iters:
+            return
+        iters = self._active_iters.copy()
+        self._active_iters.clear()
+        first_exc: BaseException | None = None
+        for stream_iter in iters:
+            try:
+                await _aclose_stream_iter(self._stream, stream_iter)
+            except BaseException as exc:
+                if first_exc is None:
+                    first_exc = exc
+        if first_exc is not None:
+            raise first_exc
+
+
 def _close_httpcore_response_on_error(resp: typing.Any) -> None:
     close = getattr(resp, "close", None)
     if not callable(close):
@@ -798,6 +854,7 @@ class HTTPTransport(BaseTransport):
 
         extensions: typing.Mapping[str, typing.Any] = request.extensions
         req: typing.Any = None
+        tracked_stream: _TrackedSyncRequestStream | None = None
         try:
             if (
                 request.url.raw_scheme in (b"http", b"https", b"ws", b"wss")
@@ -816,6 +873,12 @@ class HTTPTransport(BaseTransport):
                 extensions["target"] if "target" in extensions else request.url.raw_path
             )
             _validate_outbound_http_request(request.method, target, raw_headers)
+            req_content: typing.Iterable[bytes]
+            if type(request.stream) is ByteStream:
+                req_content = request.stream
+            else:
+                tracked_stream = _TrackedSyncRequestStream(request.stream)
+                req_content = tracked_stream
             req = self._httpcore_request(
                 method=request.method,
                 url=self._httpcore_url(
@@ -825,13 +888,17 @@ class HTTPTransport(BaseTransport):
                     target=request.url.raw_path,
                 ),
                 headers=raw_headers,
-                content=request.stream,
+                content=req_content,
                 extensions=extensions,
             )
             with _MAP_HTTPCORE_EXCEPTIONS:
                 resp = self._pool.handle_request(req)
         except BaseException as exc:
-            _close_request_stream_on_error(request.stream)
+            try:
+                if tracked_stream is not None:
+                    tracked_stream.close_active_iters()
+            finally:
+                _close_request_stream_on_error(request.stream)
             if isinstance(exc, PoolTimeout):
                 cause = exc.__cause__
                 if cause is not None and not str(cause):
@@ -866,6 +933,8 @@ class HTTPTransport(BaseTransport):
             raise
 
         try:
+            if tracked_stream is not None:
+                tracked_stream.close_active_iters()
             if not isinstance(resp.stream, typing.Iterable):
                 raise RuntimeError(
                     "Expected a sync iterable response stream from pool."
@@ -1069,6 +1138,7 @@ class AsyncHTTPTransport(AsyncBaseTransport):
 
         extensions: typing.Mapping[str, typing.Any] = request.extensions
         req: typing.Any = None
+        tracked_stream: _TrackedAsyncRequestStream | None = None
         try:
             if (
                 request.url.raw_scheme in (b"http", b"https", b"ws", b"wss")
@@ -1087,6 +1157,12 @@ class AsyncHTTPTransport(AsyncBaseTransport):
                 extensions["target"] if "target" in extensions else request.url.raw_path
             )
             _validate_outbound_http_request(request.method, target, raw_headers)
+            req_content: typing.AsyncIterable[bytes]
+            if type(request.stream) is ByteStream:
+                req_content = request.stream
+            else:
+                tracked_stream = _TrackedAsyncRequestStream(request.stream)
+                req_content = tracked_stream
             req = self._httpcore_request(
                 method=request.method,
                 url=self._httpcore_url(
@@ -1096,13 +1172,17 @@ class AsyncHTTPTransport(AsyncBaseTransport):
                     target=request.url.raw_path,
                 ),
                 headers=raw_headers,
-                content=request.stream,
+                content=req_content,
                 extensions=extensions,
             )
             with _MAP_HTTPCORE_EXCEPTIONS:
                 resp = await self._pool.handle_async_request(req)
         except BaseException as exc:
-            await _aclose_request_stream_on_error(request.stream)
+            try:
+                if tracked_stream is not None:
+                    await tracked_stream.aclose_active_iters()
+            finally:
+                await _aclose_request_stream_on_error(request.stream)
             if isinstance(exc, PoolTimeout):
                 cause = exc.__cause__
                 if cause is not None and not str(cause):
@@ -1146,6 +1226,8 @@ class AsyncHTTPTransport(AsyncBaseTransport):
             raise
 
         try:
+            if tracked_stream is not None:
+                await tracked_stream.aclose_active_iters()
             if not isinstance(resp.stream, typing.AsyncIterable):
                 raise RuntimeError(
                     "Expected an async iterable response stream from pool."

@@ -7,7 +7,6 @@ See: https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Content-Encoding
 from __future__ import annotations
 
 import codecs
-import re
 import typing
 import zlib
 
@@ -1000,16 +999,18 @@ class TextDecoder:
 
 
 _NEWLINE_CHARS = frozenset("\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029")
-_LINE_BREAK_RE = re.compile(r"\r\n|[\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]")
+_LINE_SPLIT_WINDOW = 32_768
 
 
 def _iter_splitlines(text: str) -> typing.Iterator[str]:
-    pos = 0
-    for match in _LINE_BREAK_RE.finditer(text):
-        yield text[pos : match.start()]
-        pos = match.end()
-    if pos < len(text):
-        yield text[pos:]
+    if len(text) <= _LINE_SPLIT_WINDOW:
+        yield from text.splitlines()
+        return
+
+    decoder = LineDecoder()
+    for i in range(0, len(text), _LINE_SPLIT_WINDOW):
+        yield from decoder.decode(text[i : i + _LINE_SPLIT_WINDOW])
+    yield from decoder.flush()
 
 
 class LineDecoder:
@@ -1067,42 +1068,12 @@ class LineDecoder:
         return lines
 
     def _iter_decode(self, text: str) -> typing.Iterator[str]:
-        if not text:
+        if len(text) <= _LINE_SPLIT_WINDOW:
+            yield from self.decode(text)
             return
 
-        buf = self.buffer
-        pos = 0
-        end = len(text)
-        if self.trailing_cr:
-            self.trailing_cr = False
-            if buf:
-                line = buf[0] if len(buf) == 1 else "".join(buf)
-                buf.clear()
-                yield line
-            else:
-                yield ""
-            if text[0] == "\n":
-                pos = 1
-
-        if pos < end and text[end - 1] == "\r":
-            self.trailing_cr = True
-            end -= 1
-
-        if pos >= end:
-            return
-
-        for match in _LINE_BREAK_RE.finditer(text, pos, end):
-            segment = text[pos : match.start()]
-            if buf:
-                prefix = buf[0] if len(buf) == 1 else "".join(buf)
-                buf.clear()
-                yield prefix + segment
-            else:
-                yield segment
-            pos = match.end()
-
-        if pos < end:
-            buf.append(text if pos == 0 and end == len(text) else text[pos:end])
+        for i in range(0, len(text), _LINE_SPLIT_WINDOW):
+            yield from self.decode(text[i : i + _LINE_SPLIT_WINDOW])
 
     def flush(self) -> list[str]:
         buf = self.buffer

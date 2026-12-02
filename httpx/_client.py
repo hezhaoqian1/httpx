@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import datetime
 import enum
+import inspect
 import logging
 import time
 import typing
@@ -89,6 +90,14 @@ def _same_origin(url: URL, other: URL) -> bool:
         and url.host == other.host
         and _port_or_default(url) == _port_or_default(other)
     )
+
+
+def _validate_auth_yielded_request(value: object) -> Request:
+    if isinstance(value, Request):
+        return value
+    if inspect.iscoroutine(value):
+        value.close()
+    raise TypeError(f"Auth flow must yield a Request, got {type(value).__name__}.")
 
 
 class UseClientDefault:
@@ -936,7 +945,7 @@ class Client(BaseClient):
     ) -> Response:
         auth_flow = auth.sync_auth_flow(request)
         try:
-            request = next(auth_flow)
+            request = _validate_auth_yielded_request(next(auth_flow))
 
             while True:
                 response = self._send_handling_redirects(
@@ -946,10 +955,11 @@ class Client(BaseClient):
                 )
                 try:
                     try:
-                        next_request = auth_flow.send(response)
+                        yielded = auth_flow.send(response)
                     except StopIteration:
                         return response
 
+                    next_request = _validate_auth_yielded_request(yielded)
                     response.history = list(history)
                     response.read()
                     request = next_request
@@ -1651,7 +1661,7 @@ class AsyncClient(BaseClient):
     ) -> Response:
         auth_flow = auth.async_auth_flow(request)
         try:
-            request = await auth_flow.__anext__()
+            request = _validate_auth_yielded_request(await auth_flow.__anext__())
 
             while True:
                 response = await self._send_handling_redirects(
@@ -1661,10 +1671,11 @@ class AsyncClient(BaseClient):
                 )
                 try:
                     try:
-                        next_request = await auth_flow.asend(response)
+                        yielded = await auth_flow.asend(response)
                     except StopAsyncIteration:
                         return response
 
+                    next_request = _validate_auth_yielded_request(yielded)
                     response.history = list(history)
                     await response.aread()
                     request = next_request

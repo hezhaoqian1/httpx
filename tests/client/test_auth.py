@@ -770,3 +770,86 @@ def test_sync_auth() -> None:
 
     assert response.status_code == 200
     assert response.json() == {"auth": "sync-auth"}
+
+
+def test_sync_auth_flow_rejects_non_request_and_closes_coroutine() -> None:
+    app = App()
+
+    async def bad_async_auth(request: httpx.Request) -> httpx.Request:
+        return request  # pragma: no cover
+
+    class RetryBadAuth(httpx.Auth):
+        def auth_flow(
+            self, request: httpx.Request
+        ) -> typing.Generator[httpx.Request, httpx.Response, None]:
+            yield request
+            yield None  # type: ignore[misc]
+
+    seen_responses: list[httpx.Response] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        resp = httpx.Response(401, content=b"unauthorized")
+        seen_responses.append(resp)
+        return resp
+
+    with httpx.Client(transport=httpx.MockTransport(app)) as client:
+        with pytest.raises(
+            TypeError, match="Auth flow must yield a Request, got NoneType."
+        ):
+            client.get("https://example.org/", auth=lambda req: None)  # type: ignore[arg-type]
+
+        with pytest.raises(
+            TypeError, match="Auth flow must yield a Request, got coroutine."
+        ):
+            client.get("https://example.org/", auth=bad_async_auth)  # type: ignore[arg-type]
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(
+            TypeError, match="Auth flow must yield a Request, got NoneType."
+        ):
+            client.get("https://example.org/", auth=RetryBadAuth())
+
+    assert len(seen_responses) == 1
+    assert seen_responses[0].is_closed
+
+
+@pytest.mark.anyio
+async def test_async_auth_flow_rejects_non_request_and_closes_coroutine() -> None:
+    app = App()
+
+    async def bad_async_auth(request: httpx.Request) -> httpx.Request:
+        return request  # pragma: no cover
+
+    class RetryBadAuth(httpx.Auth):
+        async def async_auth_flow(
+            self, request: httpx.Request
+        ) -> typing.AsyncGenerator[httpx.Request, httpx.Response]:
+            yield request
+            yield bad_async_auth(request)  # type: ignore[misc]
+
+    seen_responses: list[httpx.Response] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        resp = httpx.Response(401, content=b"unauthorized")
+        seen_responses.append(resp)
+        return resp
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(app)) as client:
+        with pytest.raises(
+            TypeError, match="Auth flow must yield a Request, got NoneType."
+        ):
+            await client.get("https://example.org/", auth=lambda req: None)  # type: ignore[arg-type]
+
+        with pytest.raises(
+            TypeError, match="Auth flow must yield a Request, got coroutine."
+        ):
+            await client.get("https://example.org/", auth=bad_async_auth)  # type: ignore[arg-type]
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(
+            TypeError, match="Auth flow must yield a Request, got coroutine."
+        ):
+            await client.get("https://example.org/", auth=RetryBadAuth())
+
+    assert len(seen_responses) == 1
+    assert seen_responses[0].is_closed

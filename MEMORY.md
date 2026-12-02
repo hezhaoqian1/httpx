@@ -1,18 +1,32 @@
-# 会话交接与最新状态（2026-12-02 07:17 +08:00）
+# 会话交接与最新状态（2026-12-02 10:18 +08:00）
 
 ## 0. 仓库与铁律
-- **工作区 / 分支**：`D:\oss-labs\httpx`，分支 `ai-lab/httpx-hardening`（基于 `encode/httpx@e347fb5`，HTTPX `0.29.0`；含 Wave 24–31 本地共领先上游 **262 commits**，全量离线回归 **`4,733 passed, 1 skipped, 0 failed`**，本地可推送 `upstream/*` 独立 PR 分支达到 **50 个**里程碑）。
+- **工作区 / 分支**：`D:\oss-labs\httpx`，分支 `ai-lab/httpx-hardening`（基于 `encode/httpx@e347fb5`，HTTPX `0.29.0`；含 Wave 24–32 本地共领先上游 **269 commits**，领先 `github/ai-lab/httpx-hardening` 2 commits，全量离线回归 **`4,752 passed, 1 skipped, 0 failed`**，本地独立 `upstream/*` PR 分支达到 **54 个**）。
 - **硬约束**：
-  1. **只做本地提交，严禁 `git push`**（用户明确确认：`ai-lab/httpx-hardening` 与全部 `upstream/*` 均仅本地提交，暂不推送）。
+  1. **只做本地提交，严禁 `git push`**（用户 09:15 / 09:46 / 10:16 多次明确确认：GitHub 登录修复前，`ai-lab/httpx-hardening`、全部 `upstream/*` 以及 `origin` 均严禁推送）。
   2. **严禁修改 `httpcore` 或 `venv/`**（上游 `httpcore` 问题统一写入 `HOURLY_BRIEF.md` Section 6F）。
-  3. **子代理模型与长期复用（2026-12-02 更新）**：派子代理一律使用 `Model: "inherit"`；遵循最新 `D:\oss-labs\SUBAGENT_POLICY.md`，**严禁按运行时间或里程碑更换子代理**，同角色多轮长期复用攒深度上下文，仅在「上下文明显吃紧/忘事」「连续两轮零产出卡死」「彻底换赛道」三种情况下才先写交接再换。
-  4. **单提交门禁**：RED 先行复现 → 修复（Sync/Async 1:1 对等）→ `ruff format --check` + `ruff check` + `mypy --strict httpx <new_test>`（`httpx/` 保持 `5 typed / 0 bare # type: ignore`，`_models.py`/`_auth.py` 0 裸 `assert`）→ 修改行与新增 lab 测试 **100% 语句+分支覆盖** → 独立只读 `research` 子代理 `VERDICT: APPROVE` → 全量离线单进程 `pytest`（`-m "not network" -k "not test_download and not (test_timeouts and test_write_timeout)"`）→ 清理 `test`/`.coverage` → 本地提交。
+  3. **子代理模型与长期复用（2026-12-02 更新）**：派子代理一律使用 `Model: "inherit"`；遵循最新 `D:\oss-labs\SUBAGENT_POLICY.md`，**严禁按运行时间或里程碑更换子代理**，同角色多轮长期复用攒深度上下文，仅在「上下文明显吃紧/忘事」「连续两轮零产出卡死」「彻底换赛道」三种情况下才先写交接再换。**严禁在只读子代理正在读取工作区时执行 `git checkout`**。
+  4. **单提交门禁**：RED 先行复现 → 修复（Sync/Async 1:1 对等，性能改动必须提供空闲 CPU 实测前后对比）→ `ruff format --check` + `ruff check` + `mypy --strict httpx <new_test>`（`httpx/` 保持 `5 typed / 0 bare # type: ignore`，`_models.py`/`_auth.py` 0 裸 `assert`）→ 修改行与新增 lab 测试 **100% 语句+分支覆盖** → 独立只读 `research` 子代理 `VERDICT: APPROVE` → 全量离线单进程 `pytest`（`-m "not network" -k "not test_download and not (test_timeouts and test_write_timeout)"`）→ 清理 `test`/`.coverage` → 本地提交。
 - **当前常驻子代理与心跳**：
-  - 上一任常驻只读评审员（`research`，`Model: inherit`）：`45056b4a-bea2-4de5-ade5-46889c05561b` — 已完成交接并退休（2026-12-01 23:20）。
-  - 当前常驻只读评审员（`research`，`Model: inherit`）：**`7a97d618-2c5f-436b-a615-0dab6bdcc853`**（已审过 `PR-50C`、Wave 26–31 审计与 `PR-51A..PR-56C`、及 `upstream/*` `#34..#50`，Wave 29–31 连续 21/21 首轮 `VERDICT: APPROVE`，状态清晰敏锐 — **持续长期复用**）。
-  - 15 分钟静默心跳：**`99aceff7-d9d9-4f79-9fdd-88915c7c2cdd/task-2052`**（`*/15 * * * *`，`IsDaemon: true`，重启后新建）。
+  - 当前常驻只读评审员（`research`，`Model: inherit`）：**`7a97d618-2c5f-436b-a615-0dab6bdcc853`**（已审过 `PR-50C`..`PR-57F` 及 `upstream/*` `#34..#54`，刚刚抓出 `#54` 上游 `e347fb5` `Headers.get_list(..., split_commas=True)` 非 OWS 空白 bug，状态极其敏锐 — **持续长期复用**）。
+  - 当前常驻性能与上游分析师（`research`，`Model: inherit`）：**`30e37cb1-dc9a-4f9d-baac-a0e55524f34a`**（已交付 `PR-57E`/`PR-57F` 与 Wave 33 `PR-58A..PR-58C` + `#55..#59` 精准剖析 — **持续长期复用**）。
+  - 15 分钟静默心跳：**`99aceff7-d9d9-4f79-9fdd-88915c7c2cdd/task-2821`**（`*/15 * * * *`，`IsDaemon: true`）。
 
-## 1. Wave 31 全部完成（`PR-56A..PR-56C` + 更新 `#46` & 新增 `#47..#50` 达 50 分支里程碑，8/8 首轮 `APPROVE`）
+## 1. Wave 32 全部完成（`PR-57A..PR-57F` + 3 轮环回回归 + 修订 `#47` & 新增 `#51..#54` 达 54 分支里程碑）
+- `7843660` **`PR-57A`**：`DigestAuth.auth_flow` 并发/延迟 401 下 `nc` 严格单调递增与 `-sess` `session_cnonce` 稳定复用（`4,737 passed`）。
+- `5228275` **`PR-57B`**：8 个 Sync/Async 流式 `Response` 迭代器在外部 `close()`/`aclose()` 后继续迭代统一抛 `StreamClosed`（`4,740 passed`）。
+- `a4e626a` **`PR-57C`**：`_AsyncIOStream.start_tls()` 检查 `proto.closed_locally` 防并发 `aclose()` 泄漏同时保留 TLS 1.2 对端立即 `close_notify` EOF；`FileField.get_length()`/`_rewind_for_read()` 对已关闭 `io.BytesIO` 对齐 `PR-53D` 契约（`4,742 passed`）。
+- `9fd92c3` **`PR-57D`**：`LineDecoder` 改用 32 KiB 分窗 C 速 `str.splitlines()`（删 `import re`/`_LINE_BREAK_RE`，净减 31 行），`iter_lines`/`aiter_lines` 提速 **4.0–20.3×** 且 4.4 MiB 早停峰值仅 `166.5–166.8 KiB`（`4,746 passed`）。
+- `95158a8` **`PR-57E`**：`_StrictCookieJar._next_expiry` + 单遍 `clear_expired_cookies()` + 守卫版 `Cookies._try_set_strict_cookie_header()` + 零 `urlparse` `_CookieCompatRequest`，`set_cookie_header(3ck)` **`80.74 → 12.79 us` (`6.31×`)**，Sync/Async 3-cookie GET **`2.29× / 2.50×`**（`4,749 passed`）。
+- `c679636` **`PR-57F`**（本地提交，未 push）：`Headers._update_ascii_dict()`（`2.37–2.42×`）、`URL._copy_with_query()`/`copy_with(params=dict)`（`3.69–4.16×`）、`BaseClient.build_request` 守卫零双拷（`2.31–2.74×`）、Sync/Async GET **`1.55–2.46×`**，与 `PR-57E` 叠加 3-cookie E2E 提速 **`3.06× / 3.16×`**（**`4,752 passed`**）；3 轮 `bench_e2e_loopback.py` 实测零退化。
+- **修订 `#47` 并新增 `#51..#54` 本地 `upstream/*` 独立 PR 分支（基于 `e347fb5`，全过 `ruff` + `mypy httpx tests` 60 文件 + 100% 变更分支覆盖 + `7a97d618` `APPROVE`，总数 `50 → 54`，0 CRLF）**：
+  - 修订 `#47` `upstream/fix-lazy-raw-text-line-streaming` (`011ce15`, `149 passed`, `_decoders.py` 100%)
+  - `#51` `upstream/fix-outbound-and-proxy-header-smuggling` (`05e7761`, `184 passed`, `_config.py` 100%)
+  - `#52` `upstream/fix-domainless-cookie-exfiltration-and-crlf` (`4030eab`, `88 passed`, `_api.py` 100%)
+  - `#53` `upstream/fix-stream-mount-auth-leaks-and-shielding` (`b6e48c4`, `278 passed, 1 skipped`, `_transports/base.py` 100%)
+  - `#54` `upstream/fix-compressed-eof-adler32-and-text-codecs` (`bf8aa9c`, `148 passed`, `_decoders.py` 100%)
+
+## 2. Wave 31 全部完成（`PR-56A..PR-56C` + 更新 `#46` & 新增 `#47..#50` 达 50 分支里程碑，8/8 首轮 `APPROVE`）
 - `c24f212` **`PR-56A`**：`MultiDecoder._iter_decode`/`_iter_flush` 改写为 O(1) 调用栈迭代管线（`_flatten_multi_children` + `_iter_pipeline`）并折叠 `Response._get_content_decoder` 中无操作 `"identity"`，根治 1,500 层深 `Content-Encoding` 链远程 `RecursionError` DoS；新增 `_bound_decode_limit`（上限 256 KiB）修复 11 字节 zstd 在 `chunk_size=100MB` 下的 `95.4 MB → 258 KB` 内存膨胀与全编解码 `chunk_size=10**20` `OverflowError`（`4,720 passed`）。
 - `9f4cbcd` **`PR-56B`**：`iter_raw`/`aiter_raw`、`iter_text`/`aiter_text`、`iter_lines`/`aiter_lines` 全部改为真惰性流式切片与零拷贝 `re.finditer` 断行（经全部 `1,114,112` Unicode 码位与 500 组随机切块模糊比对 `str.splitlines()` 100% 一致，4 MiB 早停峰值 `47–60 MB → < 1–5 MB`）（`4,727 passed`）。
 - `4623c3a` **`PR-56C`**：Sync/Async `_send_single_request` 前置校验 `isinstance(response, Response)`（关闭未等待协程与 `request.stream` 并抛 `TypeError`）；Sync/Async `Client.send` 将 `self._state = ClientState.OPENED` 后移至前置校验之后，修复校验失败破坏后续 `with client:`/`async with client:`（**`4,733 passed`**）。
@@ -100,10 +114,17 @@
 - **契约与不变量**：`httpx/_models.py` 与 `httpx/_auth.py` 禁裸 `assert`（`test_pr36g` 强检）；`test_pr1`/`test_pr12`/`test_pr32d` 在 `MockTransport` 上断言同源重定向保留 `Proxy-Authorization`（因此 `PR-49B` 在出站传输层而非 `MockTransport` 剥离）；`test_sync_async_parity` 断言 `TooManyRedirects.request` 为 `next_request`（`PR-49E` 先构建并设置超时后再前置校验 `max_redirects`）。
 - **压测脚本位置**：Wave 24 扩展后置安全压测位于 `C:\Users\hezha\.gemini\antigravity-cli\brain\99aceff7-d9d9-4f79-9fdd-88915c7c2cdd\scratch\sec_tls_proxy_redirect_w24\run_sec_stress_post.py`。
 
-## 6. 下一步主线（Wave 27）
-1. **`httpx` 自有热路径 `cProfile`/分配剖析与优化**：对 Wave 21–26 后的 `Client`/`AsyncClient` 请求构造、`Headers`/`Cookies` 合并与 `Response` 路径做剖析，定位并落地产出可量化收益的 `httpx` 自有优化。
-2. **Wave 23–26 高价值修复的本地 `upstream/*` 独立 PR 分支批整理**（仅本地，待 GitHub 恢复后推送）：基于 `origin/master@e347fb5` 为 `PR-48A`、`PR-49B`、`PR-49E`+`PR-50A`、`PR-49C`/`49D`、`PR-50B` 等切干净独立分支并逐一过审。
-3. **备选**：剩余工具模块（`_urls.py`/`_config.py`/`_utils.py`/`Cookies(["ab"])` 列表项校验）定向边界审计。
+## 6. 下一步主线（Wave 33 — 全本地提交，严禁 `git push`）
+1. **Part A — `PR-58A..PR-58C`（`30e37cb1` `cProfile` 实证剩余热路径，前后空闲 CPU 实测数字）**：
+   - `PR-58A`：`Cookies.extract_cookies` 守卫版 `_StrictCookieJar` 快速路径（原型 `47.4 → 5.9 us`，`8.05×`）。
+   - `PR-58B`：`BaseClient.build_request` cookies/body 零双拷 + `_try_set_strict_cookie_header` 域桶 IP 解析提升 + `collections.abc` 替换 `typing.Iterable`/`AsyncIterable` `isinstance`。
+   - `PR-58C`：`ContextVar` 重入 `_shield_cancellation()` 去重（消除 Async `Response.aclose()` 双层 `CancelScope` 27% E2E CPU 开销）+ `HTTPTransport`/`AsyncHTTPTransport` URL/Proxy-Auth 单遍去重。
+2. **Part B — 下一批 5 个独立本地 `upstream/*` PR 分支（`#55..#59`，基于 `origin/master@e347fb5`，严禁 push）**：
+   - `#55` `upstream/fix-url-password-scrubbing`
+   - `#56` `upstream/fix-sslkeylogfile-and-proxy-trust-env`
+   - `#57` `upstream/fix-urlpattern-and-noproxy-spoofing`
+   - `#58` `upstream/fix-streaming-resume-after-close`
+   - `#59` `upstream/fix-digest-auth-concurrency-and-redirect-isolation`
 
 ## 7. 常用测试与基准命令
 ```powershell

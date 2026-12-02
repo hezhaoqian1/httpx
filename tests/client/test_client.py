@@ -460,3 +460,61 @@ def test_client_decode_text_using_explicit_encoding():
         assert response.reason_phrase == "OK"
         assert response.encoding == "ISO-8859-1"
         assert response.text == text
+
+
+@pytest.mark.parametrize(
+    "base_url,rel_url,expected",
+    [
+        (
+            "https://example.com/api?a=1",
+            "/users",
+            "https://example.com/api/users?a=1",
+        ),
+        (
+            "https://example.com/api/?a=1",
+            "/users",
+            "https://example.com/api/users?a=1",
+        ),
+        (
+            "https://example.com/api?a=1",
+            "/users?b=2",
+            "https://example.com/api/users?b=2",
+        ),
+        (
+            "https://example.com/api?",
+            "/users",
+            "https://example.com/api/users?",
+        ),
+        (
+            "https://example.com/api?a=1",
+            "/users?",
+            "https://example.com/api/users?",
+        ),
+        (
+            "https://example.com/api",
+            "/users#section",
+            "https://example.com/api/users#section",
+        ),
+        (
+            "https://example.com/api#base",
+            "/users",
+            "https://example.com/api/users",
+        ),
+        (
+            "https://example.com/api#base",
+            "/users#",
+            "https://example.com/api/users#",
+        ),
+    ],
+)
+@pytest.mark.anyio
+async def test_merge_url_preserves_query_and_fragment_sync_and_async(
+    base_url: str, rel_url: str, expected: str
+) -> None:
+    with httpx.Client(base_url=base_url) as sync_client:
+        sync_req = sync_client.build_request("GET", rel_url)
+    async with httpx.AsyncClient(base_url=base_url) as async_client:
+        async_req = async_client.build_request("GET", rel_url)
+
+    assert str(sync_req.url) == expected
+    assert str(async_req.url) == expected

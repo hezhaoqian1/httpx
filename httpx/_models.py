@@ -429,6 +429,23 @@ def _obfuscate_sensitive_headers(
         yield k, v
 
 
+def _validate_header_encoding(encoding: object) -> str:
+    if not isinstance(encoding, str):
+        raise TypeError(
+            f"Invalid type for 'encoding'. Expected str, got {type(encoding).__name__}."
+        )
+    encoding_str = encoding if type(encoding) is str else str(encoding)
+    if encoding_str in _ASCII_COMPATIBLE_ENCODINGS:
+        return encoding_str
+    codec_info = codecs.lookup(encoding_str)
+    if (
+        not getattr(codec_info, "_is_text_encoding", True)
+        or codec_info.name in _DISALLOWED_TEXT_ENCODINGS
+    ):
+        raise LookupError(f"Encoding {encoding_str!r} is not a text encoding.")
+    return encoding_str
+
+
 class Headers(typing.MutableMapping[str, str]):
     """
     HTTP headers, as a case-insensitive multi-dict.
@@ -439,6 +456,8 @@ class Headers(typing.MutableMapping[str, str]):
         headers: HeaderTypes | None = None,
         encoding: str | None = None,
     ) -> None:
+        if encoding is not None:
+            encoding = _validate_header_encoding(encoding)
         if headers is None:
             self._list: list[tuple[bytes, bytes, bytes]] = []
             self._encoding = encoding
@@ -617,6 +636,7 @@ class Headers(typing.MutableMapping[str, str]):
 
     @encoding.setter
     def encoding(self, value: str) -> None:
+        value = _validate_header_encoding(value)
         prev_encoding = self._encoding
         if (
             value != prev_encoding

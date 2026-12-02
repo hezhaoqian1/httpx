@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import typing
 from datetime import timedelta
 
@@ -460,3 +461,14 @@ def test_client_decode_text_using_explicit_encoding():
         assert response.reason_phrase == "OK"
         assert response.encoding == "ISO-8859-1"
         assert response.text == text
+
+
+def test_logging_masks_url_password(caplog: pytest.LogCaptureFixture) -> None:
+    transport = httpx.MockTransport(lambda request: httpx.Response(200))
+    with caplog.at_level(logging.INFO, logger="httpx"):
+        with httpx.Client(transport=transport) as client:
+            response = client.get("https://alice:s3cr3t@example.com/resource")
+            assert response.status_code == 200
+
+    assert "https://alice:[secure]@example.com/resource" in caplog.text
+    assert "s3cr3t" not in caplog.text

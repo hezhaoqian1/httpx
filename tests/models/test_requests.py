@@ -239,3 +239,11 @@ def test_request_params():
 
     request = httpx.Request("GET", "http://example.com?a=1", params={})
     assert str(request.url) == "http://example.com"
+
+
+def test_request_repr_masks_url_password():
+    request = httpx.Request("GET", "https://alice:s3cr3t@example.org/secret?x=1")
+    assert repr(request) == (
+        "<Request('GET', 'https://alice:[secure]@example.org/secret?x=1')>"
+    )
+    assert "s3cr3t" not in repr(request)

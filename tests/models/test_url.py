@@ -861,3 +861,29 @@ def test_ipv6_url_copy_with_host(url_str, new_host):
     assert url.host == "::ffff:192.168.0.1"
     assert url.netloc == b"[::ffff:192.168.0.1]:1234"
     assert str(url) == "http://[::ffff:192.168.0.1]:1234"
+
+
+@pytest.mark.parametrize(
+    "raw_url, expected_masked",
+    [
+        ("https://example.com/path", "https://example.com/path"),
+        ("https://alice@example.com/path", "https://alice@example.com/path"),
+        (
+            "https://alice:s3cr3t@example.com/path?a=1#frag",
+            "https://alice:[secure]@example.com/path?a=1#frag",
+        ),
+        (
+            "https://alice:p:a:s:s@[2001:db8::1]:8443/path",
+            "https://alice:[secure]@[2001:db8::1]:8443/path",
+        ),
+        (
+            "//alice:s3cr3t@example.com/path",
+            "//alice:[secure]@example.com/path",
+        ),
+    ],
+)
+def test_url_masked_str_and_repr(raw_url, expected_masked):
+    url = httpx.URL(raw_url)
+    assert url._masked_str() == expected_masked
+    assert repr(url) == f"URL({expected_masked!r})"
+    assert str(url) == raw_url

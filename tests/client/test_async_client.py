@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import typing
 from datetime import timedelta
 
@@ -373,3 +374,17 @@ async def test_server_extensions(server):
         response = await client.get(url)
     assert response.status_code == 200
     assert response.extensions["http_version"] == b"HTTP/1.1"
+
+
+@pytest.mark.anyio
+async def test_async_logging_masks_url_password(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    transport = httpx.MockTransport(lambda request: httpx.Response(200))
+    with caplog.at_level(logging.INFO, logger="httpx"):
+        async with httpx.AsyncClient(transport=transport) as client:
+            response = await client.get("https://alice:s3cr3t@example.com/resource")
+            assert response.status_code == 200
+
+    assert "https://alice:[secure]@example.com/resource" in caplog.text
+    assert "s3cr3t" not in caplog.text

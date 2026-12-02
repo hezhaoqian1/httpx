@@ -24,6 +24,7 @@ from ._decoders import (
 from ._exceptions import (
     CookieConflict,
     HTTPStatusError,
+    InvalidURL,
     RequestNotRead,
     ResponseNotRead,
     StreamClosed,
@@ -62,6 +63,36 @@ def _is_known_encoding(encoding: str) -> bool:
     except LookupError:
         return False
     return True
+
+
+def _mask_malformed_location_credentials(raw_location: str) -> str:
+    stripped = raw_location.lstrip()
+    lead_len = len(raw_location) - len(stripped)
+    if stripped.startswith("//"):
+        auth_start = lead_len + 2
+    else:
+        sep_idx = stripped.find("://")
+        if sep_idx <= 0 or any(ch in "/?#" for ch in stripped[:sep_idx]):
+            return raw_location
+        auth_start = lead_len + sep_idx + 3
+
+    auth_end = len(raw_location)
+    for delim in ("/", "?", "#"):
+        idx = raw_location.find(delim, auth_start)
+        if idx != -1 and idx < auth_end:
+            auth_end = idx
+
+    authority = raw_location[auth_start:auth_end]
+    userinfo, at_sep, hostport = authority.rpartition("@")
+    if not at_sep or ":" not in userinfo:
+        return raw_location
+
+    username, _, _ = userinfo.partition(":")
+    return (
+        f"{raw_location[:auth_start]}"
+        f"{username}:[secure]@{hostport}"
+        f"{raw_location[auth_end:]}"
+    )
 
 
 def _normalize_header_key(key: str | bytes, encoding: str | None = None) -> bytes:
@@ -495,7 +526,7 @@ class Request:
 
     def __repr__(self) -> str:
         class_name = self.__class__.__name__
-        url = str(self.url)
+        url = self.url._masked_str()
         return f"<{class_name}({self.method!r}, {url!r})>"
 
     def __getstate__(self) -> dict[str, typing.Any]:
@@ -805,15 +836,29 @@ class Response:
         if self.is_success:
             return self
 
+        url = self.url._masked_str()
         if self.has_redirect_location:
+            masked_locations: list[str] = []
+            for raw_location in self.headers.get_list("location"):
+                masked_location = raw_location
+                try:
+                    parsed_location = URL(raw_location.strip())
+                except InvalidURL:
+                    masked_location = _mask_malformed_location_credentials(raw_location)
+                else:
+                    if ":" in parsed_location._uri_reference.userinfo:
+                        masked_location = parsed_location._masked_str()
+                masked_locations.append(masked_location)
+            location = ", ".join(masked_locations)
             message = (
-                "{error_type} '{0.status_code} {0.reason_phrase}' for url '{0.url}'\n"
-                "Redirect location: '{0.headers[location]}'\n"
+                "{error_type} '{0.status_code} {0.reason_phrase}' for url '{url}'\n"
+                "Redirect location: '{location}'\n"
                 "For more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/{0.status_code}"
             )
         else:
+            location = ""
             message = (
-                "{error_type} '{0.status_code} {0.reason_phrase}' for url '{0.url}'\n"
+                "{error_type} '{0.status_code} {0.reason_phrase}' for url '{url}'\n"
                 "For more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/{0.status_code}"
             )
 
@@ -825,7 +870,9 @@ class Response:
             5: "Server error",
         }
         error_type = error_types.get(status_class, "Invalid status code")
-        message = message.format(self, error_type=error_type)
+        message = message.format(
+            self, error_type=error_type, url=url, location=location
+        )
         raise HTTPStatusError(message, request=request, response=self)
 
     def json(self, **kwargs: typing.Any) -> typing.Any:

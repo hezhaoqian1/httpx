@@ -1038,3 +1038,98 @@ def test_response_decode_text_using_explicit_encoding():
     assert response.reason_phrase == "OK"
     assert response.encoding == "cp1252"
     assert response.text == text
+
+
+def test_raise_for_status_masks_url_and_redirect_locations():
+    request = httpx.Request("GET", "https://alice:reqpass@example.org/start")
+
+    # Non-redirect error masks the request URL password.
+    error_response = httpx.Response(401, request=request)
+    with pytest.raises(httpx.HTTPStatusError) as exc_info:
+        error_response.raise_for_status()
+    assert "https://alice:[secure]@example.org/start" in str(exc_info.value)
+    assert "reqpass" not in str(exc_info.value)
+
+    # Multi-Location redirect masks every Location value containing credentials.
+    redirect_response = httpx.Response(
+        302,
+        request=request,
+        headers=[
+            ("Location", "https://bob:locpass1@example.org/next"),
+            ("Location", "https://example.org/plain"),
+            ("Location", "  https://carol:locpass2@example.org/other  "),
+        ],
+    )
+    with pytest.raises(httpx.HTTPStatusError) as exc_info:
+        redirect_response.raise_for_status()
+    message = str(exc_info.value)
+    assert "https://alice:[secure]@example.org/start" in message
+    assert "https://bob:[secure]@example.org/next" in message
+    assert "https://example.org/plain" in message
+    assert "https://carol:[secure]@example.org/other" in message
+    assert "reqpass" not in message
+    assert "locpass1" not in message
+    assert "locpass2" not in message
+
+
+@pytest.mark.parametrize(
+    "raw_location, expected_fragment, hidden_secret",
+    [
+        (
+            "https://bob:badpass@example.org:badport/next?a=1#frag",
+            "https://bob:[secure]@example.org:badport/next?a=1#frag",
+            "badpass",
+        ),
+        (
+            "https://bob:badpass@example.org:badport?a=1#frag",
+            "https://bob:[secure]@example.org:badport?a=1#frag",
+            "badpass",
+        ),
+        (
+            "https://bob:badpass@example.org:badport#frag",
+            "https://bob:[secure]@example.org:badport#frag",
+            "badpass",
+        ),
+        (
+            "  //bob:badpass@example.org:badport/next",
+            "  //bob:[secure]@example.org:badport/next",
+            "badpass",
+        ),
+        (
+            "https://bob:badpass@example.org:badport",
+            "https://bob:[secure]@example.org:badport",
+            "badpass",
+        ),
+        (
+            "https://bob@example.org:badport/next",
+            "https://bob@example.org:badport/next",
+            None,
+        ),
+        (
+            "https://example.org:badport/next",
+            "https://example.org:badport/next",
+            None,
+        ),
+        (
+            "/relative://bob:notauth@example.org:badport\x00",
+            "/relative://bob:notauth@example.org:badport\x00",
+            None,
+        ),
+        (
+            "://bob:notauth@example.org:badport",
+            "://bob:notauth@example.org:badport",
+            None,
+        ),
+    ],
+)
+def test_raise_for_status_masks_malformed_location_credentials(
+    raw_location, expected_fragment, hidden_secret
+):
+    request = httpx.Request("GET", "https://example.org/start")
+    response = httpx.Response(302, request=request, headers={"Location": raw_location})
+    with pytest.raises(httpx.HTTPStatusError) as exc_info:
+        response.raise_for_status()
+    message = str(exc_info.value)
+    assert f"Redirect location: '{expected_fragment}'" in message
+    if hidden_secret is not None:
+        assert hidden_secret not in message

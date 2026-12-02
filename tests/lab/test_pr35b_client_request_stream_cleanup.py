@@ -631,7 +631,8 @@ async def test_pr35b_auth_retry_read_failure_and_replaced_request_cleanup() -> N
         with pytest.raises(httpx.ReadError, match="async-resp-read-boom"):
             await ac.post("https://auth.test/start", content=prev_a2)
     assert prev_a2.close_count == 1
-    assert wrong_sync_in_async.close_count == 0
+    # PR-60B: AsyncClient closes mismatched SyncByteStream without masking read error.
+    assert wrong_sync_in_async.close_count == 1
 
     # (e) Auth flow raising directly after 401 still closes response and request.stream
     class _BoomAfterRespAuth(httpx.Auth):

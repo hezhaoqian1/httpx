@@ -491,7 +491,8 @@ async def test_pr23c_send_handling_auth_pre_yield_failure_closes_stream_parity()
                 httpx.Request("POST", "https://example.com/", stream=wrong_sync),
                 auth=_PreYieldBoomAuth(),
             )
-    assert wrong_sync.close_count == 0
+    # PR-60B: AsyncClient closes mismatched SyncByteStream without masking auth error.
+    assert wrong_sync.close_count == 1
 
     # 6. auth_flow.close()/aclose() raising when transport failed (response is None)
     class _FinallyBoomAuth(httpx.Auth):

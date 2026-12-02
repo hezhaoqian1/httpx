@@ -270,6 +270,8 @@ async def _aclose_async_request_stream(
                     pass
             else:
                 await _aclose_request_stream_on_error(stream)
+    elif isinstance(stream, SyncByteStream):
+        _close_sync_request_stream(stream, suppress_errors=suppress_errors)
 
 
 async def _aclose_async_request_streams_on_error(
@@ -317,6 +319,14 @@ async def _aclose_async_content_on_error(content: object, data: object = None) -
                 await target.aclose()
             except Exception:
                 pass
+    elif (
+        inspect.isgenerator(target)
+        and inspect.getgeneratorstate(target) == inspect.GEN_SUSPENDED
+    ):
+        try:
+            target.close()
+        except Exception:
+            pass
 
 
 def _validate_auth_yielded_request(value: object) -> Request:
@@ -2637,14 +2647,17 @@ class AsyncClient(BaseClient):
                 first_request = _validate_auth_yielded_request(yielded_first)
             except BaseException:
                 initial_stream_dispatched = True
-                if isinstance(request.stream, AsyncByteStream) and not (
-                    request.stream is initial_stream
-                    and auth.requires_request_body
-                    and getattr(auth.async_auth_flow, "__func__", None)
-                    is _DEFAULT_ASYNC_AUTH_FLOW
-                    and not _is_sync_only_auth(auth)
-                ):
-                    await _aclose_request_stream_on_error(request.stream)
+                if isinstance(request.stream, AsyncByteStream):
+                    if not (
+                        request.stream is initial_stream
+                        and auth.requires_request_body
+                        and getattr(auth.async_auth_flow, "__func__", None)
+                        is _DEFAULT_ASYNC_AUTH_FLOW
+                        and not _is_sync_only_auth(auth)
+                    ):
+                        await _aclose_request_stream_on_error(request.stream)
+                elif isinstance(request.stream, SyncByteStream):
+                    _close_sync_request_stream(request.stream, suppress_errors=True)
                 raise
 
             request = first_request
@@ -2746,6 +2759,8 @@ class AsyncClient(BaseClient):
             except BaseException:
                 if isinstance(request.stream, AsyncByteStream):
                     await _aclose_request_stream_on_error(request.stream)
+                elif isinstance(request.stream, SyncByteStream):
+                    _close_sync_request_stream(request.stream, suppress_errors=True)
                 raise
 
             response = await self._send_single_request(request)

@@ -1284,7 +1284,8 @@ async def test_pr21b_finding5_request_hook_error_and_generator_contracts_parity(
             await ac.send(
                 httpx.Request("POST", "https://example.com/w", stream=wrong_sync_stream)
             )
-    assert wrong_sync_stream.close_count == 0
+    # PR-60B: AsyncClient closes mismatched SyncByteStream without masking hook error.
+    assert wrong_sync_stream.close_count == 1
 
 
 @pytest.mark.anyio

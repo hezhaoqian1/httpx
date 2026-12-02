@@ -153,6 +153,7 @@ COMPONENT_REGEX = {
 # the stdlib 'ipaddress' module for IP address validation.
 IPv4_STYLE_HOSTNAME = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$")
 IPv6_STYLE_HOSTNAME = re.compile(r"^\[.*\]$")
+_RELATIVE_SCHEME_PREFIX_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*:")
 
 
 class ParseResult(typing.NamedTuple):
@@ -187,13 +188,18 @@ class ParseResult(typing.NamedTuple):
         if not kwargs:
             return self
 
-        defaults = {
+        if len(kwargs) > 1:
+            _check_conflicting_kwargs(kwargs)
+        defaults: dict[str, str | None] = {
             "scheme": self.scheme,
             "authority": self.authority,
             "path": self.path,
             "query": self.query,
             "fragment": self.fragment,
         }
+        if "raw_path" in kwargs:
+            defaults.pop("path")
+            defaults.pop("query")
         defaults.update(kwargs)
         return urlparse("", **defaults)
 
@@ -208,6 +214,19 @@ class ParseResult(typing.NamedTuple):
                 f"#{self.fragment}" if self.fragment is not None else "",
             ]
         )
+
+
+def _check_conflicting_kwargs(kwargs: typing.Mapping[str, typing.Any]) -> None:
+    if "raw_path" in kwargs:
+        for other in ("path", "query", "params"):
+            if other in kwargs:
+                raise ValueError(f"Cannot specify both 'raw_path' and {other!r}.")
+    if "query" in kwargs and "params" in kwargs:
+        raise ValueError("Cannot specify both 'query' and 'params'.")
+    if "netloc" in kwargs:
+        for other in ("host", "port"):
+            if other in kwargs:
+                raise ValueError(f"Cannot specify both 'netloc' and {other!r}.")
 
 
 def urlparse(url: str = "", **kwargs: str | None) -> ParseResult:
@@ -230,11 +249,17 @@ def urlparse(url: str = "", **kwargs: str | None) -> ParseResult:
 
     # Some keyword arguments require special handling.
     # ------------------------------------------------
+    if len(kwargs) > 1:
+        _check_conflicting_kwargs(kwargs)
 
     # Coerce "port" to a string, if it is provided as an integer.
     if "port" in kwargs:
         port = kwargs["port"]
-        kwargs["port"] = str(port) if isinstance(port, int) else port
+        if isinstance(port, int):
+            try:
+                kwargs["port"] = str(port)
+            except ValueError as exc:
+                raise InvalidURL("Invalid port") from exc
 
     # Replace "netloc" with "host and "port".
     if "netloc" in kwargs:
@@ -285,6 +310,9 @@ def urlparse(url: str = "", **kwargs: str | None) -> ParseResult:
             if not COMPONENT_REGEX[key].fullmatch(value):
                 raise InvalidURL(f"Invalid URL component '{key}'")
 
+    if url.startswith(":") and not url.startswith("://"):
+        raise InvalidURL("Relative URLs cannot have a path starting with ':'")
+
     # The URL_REGEX will always match, but may have empty components.
     url_match = URL_REGEX.match(url)
     assert url_match is not None
@@ -327,6 +355,10 @@ def urlparse(url: str = "", **kwargs: str | None) -> ParseResult:
     validate_path(path, has_scheme=has_scheme, has_authority=has_authority)
     if has_scheme or has_authority:
         path = normalize_path(path)
+    elif ":" in path and _RELATIVE_SCHEME_PREFIX_RE.match(path) is not None:
+        # RFC 3986 §4.2: disambiguate a relative-path reference whose first
+        # segment could parse as a scheme by prepending './' at parse time.
+        path = f"./{path}"
 
     parsed_path: str = quote(path, safe=PATH_SAFE)
     parsed_query: str | None = None if query is None else quote(query, safe=QUERY_SAFE)
@@ -406,9 +438,14 @@ def normalize_port(port: str | int | None, scheme: str) -> int | None:
         return None
 
     try:
-        port_as_int = int(port)
+        port_str = str(port)
+    except ValueError as exc:
+        raise InvalidURL("Invalid port") from exc
+
+    try:
+        port_as_int = int(port_str)
     except ValueError:
-        raise InvalidURL(f"Invalid port: {port!r}")
+        raise InvalidURL(f"Invalid port: {port_str!r}")
 
     # See https://url.spec.whatwg.org/#url-miscellaneous
     default_port = {"ftp": 21, "http": 80, "https": 443, "ws": 80, "wss": 443}.get(

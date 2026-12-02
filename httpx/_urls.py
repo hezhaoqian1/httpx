@@ -5,8 +5,9 @@ from urllib.parse import parse_qs, unquote, urlencode
 
 import idna
 
+from ._exceptions import InvalidURL
 from ._types import QueryParamTypes
-from ._urlparse import urlparse
+from ._urlparse import _check_conflicting_kwargs, urlparse
 from ._utils import primitive_value_to_str
 
 __all__ = ["URL", "QueryParams"]
@@ -102,7 +103,15 @@ class URL:
                     message = f"Argument {key!r} must be {expected} but got {seen}"
                     raise TypeError(message)
                 if isinstance(value, bytes):
-                    kwargs[key] = value.decode("ascii")
+                    try:
+                        kwargs[key] = value.decode("ascii")
+                    except UnicodeDecodeError as exc:
+                        raise InvalidURL(
+                            f"Invalid non-ASCII bytes for URL component {key!r}"
+                        ) from exc
+
+            if len(kwargs) > 1:
+                _check_conflicting_kwargs(kwargs)
 
             if "params" in kwargs:
                 # Replace any "params" keyword with the raw "query" instead.

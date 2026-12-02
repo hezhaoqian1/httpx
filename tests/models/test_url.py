@@ -861,3 +861,80 @@ def test_ipv6_url_copy_with_host(url_str, new_host):
     assert url.host == "::ffff:192.168.0.1"
     assert url.netloc == b"[::ffff:192.168.0.1]:1234"
     assert str(url) == "http://[::ffff:192.168.0.1]:1234"
+
+
+@pytest.mark.parametrize(
+    "kwargs, match",
+    [
+        ({"raw_path": b"/a", "path": "/b"}, "raw_path.*path"),
+        ({"raw_path": b"/a?x=1", "query": b"y=2"}, "raw_path.*query"),
+        ({"raw_path": b"/a", "params": {"y": "2"}}, "raw_path.*params"),
+        ({"query": b"x=1", "params": {"y": "2"}}, "query.*params"),
+        ({"netloc": b"a.com:80", "host": "b.com"}, "netloc.*host"),
+        ({"netloc": b"a.com:80", "port": 443}, "netloc.*port"),
+    ],
+)
+def test_url_rejects_conflicting_kwargs(kwargs: dict[str, object], match: str) -> None:
+    with pytest.raises(ValueError, match=match):
+        httpx.URL("https://example.com/", **kwargs)
+    with pytest.raises(ValueError, match=match):
+        httpx.URL("https://example.com/").copy_with(**kwargs)
+
+
+def test_urlparse_and_parse_result_conflicting_kwargs() -> None:
+    parsed = httpx._urlparse.urlparse("https://example.com/old?x=1")
+    with pytest.raises(ValueError, match="raw_path.*path"):
+        parsed.copy_with(raw_path="/new", path="/other")
+    with pytest.raises(ValueError, match="netloc.*host"):
+        httpx._urlparse.urlparse("https://example.com/", netloc="a.com", host="b.com")
+    # Valid non-conflicting multi-kwarg combinations remain accepted
+    updated = parsed.copy_with(raw_path="/new?k=v", fragment="top")
+    assert str(updated) == "https://example.com/new?k=v#top"
+    assert httpx._urlparse.urlparse("https://example.com/", port="8080").port == 8080
+
+
+@pytest.mark.parametrize("raw_url", [":foo", ":80", ":"])
+def test_url_rejects_leading_colon_empty_scheme(raw_url: str) -> None:
+    with pytest.raises(
+        httpx.InvalidURL, match="Relative URLs cannot have a path starting with ':'"
+    ):
+        httpx.URL(raw_url)
+
+
+def test_url_disambiguates_scheme_like_relative_path_at_parse_time() -> None:
+    rel = httpx.URL("", path="http://evil.com")
+    assert rel.scheme == ""
+    assert rel.host == ""
+    assert rel.path == "./http://evil.com"
+    assert str(rel) == "./http://evil.com"
+    assert httpx.URL(str(rel)) == rel
+
+    stripped = httpx.URL("urn:foo:bar").copy_with(scheme="")
+    assert stripped.scheme == ""
+    assert stripped.path == "./foo:bar"
+    assert httpx.URL(str(stripped)) == stripped
+
+    # Non-scheme colon paths (digit first char or colon in second segment) unchanged
+    digit_colon = httpx.URL("", path="123:456")
+    assert digit_colon.path == "123:456"
+    subseg_colon = httpx.URL("", path="a/b:c")
+    assert subseg_colon.path == "a/b:c"
+
+
+def test_url_rejects_huge_int_port_and_non_ascii_bytes_kwargs() -> None:
+    huge_port = 10**5000
+    with pytest.raises(httpx.InvalidURL, match="Invalid port"):
+        httpx.URL("https://example.com/", port=huge_port)
+    with pytest.raises(httpx.InvalidURL, match="Invalid port"):
+        httpx._urlparse.normalize_port(huge_port, "https")
+
+    for kwargs in (
+        {"raw_path": b"/\xff"},
+        {"query": b"a=\xff"},
+        {"netloc": b"ex\xff.com"},
+        {"userinfo": b"user:\xff"},
+    ):
+        with pytest.raises(httpx.InvalidURL, match="Invalid non-ASCII bytes"):
+            httpx.URL("https://example.com/", **kwargs)
+        with pytest.raises(httpx.InvalidURL, match="Invalid non-ASCII bytes"):
+            httpx.URL("https://example.com/").copy_with(**kwargs)

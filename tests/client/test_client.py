@@ -460,3 +460,90 @@ def test_client_decode_text_using_explicit_encoding():
         assert response.reason_phrase == "OK"
         assert response.encoding == "ISO-8859-1"
         assert response.text == text
+
+
+def test_client_init_validates_mounts_before_transport_creation(monkeypatch):
+    def fail_if_called(self, *args, **kwargs):  # pragma: no cover
+        raise AssertionError("_init_transport should not be called")
+
+    monkeypatch.setattr(httpx.Client, "_init_transport", fail_if_called)
+    with pytest.raises(ValueError):
+        httpx.Client(mounts={"bad-mount-pattern": None})
+
+    monkeypatch.setattr(httpx.AsyncClient, "_init_transport", fail_if_called)
+    with pytest.raises(ValueError):
+        httpx.AsyncClient(mounts={"bad-mount-pattern": None})
+
+
+def test_client_init_rolls_back_owned_transports_lifo_and_skips_shadowed_proxies():
+    closed: list[str] = []
+
+    class TrackingTransport(httpx.BaseTransport):
+        def __init__(self, name: str, *, fail_close: bool = False) -> None:
+            self.name = name
+            self.fail_close = fail_close
+
+        def close(self) -> None:
+            closed.append(self.name)
+            if self.fail_close:
+                raise RuntimeError("close failure")
+
+    class FailingInitClient(httpx.Client):
+        def _get_proxy_map(self, proxy, allow_env_proxies):
+            return {
+                "http://": httpx.Proxy("http://proxy1.local:8080"),
+                "https://": httpx.Proxy("http://proxy2.local:8080"),
+                "all://bypass.local": None,
+                "all://shadowed.local": httpx.Proxy("http://shadowed.local:8080"),
+            }
+
+        def _init_transport(self, *args, **kwargs):
+            return TrackingTransport("default")
+
+        def _init_proxy_transport(self, proxy, *args, **kwargs):
+            if proxy.url.host == "proxy1.local":
+                return TrackingTransport("proxy1", fail_close=True)
+            raise RuntimeError("proxy2 init failed")
+
+    with pytest.raises(RuntimeError, match="proxy2 init failed"):
+        FailingInitClient(mounts={"all://shadowed.local": None})
+
+    # Owned transports are closed in LIFO order even when a close() raises.
+    assert closed == ["proxy1", "default"]
+
+    # Caller-provided transport is NOT closed on proxy init failure.
+    closed.clear()
+    caller_transport = TrackingTransport("caller")
+
+    class CustomTransportFailClient(httpx.Client):
+        def _get_proxy_map(self, proxy, allow_env_proxies):
+            return {"all://": httpx.Proxy("http://proxy.local:8080")}
+
+        def _init_proxy_transport(self, proxy, *args, **kwargs):
+            raise RuntimeError("proxy init failed")
+
+    with pytest.raises(RuntimeError, match="proxy init failed"):
+        CustomTransportFailClient(transport=caller_transport)
+    assert closed == []
+
+    # AsyncClient skips shadowed proxy entries while keeping unshadowed/None entries.
+    async_proxy_hosts: list[str] = []
+
+    class InspectAsyncClient(httpx.AsyncClient):
+        def _get_proxy_map(self, proxy, allow_env_proxies):
+            return {
+                "http://": httpx.Proxy("http://proxy1.local:8080"),
+                "all://bypass.local": None,
+                "all://shadowed.local": httpx.Proxy("http://shadowed.local:8080"),
+            }
+
+        def _init_proxy_transport(self, proxy, *args, **kwargs):
+            async_proxy_hosts.append(proxy.url.host)
+            return httpx.MockTransport(lambda req: httpx.Response(200))
+
+    async_client = InspectAsyncClient(
+        transport=httpx.MockTransport(lambda req: httpx.Response(200)),
+        mounts={"all://shadowed.local": None},
+    )
+    assert async_proxy_hosts == ["proxy1.local"]
+    assert len(async_client._mounts) == 3

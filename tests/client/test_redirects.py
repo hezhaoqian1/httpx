@@ -445,3 +445,24 @@ async def test_async_invalid_redirect():
             await client.get(
                 "http://example.org/invalid_redirect", follow_redirects=True
             )
+
+
+def test_invalid_redirect_not_followed_returns_raw_response():
+    with httpx.Client(transport=httpx.MockTransport(redirects)) as client:
+        response = client.get(
+            "http://example.org/invalid_redirect", follow_redirects=False
+        )
+    assert response.status_code == 303
+    assert response.has_redirect_location is True
+    assert response.next_request is None
+
+
+@pytest.mark.anyio
+async def test_async_invalid_redirect_not_followed_returns_raw_response():
+    async with httpx.AsyncClient(transport=httpx.MockTransport(redirects)) as client:
+        response = await client.get(
+            "http://example.org/invalid_redirect", follow_redirects=False
+        )
+    assert response.status_code == 303
+    assert response.has_redirect_location is True
+    assert response.next_request is None

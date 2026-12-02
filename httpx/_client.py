@@ -685,35 +685,60 @@ class Client(BaseClient):
         allow_env_proxies = trust_env and transport is None
         proxy_map = self._get_proxy_map(proxy, allow_env_proxies)
 
-        self._transport = self._init_transport(
-            verify=verify,
-            cert=cert,
-            trust_env=trust_env,
-            http1=http1,
-            http2=http2,
-            limits=limits,
-            transport=transport,
+        user_mounts: dict[URLPattern, BaseTransport | None] = (
+            {
+                URLPattern(key): mount_transport
+                for key, mount_transport in mounts.items()
+            }
+            if mounts is not None
+            else {}
         )
-        self._mounts: dict[URLPattern, BaseTransport | None] = {
-            URLPattern(key): None
-            if proxy is None
-            else self._init_proxy_transport(
-                proxy,
+        proxy_entries: list[tuple[URLPattern, Proxy | None]] = []
+        for key, proxy_obj in proxy_map.items():
+            pattern = URLPattern(key)
+            if pattern not in user_mounts:
+                proxy_entries.append((pattern, proxy_obj))
+
+        owned_transports: list[BaseTransport] = []
+        try:
+            self._transport = self._init_transport(
                 verify=verify,
                 cert=cert,
                 trust_env=trust_env,
                 http1=http1,
                 http2=http2,
                 limits=limits,
+                transport=transport,
             )
-            for key, proxy in proxy_map.items()
-        }
-        if mounts is not None:
-            self._mounts.update(
-                {URLPattern(key): transport for key, transport in mounts.items()}
-            )
+            if transport is None:
+                owned_transports.append(self._transport)
+            proxy_mounts: dict[URLPattern, BaseTransport | None] = {}
+            for pattern, proxy_obj in proxy_entries:
+                if proxy_obj is None:
+                    proxy_mounts[pattern] = None
+                else:
+                    proxy_transport = self._init_proxy_transport(
+                        proxy_obj,
+                        verify=verify,
+                        cert=cert,
+                        trust_env=trust_env,
+                        http1=http1,
+                        http2=http2,
+                        limits=limits,
+                    )
+                    owned_transports.append(proxy_transport)
+                    proxy_mounts[pattern] = proxy_transport
+        except BaseException:
+            for owned in reversed(owned_transports):
+                try:
+                    owned.close()
+                except BaseException:
+                    pass
+            raise
 
-        self._mounts = dict(sorted(self._mounts.items()))
+        self._mounts: dict[URLPattern, BaseTransport | None] = dict(
+            sorted({**proxy_mounts, **user_mounts}.items())
+        )
 
     def _init_transport(
         self,
@@ -985,13 +1010,17 @@ class Client(BaseClient):
                 if not response.has_redirect_location:
                     return response
 
-                request = self._build_redirect_request(request, response)
-                history = history + [response]
-
                 if follow_redirects:
+                    request = self._build_redirect_request(request, response)
+                    history = history + [response]
                     response.read()
                 else:
-                    response.next_request = request
+                    try:
+                        response.next_request = self._build_redirect_request(
+                            request, response
+                        )
+                    except RemoteProtocolError:
+                        response.next_request = None
                     return response
 
             except BaseException as exc:
@@ -1399,6 +1428,20 @@ class AsyncClient(BaseClient):
         allow_env_proxies = trust_env and transport is None
         proxy_map = self._get_proxy_map(proxy, allow_env_proxies)
 
+        user_mounts: dict[URLPattern, AsyncBaseTransport | None] = (
+            {
+                URLPattern(key): mount_transport
+                for key, mount_transport in mounts.items()
+            }
+            if mounts is not None
+            else {}
+        )
+        proxy_entries: list[tuple[URLPattern, Proxy | None]] = []
+        for key, proxy_obj in proxy_map.items():
+            pattern = URLPattern(key)
+            if pattern not in user_mounts:
+                proxy_entries.append((pattern, proxy_obj))
+
         self._transport = self._init_transport(
             verify=verify,
             cert=cert,
@@ -1409,11 +1452,11 @@ class AsyncClient(BaseClient):
             transport=transport,
         )
 
-        self._mounts: dict[URLPattern, AsyncBaseTransport | None] = {
-            URLPattern(key): None
-            if proxy is None
+        proxy_mounts: dict[URLPattern, AsyncBaseTransport | None] = {
+            pattern: None
+            if proxy_obj is None
             else self._init_proxy_transport(
-                proxy,
+                proxy_obj,
                 verify=verify,
                 cert=cert,
                 trust_env=trust_env,
@@ -1421,13 +1464,11 @@ class AsyncClient(BaseClient):
                 http2=http2,
                 limits=limits,
             )
-            for key, proxy in proxy_map.items()
+            for pattern, proxy_obj in proxy_entries
         }
-        if mounts is not None:
-            self._mounts.update(
-                {URLPattern(key): transport for key, transport in mounts.items()}
-            )
-        self._mounts = dict(sorted(self._mounts.items()))
+        self._mounts: dict[URLPattern, AsyncBaseTransport | None] = dict(
+            sorted({**proxy_mounts, **user_mounts}.items())
+        )
 
     def _init_transport(
         self,
@@ -1701,13 +1742,17 @@ class AsyncClient(BaseClient):
                 if not response.has_redirect_location:
                     return response
 
-                request = self._build_redirect_request(request, response)
-                history = history + [response]
-
                 if follow_redirects:
+                    request = self._build_redirect_request(request, response)
+                    history = history + [response]
                     await response.aread()
                 else:
-                    response.next_request = request
+                    try:
+                        response.next_request = self._build_redirect_request(
+                            request, response
+                        )
+                    except RemoteProtocolError:
+                        response.next_request = None
                     return response
 
             except BaseException as exc:

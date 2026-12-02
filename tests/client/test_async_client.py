@@ -373,3 +373,60 @@ async def test_server_extensions(server):
         response = await client.get(url)
     assert response.status_code == 200
     assert response.extensions["http_version"] == b"HTTP/1.1"
+
+
+@pytest.mark.anyio
+async def test_mismatched_response_stream_polarity_closes_sync_stream():
+    class _TrackedSyncStream(httpx.SyncByteStream):
+        def __init__(self, *, fail_close: bool = False) -> None:
+            self.closed = 0
+            self.fail_close = fail_close
+
+        def __iter__(self) -> typing.Iterator[bytes]:
+            yield b"sync"  # pragma: no cover
+
+        def close(self) -> None:
+            self.closed += 1
+            if self.fail_close:
+                raise RuntimeError("close boom")
+
+    class _DummyAsyncStream(httpx.AsyncByteStream):
+        async def __aiter__(self) -> typing.AsyncIterator[bytes]:
+            yield b"async"  # pragma: no cover
+
+    stream_ok = _TrackedSyncStream()
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda req: httpx.Response(200, stream=stream_ok))
+    ) as client:
+        with pytest.raises(RuntimeError, match="sync response stream"):
+            await client.get("https://example.com/")
+    assert stream_ok.closed == 1
+
+    stream_boom = _TrackedSyncStream(fail_close=True)
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda req: httpx.Response(200, stream=stream_boom)
+        )
+    ) as client:
+        with pytest.raises(RuntimeError, match="sync response stream"):
+            await client.get("https://example.com/")
+    assert stream_boom.closed == 1
+
+    def _bad_stream_resp(req: httpx.Request) -> httpx.Response:
+        resp = httpx.Response(200)
+        resp.stream = object()  # type: ignore[assignment]
+        return resp
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_bad_stream_resp)
+    ) as client:
+        with pytest.raises(RuntimeError, match="sync response stream"):
+            await client.get("https://example.com/")
+
+    with httpx.Client(
+        transport=httpx.MockTransport(
+            lambda req: httpx.Response(200, stream=_DummyAsyncStream())
+        )
+    ) as sync_client:
+        with pytest.raises(RuntimeError, match="async response stream"):
+            sync_client.get("https://example.com/")

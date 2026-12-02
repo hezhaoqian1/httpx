@@ -1643,6 +1643,7 @@ class Client(BaseClient):
         auth_flow: typing.Generator[Request, Response, None] | None = None
         response: Response | None = None
         initial_request = request
+        initial_stream = request.stream
         initial_stream_dispatched = False
         redirects_followed = [0]
         try:
@@ -1660,7 +1661,8 @@ class Client(BaseClient):
             except BaseException:
                 initial_stream_dispatched = True
                 if isinstance(request.stream, SyncByteStream) and not (
-                    auth.requires_request_body
+                    request.stream is initial_stream
+                    and auth.requires_request_body
                     and getattr(auth.sync_auth_flow, "__func__", None)
                     is _DEFAULT_SYNC_AUTH_FLOW
                     and not _is_async_only_auth(auth)
@@ -2590,6 +2592,7 @@ class AsyncClient(BaseClient):
         auth_flow: typing.AsyncGenerator[Request, Response] | None = None
         response: Response | None = None
         initial_request = request
+        initial_stream = request.stream
         initial_stream_dispatched = False
         redirects_followed = [0]
         try:
@@ -2605,7 +2608,8 @@ class AsyncClient(BaseClient):
             except BaseException:
                 initial_stream_dispatched = True
                 if isinstance(request.stream, AsyncByteStream) and not (
-                    auth.requires_request_body
+                    request.stream is initial_stream
+                    and auth.requires_request_body
                     and getattr(auth.async_auth_flow, "__func__", None)
                     is _DEFAULT_ASYNC_AUTH_FLOW
                     and not _is_sync_only_auth(auth)

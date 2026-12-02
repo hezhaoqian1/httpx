@@ -2401,6 +2401,7 @@ class Response:
         """
         A byte-iterator over the raw response content.
         """
+        _validate_chunk_size(chunk_size)
         if self.is_stream_consumed:
             raise StreamConsumed()
         if self.is_closed:
@@ -2914,6 +2915,7 @@ class Response:
         """
         A byte-iterator over the raw response content.
         """
+        _validate_chunk_size(chunk_size)
         if self.is_stream_consumed:
             raise StreamConsumed()
         if self.is_closed:

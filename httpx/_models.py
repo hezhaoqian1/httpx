@@ -7,7 +7,7 @@ import json as jsonlib
 import re
 import typing
 import urllib.request
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from http.cookiejar import Cookie, CookieJar
 
 from ._content import ByteStream, UnattachedStream, encode_request, encode_response
@@ -68,7 +68,11 @@ def _normalize_header_key(key: str | bytes, encoding: str | None = None) -> byte
     """
     Coerce str/bytes into a strictly byte-wise HTTP header key.
     """
-    return key if isinstance(key, bytes) else key.encode(encoding or "ascii")
+    if isinstance(key, bytes):
+        return key
+    if not isinstance(key, str):
+        raise TypeError(f"Header key must be str or bytes, not {type(key)}")
+    return key.encode(encoding or "ascii")
 
 
 def _normalize_header_value(value: str | bytes, encoding: str | None = None) -> bytes:
@@ -80,6 +84,22 @@ def _normalize_header_value(value: str | bytes, encoding: str | None = None) -> 
     if not isinstance(value, str):
         raise TypeError(f"Header value must be str or bytes, not {type(value)}")
     return value.encode(encoding or "ascii")
+
+
+def _unpack_header_item(item: typing.Any) -> tuple[typing.Any, typing.Any]:
+    if isinstance(item, (str, bytes, bytearray, memoryview, Mapping)) or not isinstance(
+        item, Iterable
+    ):
+        raise TypeError(
+            "Invalid header item. Expected a (name, value) pair, "
+            f"got {type(item).__name__}."
+        )
+    pair = tuple(item)
+    if len(pair) != 2:
+        raise ValueError(
+            f"Invalid header item. Expected a 2-tuple, got length {len(pair)}."
+        )
+    return pair[0], pair[1]
 
 
 def _parse_content_type_charset(content_type: str) -> str | None:
@@ -156,7 +176,18 @@ class Headers(typing.MutableMapping[str, str]):
                 bytes_value = _normalize_header_value(v, encoding)
                 self._list.append((bytes_key, bytes_key.lower(), bytes_value))
         elif headers is not None:
-            for k, v in headers:
+            if isinstance(
+                headers, (str, bytes, bytearray, memoryview)
+            ) or not isinstance(headers, Iterable):
+                raise TypeError(
+                    "Invalid type for 'headers'. Expected a mapping or iterable of "
+                    f"(name, value) pairs, got {type(headers).__name__}."
+                )
+            for item in headers:
+                if type(item) is tuple and len(item) == 2:
+                    k, v = item
+                else:
+                    k, v = _unpack_header_item(item)
                 bytes_key = _normalize_header_key(k, encoding)
                 bytes_value = _normalize_header_value(v, encoding)
                 self._list.append((bytes_key, bytes_key.lower(), bytes_value))
@@ -255,6 +286,8 @@ class Headers(typing.MutableMapping[str, str]):
         If `split_commas=True` is passed, then any comma separated header
         values are split into multiple return strings.
         """
+        if not isinstance(key, str):
+            return []
         get_header_key = key.lower().encode(self.encoding)
 
         values = [
@@ -288,6 +321,8 @@ class Headers(typing.MutableMapping[str, str]):
         If there are multiple headers with the same key, then we concatenate
         them with commas. See: https://tools.ietf.org/html/rfc7230#section-3.2.2
         """
+        if not isinstance(key, str):
+            raise KeyError(key)
         normalized_key = key.lower().encode(self.encoding)
 
         items = [
@@ -306,6 +341,10 @@ class Headers(typing.MutableMapping[str, str]):
         Set the header `key` to `value`, removing any duplicate entries.
         Retains insertion order.
         """
+        if not isinstance(key, str):
+            raise TypeError(f"Header key must be str, not {type(key).__name__}")
+        if not isinstance(value, str):
+            raise TypeError(f"Header value must be str, not {type(value).__name__}")
         set_key = key.encode(self._encoding or "utf-8")
         set_value = value.encode(self._encoding or "utf-8")
         lookup_key = set_key.lower()
@@ -329,6 +368,8 @@ class Headers(typing.MutableMapping[str, str]):
         """
         Remove the header `key`.
         """
+        if not isinstance(key, str):
+            raise KeyError(key)
         del_key = key.lower().encode(self.encoding)
 
         pop_indexes = [
@@ -344,6 +385,8 @@ class Headers(typing.MutableMapping[str, str]):
             del self._list[idx]
 
     def __contains__(self, key: typing.Any) -> bool:
+        if not isinstance(key, str):
+            return False
         header_key = key.lower().encode(self.encoding)
         return header_key in [key for _, key, _ in self._list]
 
@@ -354,9 +397,11 @@ class Headers(typing.MutableMapping[str, str]):
         return len(self._list)
 
     def __eq__(self, other: typing.Any) -> bool:
+        if other is None or isinstance(other, (str, bytes, bytearray, memoryview)):
+            return False
         try:
             other_headers = Headers(other)
-        except ValueError:
+        except (TypeError, ValueError):
             return False
 
         self_list = [(key, value) for _, key, value in self._list]

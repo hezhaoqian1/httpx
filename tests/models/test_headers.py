@@ -217,3 +217,79 @@ def test_parse_header_links(value, expected):
 def test_parse_header_links_no_link():
     all_links = httpx.Response(200).links
     assert all_links == {}
+
+
+@pytest.mark.parametrize(
+    "invalid_headers",
+    [
+        "ab",
+        b"ab",
+        bytearray(b"ab"),
+        memoryview(b"ab"),
+        0,
+        False,
+        123,
+        object(),
+    ],
+)
+def test_headers_rejects_invalid_container_types(invalid_headers):
+    with pytest.raises(TypeError):
+        httpx.Headers(invalid_headers)
+
+    h = httpx.Headers({"a": "1"})
+    with pytest.raises(TypeError):
+        h.update(invalid_headers)
+    assert (h == invalid_headers) is False
+
+
+@pytest.mark.parametrize(
+    "invalid_item, exc_type",
+    [
+        ("ab", TypeError),
+        (b"ab", TypeError),
+        (bytearray(b"ab"), TypeError),
+        (memoryview(b"ab"), TypeError),
+        ({"a": "1", "b": "2"}, TypeError),
+        (123, TypeError),
+        (("only-one",), ValueError),
+        (("a", "b", "c"), ValueError),
+        ((123, "val"), TypeError),
+        (("key", 123), TypeError),
+    ],
+)
+def test_headers_rejects_invalid_items(invalid_item, exc_type):
+    with pytest.raises(exc_type):
+        httpx.Headers([invalid_item])
+
+
+def test_headers_mutable_mapping_non_str_keys_and_eq():
+    # Non-tuple 2-element iterables (e.g. list pairs) remain accepted.
+    h = httpx.Headers([["X-Test", "1"]])  # type: ignore[arg-type]
+    assert h["x-test"] == "1"
+
+    # Mapping contract for non-str keys: lookup/contains/delete/get/get_list.
+    bad_keys: tuple[object, ...] = (123, None, b"x-test")
+    for bad_key in bad_keys:
+        assert (bad_key in h) is False
+        assert h.get(bad_key) is None  # type: ignore[arg-type]
+        assert h.get(bad_key, "fallback") == "fallback"  # type: ignore[arg-type]
+        assert h.get_list(bad_key) == []  # type: ignore[arg-type]
+        with pytest.raises(KeyError):
+            _ = h[bad_key]  # type: ignore[index]
+        with pytest.raises(KeyError):
+            del h[bad_key]  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            h[bad_key] = "val"  # type: ignore[index]
+
+    with pytest.raises(TypeError):
+        h["x-test"] = 123  # type: ignore[assignment]
+
+    # __eq__ returns False cleanly for None, scalars, strings, buffers, and bad items.
+    assert (h == None) is False  # noqa: E711
+    assert (h == "x-test: 1") is False
+    assert (h == [("only-one",)]) is False
+    assert (h == [(123, "1")]) is False
+
+    # update(None) remains a safe no-op.
+    h.update(None)
+    assert h == {"x-test": "1"}

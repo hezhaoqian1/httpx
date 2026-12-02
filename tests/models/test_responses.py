@@ -885,6 +885,32 @@ def test_link_headers(headers, expected):
     assert response.links == expected
 
 
+@pytest.mark.parametrize(
+    "content_type,expected_charset",
+    [
+        ("text/plain; charset=utf-8", "utf-8"),
+        ("text/plain; charset='latin-1'", "latin-1"),
+        ('text/plain; charset=" utf-8 "', "utf-8"),
+        ("text/plain", None),
+        ("text/plain; charset*=utf-8\x00''abc", None),
+        ("text/plain; charset*=utf-8''utf-8%00", None),
+        ("text/plain; charset=''", None),
+        ("text/plain; charset=utf'8", None),
+        ("text/plain; charset=utf-8\x7f", None),
+    ],
+)
+def test_response_charset_parsing_rfc2231_and_control_rejection(
+    content_type: str, expected_charset: str | None
+) -> None:
+    resp = httpx.Response(
+        200,
+        content=b"hello",
+        headers={"Content-Type": content_type},
+    )
+    assert resp.charset_encoding == expected_charset
+    assert resp.text == "hello"
+
+
 @pytest.mark.parametrize("header_value", (b"deflate", b"gzip", b"br"))
 def test_decode_error_with_request(header_value):
     headers = [(b"Content-Encoding", header_value)]
@@ -1038,3 +1064,26 @@ def test_response_decode_text_using_explicit_encoding():
     assert response.reason_phrase == "OK"
     assert response.encoding == "cp1252"
     assert response.text == text
+
+
+def test_response_duplicate_content_type_charset() -> None:
+    response = httpx.Response(
+        200,
+        headers=[
+            ("Content-Type", "text/plain"),
+            ("Content-Type", "text/plain; charset=latin-1"),
+        ],
+        content="café".encode("latin-1"),
+    )
+    assert response.charset_encoding == "latin-1"
+    assert response.text == "café"
+
+    response_no_charset = httpx.Response(
+        200,
+        headers=[
+            ("Content-Type", "text/plain"),
+            ("Content-Type", "application/octet-stream"),
+        ],
+        content=b"abc",
+    )
+    assert response_no_charset.charset_encoding is None

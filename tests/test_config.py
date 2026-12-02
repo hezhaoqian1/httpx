@@ -182,3 +182,24 @@ def test_proxy_with_auth_from_url():
 def test_invalid_proxy_scheme():
     with pytest.raises(ValueError):
         httpx.Proxy("invalid://example.com")
+
+
+@pytest.mark.parametrize("bad_type", [123, b"127.0.0.1", ["127.0.0.1"]])
+def test_transport_rejects_non_str_local_address(bad_type):
+    with pytest.raises(TypeError, match="Invalid type for 'local_address'"):
+        httpx.HTTPTransport(local_address=bad_type)
+    with pytest.raises(TypeError, match="Invalid type for 'local_address'"):
+        httpx.AsyncHTTPTransport(local_address=bad_type)
+
+
+@pytest.mark.anyio
+async def test_transport_rejects_nul_local_address_and_accepts_valid():
+    with pytest.raises(ValueError, match="must not contain NUL bytes"):
+        httpx.HTTPTransport(local_address="127.0.0.1\x00")
+    with pytest.raises(ValueError, match="must not contain NUL bytes"):
+        httpx.AsyncHTTPTransport(local_address="127.0.0.1\x00")
+
+    t_sync = httpx.HTTPTransport(local_address="127.0.0.1")
+    t_sync.close()
+    t_async = httpx.AsyncHTTPTransport(local_address="127.0.0.1")
+    await t_async.aclose()

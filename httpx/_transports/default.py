@@ -132,6 +132,19 @@ class ResponseStream(SyncByteStream):
             self._httpcore_stream.close()
 
 
+def _validate_local_address(local_address: str | None) -> str | None:
+    if local_address is None:
+        return None
+    if not isinstance(local_address, str):
+        raise TypeError(
+            "Invalid type for 'local_address'. Expected str,"
+            f" got {type(local_address).__name__}."
+        )
+    if "\x00" in local_address:
+        raise ValueError("Invalid 'local_address': must not contain NUL bytes.")
+    return local_address
+
+
 class HTTPTransport(BaseTransport):
     def __init__(
         self,
@@ -147,6 +160,7 @@ class HTTPTransport(BaseTransport):
         retries: int = 0,
         socket_options: typing.Iterable[SOCKET_OPTION] | None = None,
     ) -> None:
+        local_address = _validate_local_address(local_address)
         import httpcore
 
         proxy = Proxy(url=proxy) if isinstance(proxy, (str, URL)) else proxy
@@ -291,6 +305,7 @@ class AsyncHTTPTransport(AsyncBaseTransport):
         retries: int = 0,
         socket_options: typing.Iterable[SOCKET_OPTION] | None = None,
     ) -> None:
+        local_address = _validate_local_address(local_address)
         import httpcore
 
         proxy = Proxy(url=proxy) if isinstance(proxy, (str, URL)) else proxy

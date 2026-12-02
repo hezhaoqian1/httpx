@@ -201,3 +201,150 @@ def test_wsgi_server_protocol():
     assert response.status_code == 200
     assert response.text == "success"
     assert server_protocol == "HTTP/1.1"
+
+
+class _RawSyncStream(httpx.SyncByteStream):
+    def __init__(self, chunks: tuple[bytes, ...]) -> None:
+        self._chunks = chunks
+
+    def __iter__(self) -> typing.Iterator[bytes]:
+        for chunk in self._chunks:
+            yield chunk
+
+
+def test_wsgi_underscore_headers_do_not_spoof_cgi_keys() -> None:
+    captured: list[dict[str, typing.Any]] = []
+
+    def app(
+        environ: WSGIEnvironment, start_response: StartResponse
+    ) -> typing.Iterable[bytes]:
+        captured.append(dict(environ))
+        length = int(environ.get("CONTENT_LENGTH") or 0)
+        body = environ["wsgi.input"].read(length)
+        start_response("200 OK", [("Content-Type", "application/octet-stream")])
+        return [body]
+
+    with httpx.Client(transport=httpx.WSGITransport(app=app)) as client:
+        resp_post = client.post(
+            "http://wsgi.test/post",
+            content=b"hello",
+            headers={
+                "Content-Type": "application/json",
+                "Content_Type": "text/spoofed",
+                "Content_Length": "999",
+            },
+        )
+        assert resp_post.status_code == 200
+        assert resp_post.content == b"hello"
+        env_post = captured[-1]
+        assert env_post["CONTENT_TYPE"] == "application/json"
+        assert env_post["HTTP_CONTENT_TYPE"] == "text/spoofed"
+        assert env_post["CONTENT_LENGTH"] == "5"
+        assert env_post["HTTP_CONTENT_LENGTH"] == "999"
+
+        resp_get = client.get(
+            "http://wsgi.test/get",
+            headers={
+                "Content_Type": "text/spoofed",
+                "Content_Length": "42",
+                "tRaNsFeR_eNcOdInG": "ChUnKeD",
+            },
+        )
+        assert resp_get.status_code == 200
+        env_get = captured[-1]
+        assert "CONTENT_TYPE" not in env_get
+        assert "CONTENT_LENGTH" not in env_get
+        assert env_get["HTTP_CONTENT_TYPE"] == "text/spoofed"
+        assert env_get["HTTP_CONTENT_LENGTH"] == "42"
+        assert env_get["HTTP_TRANSFER_ENCODING"] == "ChUnKeD"
+
+        req_mixed = httpx.Request(
+            "POST",
+            "http://wsgi.test/mixed",
+            headers=[
+                ("tRaNsFeR-eNcOdInG", "ChUnKeD"),
+                ("cOnTeNt-TyPe", "text/plain"),
+                ("cOnTeNt_TyPe", "text/spoofed"),
+                ("cOnTeNt_LeNgTh", "999"),
+                ("tRaNsFeR_eNcOdInG", "keep-me"),
+            ],
+            stream=_RawSyncStream((b"mixed",)),
+        )
+        resp_mixed = client.send(req_mixed)
+        assert resp_mixed.status_code == 200
+        assert resp_mixed.content == b"mixed"
+        env_mixed = captured[-1]
+        assert env_mixed["CONTENT_LENGTH"] == "5"
+        assert env_mixed["CONTENT_TYPE"] == "text/plain"
+        assert env_mixed["HTTP_CONTENT_TYPE"] == "text/spoofed"
+        assert env_mixed["HTTP_CONTENT_LENGTH"] == "999"
+        assert env_mixed["HTTP_TRANSFER_ENCODING"] == "keep-me"
+
+
+def test_wsgi_chunked_and_streaming_content_length_and_duplicate_headers() -> None:
+    captured: list[dict[str, typing.Any]] = []
+
+    def app(
+        environ: WSGIEnvironment, start_response: StartResponse
+    ) -> typing.Iterable[bytes]:
+        captured.append(dict(environ))
+        length = int(environ.get("CONTENT_LENGTH") or 0)
+        body = environ["wsgi.input"].read(length)
+        start_response("200 OK", [("Content-Type", "application/octet-stream")])
+        return [body]
+
+    validated_app = wsgiref.validate.validator(app)
+    with httpx.Client(transport=httpx.WSGITransport(app=validated_app)) as client:
+
+        def _chunks() -> typing.Iterator[bytes]:
+            yield b"hello "
+            yield b"wsgi!"
+
+        r_chunked = client.post("http://wsgi.test/chunked", content=_chunks())
+        assert r_chunked.status_code == 200
+        assert r_chunked.content == b"hello wsgi!"
+        env_chunked = captured[-1]
+        assert env_chunked["CONTENT_LENGTH"] == "11"
+        assert "HTTP_TRANSFER_ENCODING" not in env_chunked
+
+        def _empty_chunks() -> typing.Iterator[bytes]:
+            if False:  # pragma: no cover
+                yield b""
+
+        r_empty = client.post("http://wsgi.test/empty", content=_empty_chunks())
+        assert r_empty.status_code == 200
+        assert r_empty.content == b""
+        env_empty = captured[-1]
+        assert env_empty["CONTENT_LENGTH"] == "0"
+        assert "HTTP_TRANSFER_ENCODING" not in env_empty
+
+        req_multi_te = httpx.Request(
+            "POST",
+            "http://wsgi.test/multi-te",
+            headers=[
+                ("Transfer-Encoding", "gzip, , ChUnKeD"),
+                ("Cookie", "a=1"),
+                ("Cookie", "b=2"),
+                ("X-Custom", "one"),
+                ("X-Custom", "two"),
+            ],
+            stream=_RawSyncStream((b"ok",)),
+        )
+        r_multi = client.send(req_multi_te)
+        assert r_multi.status_code == 200
+        assert r_multi.content == b"ok"
+        env_multi = captured[-1]
+        assert env_multi["CONTENT_LENGTH"] == "2"
+        assert env_multi["HTTP_TRANSFER_ENCODING"] == "gzip"
+        assert env_multi["HTTP_COOKIE"] == "a=1; b=2"
+        assert env_multi["HTTP_X_CUSTOM"] == "one, two"
+
+        req_raw_stream = httpx.Request(
+            "POST",
+            "http://wsgi.test/raw-stream",
+            stream=_RawSyncStream((b"raw",)),
+        )
+        r_raw = client.send(req_raw_stream)
+        assert r_raw.status_code == 200
+        assert r_raw.content == b"raw"
+        assert captured[-1]["CONTENT_LENGTH"] == "3"

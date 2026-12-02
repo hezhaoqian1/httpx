@@ -93,7 +93,7 @@ class WSGITransport(BaseTransport):
         wsgi_input = io.BytesIO(request.content)
 
         port = request.url.port or {"http": 80, "https": 443}[request.url.scheme]
-        environ = {
+        environ: dict[str, typing.Any] = {
             "wsgi.version": (1, 0),
             "wsgi.url_scheme": request.url.scheme,
             "wsgi.input": wsgi_input,
@@ -110,11 +110,48 @@ class WSGITransport(BaseTransport):
             "SERVER_PROTOCOL": "HTTP/1.1",
             "REMOTE_ADDR": self.remote_addr,
         }
+        transfer_encodings: list[str] = []
+        literal_transfer_encodings: list[str] = []
         for header_key, header_value in request.headers.raw:
-            key = header_key.decode("ascii").upper().replace("-", "_")
-            if key not in ("CONTENT_TYPE", "CONTENT_LENGTH"):
-                key = "HTTP_" + key
-            environ[key] = header_value.decode("ascii")
+            lower_key = header_key.lower()
+            value = header_value.decode("latin-1")
+            if lower_key == b"content-type":
+                environ["CONTENT_TYPE"] = value
+            elif lower_key == b"content-length":
+                environ["CONTENT_LENGTH"] = value
+            elif lower_key == b"transfer-encoding":
+                transfer_encodings.append(value)
+            else:
+                key = "HTTP_" + header_key.decode("latin-1").upper().replace("-", "_")
+                if key == "HTTP_TRANSFER_ENCODING":
+                    literal_transfer_encodings.append(value)
+                elif key in environ:
+                    separator = "; " if key == "HTTP_COOKIE" else ", "
+                    environ[key] = f"{environ[key]}{separator}{value}"
+                else:
+                    environ[key] = value
+
+        stripped_chunked = False
+        remaining_transfer_encodings: list[str] = []
+        if transfer_encodings:
+            codings = [
+                part.strip()
+                for raw in transfer_encodings
+                for part in raw.split(",")
+                if part.strip()
+            ]
+            while codings and codings[-1].lower() == "chunked":
+                codings.pop()
+                stripped_chunked = True
+            if codings:
+                remaining_transfer_encodings.append(", ".join(codings))
+
+        remaining_transfer_encodings.extend(literal_transfer_encodings)
+        if remaining_transfer_encodings:
+            environ["HTTP_TRANSFER_ENCODING"] = ", ".join(remaining_transfer_encodings)
+
+        if "CONTENT_LENGTH" not in environ and (stripped_chunked or request.content):
+            environ["CONTENT_LENGTH"] = str(len(request.content))
 
         seen_status = None
         seen_response_headers = None

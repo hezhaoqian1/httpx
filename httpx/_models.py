@@ -542,6 +542,7 @@ class Response:
 
         self.is_closed = False
         self.is_stream_consumed = False
+        self._stream_eof = False
 
         self.default_encoding = default_encoding
 
@@ -863,15 +864,21 @@ class Response:
         return {
             name: value
             for name, value in self.__dict__.items()
-            if name not in ["extensions", "stream", "is_closed", "_decoder"]
+            if name
+            not in ["extensions", "stream", "is_closed", "_decoder", "_stream_eof"]
         }
 
     def __setstate__(self, state: dict[str, typing.Any]) -> None:
         for name, value in state.items():
             setattr(self, name, value)
         self.is_closed = True
+        self._stream_eof = False
         self.extensions = {}
         self.stream = UnattachedStream()
+
+    def _raise_if_closed_during_iter(self) -> None:
+        if not self._stream_eof and not hasattr(self, "_content"):
+            raise StreamClosed()
 
     def read(self) -> bytes:
         """
@@ -898,6 +905,9 @@ class Response:
                     decoded = decoder.decode(raw_bytes)
                     for chunk in chunker.decode(decoded):
                         yield chunk
+                        if self.is_closed:
+                            self._raise_if_closed_during_iter()
+                self._stream_eof = True
                 decoded = decoder.flush()
                 for chunk in chunker.decode(decoded):
                     yield chunk  # pragma: no cover
@@ -917,6 +927,8 @@ class Response:
                 text_content = decoder.decode(byte_content)
                 for chunk in chunker.decode(text_content):
                     yield chunk
+                    if self.is_closed:
+                        self._raise_if_closed_during_iter()
             text_content = decoder.flush()
             for chunk in chunker.decode(text_content):
                 yield chunk  # pragma: no cover
@@ -929,6 +941,8 @@ class Response:
             for text in self.iter_text():
                 for line in decoder.decode(text):
                     yield line
+                    if self.is_closed:
+                        self._raise_if_closed_during_iter()
             for line in decoder.flush():
                 yield line
 
@@ -952,10 +966,15 @@ class Response:
                 self._num_bytes_downloaded += len(raw_stream_bytes)
                 for chunk in chunker.decode(raw_stream_bytes):
                     yield chunk
+                    if self.is_closed:
+                        self._raise_if_closed_during_iter()
 
         for chunk in chunker.flush():
             yield chunk
+            if self.is_closed:
+                self._raise_if_closed_during_iter()
 
+        self._stream_eof = True
         self.close()
 
     def close(self) -> None:
@@ -998,6 +1017,9 @@ class Response:
                     decoded = decoder.decode(raw_bytes)
                     for chunk in chunker.decode(decoded):
                         yield chunk
+                        if self.is_closed:
+                            self._raise_if_closed_during_iter()
+                self._stream_eof = True
                 decoded = decoder.flush()
                 for chunk in chunker.decode(decoded):
                     yield chunk  # pragma: no cover
@@ -1019,6 +1041,8 @@ class Response:
                 text_content = decoder.decode(byte_content)
                 for chunk in chunker.decode(text_content):
                     yield chunk
+                    if self.is_closed:
+                        self._raise_if_closed_during_iter()
             text_content = decoder.flush()
             for chunk in chunker.decode(text_content):
                 yield chunk  # pragma: no cover
@@ -1031,6 +1055,8 @@ class Response:
             async for text in self.aiter_text():
                 for line in decoder.decode(text):
                     yield line
+                    if self.is_closed:
+                        self._raise_if_closed_during_iter()
             for line in decoder.flush():
                 yield line
 
@@ -1056,10 +1082,15 @@ class Response:
                 self._num_bytes_downloaded += len(raw_stream_bytes)
                 for chunk in chunker.decode(raw_stream_bytes):
                     yield chunk
+                    if self.is_closed:
+                        self._raise_if_closed_during_iter()
 
         for chunk in chunker.flush():
             yield chunk
+            if self.is_closed:
+                self._raise_if_closed_during_iter()
 
+        self._stream_eof = True
         await self.aclose()
 
     async def aclose(self) -> None:

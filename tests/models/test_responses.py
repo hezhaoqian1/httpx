@@ -1038,3 +1038,139 @@ def test_response_decode_text_using_explicit_encoding():
     assert response.reason_phrase == "OK"
     assert response.encoding == "cp1252"
     assert response.text == text
+
+
+def test_sync_streaming_iterators_raise_on_resume_after_close() -> None:
+    def single_chunk() -> typing.Iterator[bytes]:
+        yield b"line1\nline2\n"
+
+    def multi_chunk() -> typing.Iterator[bytes]:
+        yield b"line1\n"
+        yield b"line2\n"
+
+    cases: list[
+        tuple[
+            typing.Callable[[], typing.Iterator[bytes]],
+            typing.Callable[[httpx.Response], typing.Iterator[bytes | str]],
+            bytes | str,
+        ]
+    ] = [
+        (single_chunk, lambda r: r.iter_raw(), b"line1\nline2\n"),
+        (multi_chunk, lambda r: r.iter_raw(chunk_size=2), b"li"),
+        (single_chunk, lambda r: r.iter_raw(chunk_size=20), b"line1\nline2\n"),
+        (single_chunk, lambda r: r.iter_bytes(), b"line1\nline2\n"),
+        (single_chunk, lambda r: r.iter_bytes(chunk_size=2), b"li"),
+        (single_chunk, lambda r: r.iter_text(), "line1\nline2\n"),
+        (single_chunk, lambda r: r.iter_text(chunk_size=2), "li"),
+        (single_chunk, lambda r: r.iter_lines(), "line1"),
+    ]
+    for factory, make_iter, expected_first in cases:
+        response = httpx.Response(200, content=factory())
+        iterator = make_iter(response)
+        assert next(iterator) == expected_first
+        response.close()
+        with pytest.raises(httpx.StreamClosed):
+            next(iterator)
+
+
+@pytest.mark.anyio
+async def test_async_streaming_iterators_raise_on_resume_after_close() -> None:
+    async def single_chunk() -> typing.AsyncIterator[bytes]:
+        yield b"line1\nline2\n"
+
+    async def multi_chunk() -> typing.AsyncIterator[bytes]:
+        yield b"line1\n"
+        yield b"line2\n"
+
+    cases: list[
+        tuple[
+            typing.Callable[[], typing.AsyncIterator[bytes]],
+            typing.Callable[[httpx.Response], typing.AsyncIterator[bytes | str]],
+            bytes | str,
+        ]
+    ] = [
+        (single_chunk, lambda r: r.aiter_raw(), b"line1\nline2\n"),
+        (multi_chunk, lambda r: r.aiter_raw(chunk_size=2), b"li"),
+        (single_chunk, lambda r: r.aiter_raw(chunk_size=20), b"line1\nline2\n"),
+        (single_chunk, lambda r: r.aiter_bytes(), b"line1\nline2\n"),
+        (single_chunk, lambda r: r.aiter_bytes(chunk_size=2), b"li"),
+        (single_chunk, lambda r: r.aiter_text(), "line1\nline2\n"),
+        (single_chunk, lambda r: r.aiter_text(chunk_size=2), "li"),
+        (single_chunk, lambda r: r.aiter_lines(), "line1"),
+    ]
+    for factory, make_iter, expected_first in cases:
+        response = httpx.Response(200, content=factory())
+        iterator = make_iter(response)
+        assert await iterator.__anext__() == expected_first
+        await response.aclose()
+        with pytest.raises(httpx.StreamClosed):
+            await iterator.__anext__()
+
+
+@pytest.mark.anyio
+async def test_buffered_and_flushed_streaming_iterators_do_not_false_raise():
+    # Buffered responses (already closed with _content present) iterate normally.
+    buffered = httpx.Response(200, text="line1\nline2\n")
+    assert list(buffered.iter_bytes(chunk_size=4)) == [b"line", b"1\nli", b"ne2\n"]
+    assert list(buffered.iter_text(chunk_size=4)) == ["line", "1\nli", "ne2\n"]
+    assert list(buffered.iter_lines()) == ["line1", "line2"]
+    assert [c async for c in buffered.aiter_bytes(chunk_size=4)] == [
+        b"line",
+        b"1\nli",
+        b"ne2\n",
+    ]
+    assert [c async for c in buffered.aiter_text(chunk_size=4)] == [
+        "line",
+        "1\nli",
+        "ne2\n",
+    ]
+    assert [line async for line in buffered.aiter_lines()] == ["line1", "line2"]
+
+    # Normal EOF followed by decoder.flush() emitting multiple lines succeeds.
+    class FlushOnlyDecoder:
+        def __init__(self) -> None:
+            self._buf = bytearray()
+
+        def decode(self, data: bytes) -> bytes:
+            self._buf.extend(data)
+            return b""
+
+        def flush(self) -> bytes:
+            return bytes(self._buf)
+
+    def sync_chunks() -> typing.Iterator[bytes]:
+        yield b"alpha\nbeta\n"
+
+    # Normal full consumption of unbuffered sync streaming text/lines succeeds.
+    assert list(httpx.Response(200, content=sync_chunks()).iter_text()) == [
+        "alpha\nbeta\n"
+    ]
+    assert list(httpx.Response(200, content=sync_chunks()).iter_lines()) == [
+        "alpha",
+        "beta",
+    ]
+
+    sync_resp = httpx.Response(200, content=sync_chunks())
+    sync_resp._decoder = FlushOnlyDecoder()  # type: ignore[assignment]
+    assert list(sync_resp.iter_lines()) == ["alpha", "beta"]
+
+    async def async_chunks() -> typing.AsyncIterator[bytes]:
+        yield b"alpha\nbeta\n"
+
+    # Normal full consumption of unbuffered async streaming text/lines succeeds.
+    assert [
+        c async for c in httpx.Response(200, content=async_chunks()).aiter_text()
+    ] == ["alpha\nbeta\n"]
+    assert [
+        line async for line in httpx.Response(200, content=async_chunks()).aiter_lines()
+    ] == ["alpha", "beta"]
+
+    async_resp = httpx.Response(200, content=async_chunks())
+    async_resp._decoder = FlushOnlyDecoder()  # type: ignore[assignment]
+    assert [line async for line in async_resp.aiter_lines()] == ["alpha", "beta"]
+
+    # Pickle excludes _stream_eof and resets it safely.
+    unpickled = pickle.loads(pickle.dumps(httpx.Response(200, content=sync_chunks())))
+    assert unpickled._stream_eof is False
+    with pytest.raises(httpx.StreamClosed):
+        unpickled.read()

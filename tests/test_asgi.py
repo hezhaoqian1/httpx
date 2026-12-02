@@ -1,4 +1,5 @@
 import json
+import typing
 
 import pytest
 
@@ -222,3 +223,44 @@ async def test_asgi_exc_no_raise():
         response = await client.get("http://www.example.org/")
 
         assert response.status_code == 500
+
+
+@pytest.mark.anyio
+async def test_asgi_rejects_outbound_method_and_header_smuggling() -> None:
+    app_called = False
+
+    async def app(scope, receive, send):
+        nonlocal app_called
+        app_called = True  # pragma: no cover
+        await send({"type": "http.response.start", "status": 200})  # pragma: no cover
+        await send({"type": "http.response.body", "body": b"ok"})  # pragma: no cover
+
+    class _TrackAsyncStream(httpx.AsyncByteStream):
+        def __init__(self) -> None:
+            self.closed = False
+
+        async def __aiter__(self) -> typing.AsyncIterator[bytes]:
+            yield b"payload"  # pragma: no cover
+
+        async def aclose(self) -> None:
+            self.closed = True
+
+    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+
+    bad_requests = [
+        httpx.Request("GET /admin HTTP/1.1", "http://testserver/"),
+        httpx.Request("GET", "http://testserver/", headers={"Bad Name": "val"}),
+        httpx.Request("GET", "http://testserver/", headers={"": "val"}),
+        httpx.Request("GET", "http://testserver/", headers={"X-Test": "a\r\nb"}),
+        httpx.Request("GET", "http://testserver/", headers={"X-Test": " leading"}),
+    ]
+    for bad_req in bad_requests:
+        with pytest.raises(httpx.LocalProtocolError):
+            await transport.handle_async_request(bad_req)
+
+    stream = _TrackAsyncStream()
+    req_with_stream = httpx.Request("BAD METHOD", "http://testserver/", stream=stream)
+    with pytest.raises(httpx.LocalProtocolError):
+        await transport.handle_async_request(req_with_stream)
+    assert stream.closed
+    assert not app_called

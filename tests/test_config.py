@@ -182,3 +182,39 @@ def test_proxy_with_auth_from_url():
 def test_invalid_proxy_scheme():
     with pytest.raises(ValueError):
         httpx.Proxy("invalid://example.com")
+
+
+def test_proxy_header_validation_and_transport_mutation() -> None:
+    # Valid proxy headers pass (including empty value & non-ASCII obs-text)
+    p = httpx.Proxy("http://127.0.0.1:8080", headers={"X-Custom": "ok", "X-Empty": ""})
+    assert p.headers["x-custom"] == "ok"
+
+    # Invalid names, forbidden framing headers, and CRLF/control/leading-space values
+    for bad_name in ("", "Bad Name", "X-Bad\r\nInjected"):
+        with pytest.raises(ValueError, match="Invalid proxy header name"):
+            httpx.Proxy("http://127.0.0.1:8080", headers={bad_name: "v"})
+
+    for forbidden in ("Host", "Content-Length", "Transfer-Encoding"):
+        with pytest.raises(ValueError, match="not allowed"):
+            httpx.Proxy("http://127.0.0.1:8080", headers={forbidden: "evil"})
+
+    for bad_val in (
+        "Basic secret\r\nX-Evil: 1",
+        " secret-leading",
+        "secret-trailing ",
+        "secret\x00nul",
+    ):
+        with pytest.raises(ValueError, match="Invalid proxy header value") as exc_info:
+            httpx.Proxy(
+                "http://127.0.0.1:8080",
+                headers={"Proxy-Authorization": bad_val},
+            )
+        assert "secret" not in str(exc_info.value)
+
+    # Post-construction proxy.headers mutation rejected in Sync & Async transports
+    mutated = httpx.Proxy("http://127.0.0.1:8080")
+    mutated.headers["X-Smuggle"] = "val\r\nEvil: 1"
+    with pytest.raises(ValueError, match="Invalid proxy header value"):
+        httpx.HTTPTransport(proxy=mutated)
+    with pytest.raises(ValueError, match="Invalid proxy header value"):
+        httpx.AsyncHTTPTransport(proxy=mutated)

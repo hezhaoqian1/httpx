@@ -201,3 +201,58 @@ def test_wsgi_server_protocol():
     assert response.status_code == 200
     assert response.text == "success"
     assert server_protocol == "HTTP/1.1"
+
+
+def test_wsgi_rejects_outbound_method_and_header_smuggling() -> None:
+    app_called = False
+
+    def app(environ: WSGIEnvironment, start_response: StartResponse) -> list[bytes]:
+        nonlocal app_called
+        app_called = True  # pragma: no cover
+        start_response("200 OK", [("Content-Type", "text/plain")])  # pragma: no cover
+        return [b"ok"]  # pragma: no cover
+
+    class _TrackSyncStream(httpx.SyncByteStream):
+        def __init__(self) -> None:
+            self.closed = False
+
+        def __iter__(self) -> typing.Iterator[bytes]:
+            yield b"payload"  # pragma: no cover
+
+        def close(self) -> None:
+            self.closed = True
+
+    class _DummyAsyncStream(httpx.AsyncByteStream):
+        async def __aiter__(self) -> typing.AsyncIterator[bytes]:
+            yield b"payload"  # pragma: no cover
+
+        async def aclose(self) -> None:
+            pass  # pragma: no cover
+
+    transport = httpx.WSGITransport(app=app, raise_app_exceptions=False)
+
+    bad_requests = [
+        httpx.Request("GET /admin HTTP/1.1", "http://testserver/"),
+        httpx.Request("GET", "http://testserver/", headers={"Bad Name": "val"}),
+        httpx.Request("GET", "http://testserver/", headers={"": "val"}),
+        httpx.Request("GET", "http://testserver/", headers={"X-Test": "a\r\nb"}),
+        httpx.Request("GET", "http://testserver/", headers={"X-Test": " leading"}),
+    ]
+    for bad_req in bad_requests:
+        with pytest.raises(httpx.LocalProtocolError):
+            transport.handle_request(bad_req)
+
+    # Closes unconsumed sync stream on rejection; leaves non-sync streams untouched.
+    stream = _TrackSyncStream()
+    req_with_stream = httpx.Request("BAD METHOD", "http://testserver/", stream=stream)
+    with pytest.raises(httpx.LocalProtocolError):
+        transport.handle_request(req_with_stream)
+    assert stream.closed
+
+    req_async = httpx.Request(
+        "BAD METHOD", "http://testserver/", stream=_DummyAsyncStream()
+    )
+    with pytest.raises(httpx.LocalProtocolError):
+        transport.handle_request(req_async)
+
+    assert not app_called

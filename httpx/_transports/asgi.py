@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import typing
 
+from .._exceptions import LocalProtocolError
 from .._models import Request, Response
 from .._types import AsyncByteStream
 from .base import AsyncBaseTransport
+from .default import _validate_outbound_method_and_headers
 
 if typing.TYPE_CHECKING:  # pragma: no cover
     import asyncio
@@ -101,6 +103,12 @@ class ASGITransport(AsyncBaseTransport):
         request: Request,
     ) -> Response:
         assert isinstance(request.stream, AsyncByteStream)
+
+        try:
+            _validate_outbound_method_and_headers(request.method, request.headers.raw)
+        except LocalProtocolError:
+            await request.stream.aclose()
+            raise
 
         # ASGI scope.
         scope = {

@@ -5,9 +5,11 @@ import itertools
 import sys
 import typing
 
+from .._exceptions import LocalProtocolError
 from .._models import Request, Response
 from .._types import SyncByteStream
 from .base import BaseTransport
+from .default import _validate_outbound_method_and_headers
 
 if typing.TYPE_CHECKING:
     from _typeshed import OptExcInfo  # pragma: no cover
@@ -89,6 +91,13 @@ class WSGITransport(BaseTransport):
         self.wsgi_errors = wsgi_errors
 
     def handle_request(self, request: Request) -> Response:
+        try:
+            _validate_outbound_method_and_headers(request.method, request.headers.raw)
+        except LocalProtocolError:
+            if isinstance(request.stream, SyncByteStream):
+                request.stream.close()
+            raise
+
         request.read()
         wsgi_input = io.BytesIO(request.content)
 

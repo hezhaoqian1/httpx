@@ -263,3 +263,140 @@ def test_proxy_with_mounts():
 
     transport = client._transport_for_url(httpx.URL("http://example.com"))
     assert transport == proxy_transport
+
+
+@pytest.mark.anyio
+async def test_outbound_http_request_smuggling_validation_sync_and_async() -> None:
+    sync_tr = httpx.HTTPTransport()
+    async_tr = httpx.AsyncHTTPTransport()
+    try:
+        # Invalid method
+        bad_method = httpx.Request("GET /evil HTTP/1.1", "http://example.com/")
+        with pytest.raises(httpx.LocalProtocolError, match="Invalid HTTP method"):
+            sync_tr.handle_request(bad_method)
+        with pytest.raises(httpx.LocalProtocolError, match="Invalid HTTP method"):
+            await async_tr.handle_async_request(bad_method)
+
+        # Invalid targets (bytes CRLF, non-ASCII str, non-str/bytes, empty bytes)
+        for bad_target in (b"/ok HTTP/1.1\r\nX: 1", "/caf\xe9", 123, b""):
+            req_t = httpx.Request(
+                "GET", "http://example.com/", extensions={"target": bad_target}
+            )
+            with pytest.raises(
+                httpx.LocalProtocolError, match="Invalid HTTP request target"
+            ):
+                sync_tr.handle_request(req_t)
+            with pytest.raises(
+                httpx.LocalProtocolError, match="Invalid HTTP request target"
+            ):
+                await async_tr.handle_async_request(req_t)
+
+        # Valid str target passes validation (verified via direct helper)
+        from httpx._transports.default import _validate_outbound_http_request
+
+        _validate_outbound_http_request(
+            "CUSTOM",
+            "/valid-str",
+            [
+                (b"Host", b"example.com"),
+                (b"Accept", b""),
+                (b"X-Empty", b""),
+                (b"X-Seventeen-Bytes", b"1"),
+                (b"Content-Length", b"5"),
+                (b"Content-Length", b"5"),
+            ],
+        )
+
+        # Bad header values on safe names & custom names (leading/trailing space, CRLF)
+        for bad_hdrs in (
+            [(b"Host", b"example.com"), (b"User-Agent", b" bad")],
+            [(b"Host", b"example.com"), (b"User-Agent", b"a\r\nb: 1")],
+            [(b"Host", b"example.com"), (b"X-Custom", b"bad ")],
+            [(b"Host", b"example.com"), (b"X-Custom", b"a\x00b")],
+        ):
+            req_h = httpx.Request("GET", "http://example.com/", headers=bad_hdrs)
+            with pytest.raises(
+                httpx.LocalProtocolError, match="Invalid HTTP header value"
+            ):
+                sync_tr.handle_request(req_h)
+            with pytest.raises(
+                httpx.LocalProtocolError, match="Invalid HTTP header value"
+            ):
+                await async_tr.handle_async_request(req_h)
+
+        # Bad header names (empty, space/CRLF)
+        for bad_name in (b"", b"X Bad", b"X-Bad\r\n"):
+            req_n = httpx.Request(
+                "GET",
+                "http://example.com/",
+                headers=[(b"Host", b"example.com"), (bad_name, b"1")],
+            )
+            with pytest.raises(
+                httpx.LocalProtocolError, match="Invalid HTTP header name"
+            ):
+                sync_tr.handle_request(req_n)
+            with pytest.raises(
+                httpx.LocalProtocolError, match="Invalid HTTP header name"
+            ):
+                await async_tr.handle_async_request(req_n)
+
+        # Host validation: missing, duplicate (standard & mixed-case), bad chars
+        req_no_host = httpx.Request(
+            "GET", "http://example.com/", stream=httpx.ByteStream(b"")
+        )
+        with pytest.raises(httpx.LocalProtocolError, match="Missing mandatory Host"):
+            sync_tr.handle_request(req_no_host)
+        with pytest.raises(httpx.LocalProtocolError, match="Missing mandatory Host"):
+            await async_tr.handle_async_request(req_no_host)
+
+        for dup_host in (
+            [(b"Host", b"a.com"), (b"host", b"b.com")],
+            [(b"HOST", b"a.com"), (b"hOsT", b"b.com")],
+        ):
+            req_dh = httpx.Request("GET", "http://example.com/", headers=dup_host)
+            with pytest.raises(httpx.LocalProtocolError, match="Duplicate Host"):
+                sync_tr.handle_request(req_dh)
+
+        for bad_host in (
+            [(b"Host", b"a.com@evil.com")],
+            [(b"Host", b"a.com/path")],
+            [(b"Host", b"a.com\x80")],
+            [(b"HOST", b"a.com\r\nX: 1")],
+        ):
+            req_bh = httpx.Request("GET", "http://example.com/", headers=bad_host)
+            with pytest.raises(
+                httpx.LocalProtocolError, match="Invalid Host header value"
+            ):
+                sync_tr.handle_request(req_bh)
+
+        # Framing smuggling: invalid Content-Length, conflicting Content-Length, CL + TE
+        for framing_hdrs, pattern in (
+            (
+                [(b"Host", b"example.com"), (b"Content-Length", b"12abc")],
+                "Invalid Content-Length",
+            ),
+            (
+                [
+                    (b"Host", b"example.com"),
+                    (b"Content-Length", b"5"),
+                    (b"Content-Length", b"6"),
+                ],
+                "Conflicting Content-Length",
+            ),
+            (
+                [
+                    (b"Host", b"example.com"),
+                    (b"Content-Length", b"5"),
+                    (b"Transfer-Encoding", b"chunked"),
+                ],
+                "Cannot send both Content-Length and Transfer-Encoding",
+            ),
+        ):
+            req_f = httpx.Request("POST", "http://example.com/", headers=framing_hdrs)
+            with pytest.raises(httpx.LocalProtocolError, match=pattern):
+                sync_tr.handle_request(req_f)
+            with pytest.raises(httpx.LocalProtocolError, match=pattern):
+                await async_tr.handle_async_request(req_f)
+    finally:
+        sync_tr.close()
+        await async_tr.aclose()

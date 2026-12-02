@@ -27,6 +27,7 @@ client = httpx.Client(transport=transport)
 from __future__ import annotations
 
 import contextlib
+import re
 import typing
 from types import TracebackType
 
@@ -35,7 +36,15 @@ if typing.TYPE_CHECKING:
 
     import httpx  # pragma: no cover
 
-from .._config import DEFAULT_LIMITS, Limits, Proxy, create_ssl_context
+from .._config import (
+    _HTTP_TOKEN_BYTES,
+    _VALID_HEADER_VALUE_BYTES,
+    DEFAULT_LIMITS,
+    Limits,
+    Proxy,
+    _validate_proxy_headers,
+    create_ssl_context,
+)
 from .._exceptions import (
     ConnectError,
     ConnectTimeout,
@@ -118,6 +127,149 @@ def map_httpcore_exceptions() -> typing.Iterator[None]:
         raise mapped_exc(message) from exc
 
 
+_COMMON_HTTP_METHODS = frozenset(
+    ("GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS")
+)
+_HTTP_TOKEN_STR_MATCH = re.compile(
+    r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+\Z",
+    re.ASCII,
+).match
+_HTTP_TARGET_BYTES = bytes(range(0x21, 0x7F))
+_VALID_HOST_BYTES = bytes(b for b in range(0x21, 0x7F) if b not in b"@/?#\\")
+_SAFE_NON_FRAMING_HEADER_NAMES = frozenset(
+    (
+        b"Accept",
+        b"Accept-Encoding",
+        b"Connection",
+        b"User-Agent",
+        b"Authorization",
+        b"Content-Type",
+        b"Cookie",
+        b"accept",
+        b"accept-encoding",
+        b"connection",
+        b"user-agent",
+        b"authorization",
+        b"content-type",
+        b"cookie",
+    )
+)
+
+
+def _validate_outbound_method_and_headers(
+    method: str,
+    raw_headers: list[tuple[bytes, bytes]],
+) -> None:
+    if method not in _COMMON_HTTP_METHODS and _HTTP_TOKEN_STR_MATCH(method) is None:
+        raise LocalProtocolError(f"Invalid HTTP method: {method!r}")
+    for name, value in raw_headers:
+        if not name or name.translate(None, _HTTP_TOKEN_BYTES):
+            raise LocalProtocolError(f"Invalid HTTP header name: {name!r}")
+        if value and (
+            value[0] <= 0x20
+            or value[-1] <= 0x20
+            or value.translate(None, _VALID_HEADER_VALUE_BYTES)
+        ):
+            raise LocalProtocolError(
+                f"Invalid HTTP header value for {name!r}: {value!r}"
+            )
+
+
+def _validate_outbound_http_request(
+    method: str,
+    target: typing.Any,
+    raw_headers: list[tuple[bytes, bytes]],
+) -> None:
+    if method not in _COMMON_HTTP_METHODS and _HTTP_TOKEN_STR_MATCH(method) is None:
+        raise LocalProtocolError(f"Invalid HTTP method: {method!r}")
+    if isinstance(target, bytes):
+        target_bytes = target
+    elif isinstance(target, str):
+        try:
+            target_bytes = target.encode("ascii")
+        except UnicodeEncodeError as exc:
+            raise LocalProtocolError(
+                f"Invalid HTTP request target: {target!r}"
+            ) from exc
+    else:
+        raise LocalProtocolError(f"Invalid HTTP request target: {target!r}")
+    if not target_bytes or target_bytes.translate(None, _HTTP_TARGET_BYTES):
+        raise LocalProtocolError(f"Invalid HTTP request target: {target!r}")
+
+    host_count = 0
+    content_length: bytes | None = None
+    has_transfer_encoding = False
+    values: list[bytes] = []
+    extra_names: list[bytes] = []
+    append_value = values.append
+    append_name = extra_names.append
+    safe_names = _SAFE_NON_FRAMING_HEADER_NAMES
+    valid_host_bytes = _VALID_HOST_BYTES
+    for name, value in raw_headers:
+        if name in safe_names:
+            if value:
+                if value[0] <= 0x20 or value[-1] <= 0x20:
+                    raise LocalProtocolError(
+                        f"Invalid HTTP header value for {name!r}: {value!r}"
+                    )
+                append_value(value)
+            continue
+        if name == b"Host" or name == b"host":
+            host_count += 1
+            if host_count > 1:
+                raise LocalProtocolError("Duplicate Host header.")
+            if value and value.translate(None, valid_host_bytes):
+                raise LocalProtocolError(f"Invalid Host header value: {value!r}")
+            continue
+        if not name:
+            raise LocalProtocolError(f"Invalid HTTP header name: {name!r}")
+        append_name(name)
+        if value:
+            if value[0] <= 0x20 or value[-1] <= 0x20:
+                raise LocalProtocolError(
+                    f"Invalid HTTP header value for {name!r}: {value!r}"
+                )
+            append_value(value)
+        name_len = len(name)
+        if name_len == 4 or name_len == 14 or name_len == 17:
+            lower_name = name.lower()
+            if lower_name == b"host":
+                host_count += 1
+                if host_count > 1:
+                    raise LocalProtocolError("Duplicate Host header.")
+                if value and value.translate(None, valid_host_bytes):
+                    raise LocalProtocolError(f"Invalid Host header value: {value!r}")
+            elif lower_name == b"content-length":
+                if not value.isdigit():
+                    raise LocalProtocolError(
+                        f"Invalid Content-Length header: {value!r}"
+                    )
+                if content_length is not None and value != content_length:
+                    raise LocalProtocolError("Conflicting Content-Length headers.")
+                content_length = value
+            elif lower_name == b"transfer-encoding":
+                has_transfer_encoding = True
+    if extra_names and b"".join(extra_names).translate(None, _HTTP_TOKEN_BYTES):
+        bad_names = [n for n in extra_names if n.translate(None, _HTTP_TOKEN_BYTES)]
+        raise LocalProtocolError(f"Invalid HTTP header name: {bad_names[0]!r}")
+    if values and b"".join(values).translate(None, _VALID_HEADER_VALUE_BYTES):
+        bad_vals = [
+            (n, v)
+            for n, v in raw_headers
+            if v.translate(None, _VALID_HEADER_VALUE_BYTES)
+        ]
+        bad_name, bad_val = bad_vals[0]
+        raise LocalProtocolError(
+            f"Invalid HTTP header value for {bad_name!r}: {bad_val!r}"
+        )
+    if host_count == 0:
+        raise LocalProtocolError("Missing mandatory Host header.")
+    if has_transfer_encoding and content_length is not None:
+        raise LocalProtocolError(
+            "Cannot send both Content-Length and Transfer-Encoding headers."
+        )
+
+
 class ResponseStream(SyncByteStream):
     def __init__(self, httpcore_stream: typing.Iterable[bytes]) -> None:
         self._httpcore_stream = httpcore_stream
@@ -166,6 +318,7 @@ class HTTPTransport(BaseTransport):
                 socket_options=socket_options,
             )
         elif proxy.url.scheme in ("http", "https"):
+            proxy_headers = _validate_proxy_headers(proxy.headers.raw)
             self._pool = httpcore.HTTPProxy(
                 proxy_url=httpcore.URL(
                     scheme=proxy.url.raw_scheme,
@@ -174,7 +327,7 @@ class HTTPTransport(BaseTransport):
                     target=proxy.url.raw_path,
                 ),
                 proxy_auth=proxy.raw_auth,
-                proxy_headers=proxy.headers.raw,
+                proxy_headers=proxy_headers,
                 ssl_context=ssl_context,
                 proxy_ssl_context=proxy.ssl_context,
                 max_connections=limits.max_connections,
@@ -234,6 +387,13 @@ class HTTPTransport(BaseTransport):
         assert isinstance(request.stream, SyncByteStream)
         import httpcore
 
+        raw_headers = request.headers.raw
+        target = (
+            request.extensions["target"]
+            if "target" in request.extensions
+            else request.url.raw_path
+        )
+        _validate_outbound_http_request(request.method, target, raw_headers)
         req = httpcore.Request(
             method=request.method,
             url=httpcore.URL(
@@ -242,7 +402,7 @@ class HTTPTransport(BaseTransport):
                 port=request.url.port,
                 target=request.url.raw_path,
             ),
-            headers=request.headers.raw,
+            headers=raw_headers,
             content=request.stream,
             extensions=request.extensions,
         )
@@ -310,6 +470,7 @@ class AsyncHTTPTransport(AsyncBaseTransport):
                 socket_options=socket_options,
             )
         elif proxy.url.scheme in ("http", "https"):
+            proxy_headers = _validate_proxy_headers(proxy.headers.raw)
             self._pool = httpcore.AsyncHTTPProxy(
                 proxy_url=httpcore.URL(
                     scheme=proxy.url.raw_scheme,
@@ -318,7 +479,7 @@ class AsyncHTTPTransport(AsyncBaseTransport):
                     target=proxy.url.raw_path,
                 ),
                 proxy_auth=proxy.raw_auth,
-                proxy_headers=proxy.headers.raw,
+                proxy_headers=proxy_headers,
                 proxy_ssl_context=proxy.ssl_context,
                 ssl_context=ssl_context,
                 max_connections=limits.max_connections,
@@ -378,6 +539,13 @@ class AsyncHTTPTransport(AsyncBaseTransport):
         assert isinstance(request.stream, AsyncByteStream)
         import httpcore
 
+        raw_headers = request.headers.raw
+        target = (
+            request.extensions["target"]
+            if "target" in request.extensions
+            else request.url.raw_path
+        )
+        _validate_outbound_http_request(request.method, target, raw_headers)
         req = httpcore.Request(
             method=request.method,
             url=httpcore.URL(
@@ -386,7 +554,7 @@ class AsyncHTTPTransport(AsyncBaseTransport):
                 port=request.url.port,
                 target=request.url.raw_path,
             ),
-            headers=request.headers.raw,
+            headers=raw_headers,
             content=request.stream,
             extensions=request.extensions,
         )

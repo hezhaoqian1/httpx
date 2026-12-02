@@ -445,3 +445,78 @@ async def test_async_invalid_redirect():
             await client.get(
                 "http://example.org/invalid_redirect", follow_redirects=True
             )
+
+
+@pytest.mark.anyio
+async def test_domainless_cookie_not_exfiltrated_across_origins_sync_and_async() -> (
+    None
+):
+    seen_sync: list[tuple[str, str | None]] = []
+    seen_async: list[tuple[str, str | None]] = []
+
+    def _make_handler(
+        seen: list[tuple[str, str | None]],
+    ) -> typing.Callable[[httpx.Request], httpx.Response]:
+        def _handle(request: httpx.Request) -> httpx.Response:
+            seen.append((str(request.url), request.headers.get("Cookie")))
+            if (
+                request.url.host == "origin.example.com"
+                and request.url.scheme == "http"
+            ):
+                return httpx.Response(
+                    302, headers={"Location": "https://origin.example.com/step2"}
+                )
+            if request.url.path == "/step2":
+                return httpx.Response(
+                    302, headers={"Location": "https://evil.example.net/steal"}
+                )
+            if request.url.path == "/steal":
+                return httpx.Response(
+                    302, headers={"Location": "https://origin.example.com/bounce"}
+                )
+            return httpx.Response(200, text="done")
+
+        return _handle
+
+    with httpx.Client(
+        cookies={"session": "topsecret"},
+        transport=httpx.MockTransport(_make_handler(seen_sync)),
+        follow_redirects=True,
+    ) as client:
+        r_sync = client.get("http://origin.example.com/start")
+        assert r_sync.status_code == 200
+
+    async with httpx.AsyncClient(
+        cookies={"session": "topsecret"},
+        transport=httpx.MockTransport(_make_handler(seen_async)),
+        follow_redirects=True,
+    ) as aclient:
+        r_async = await aclient.get("http://origin.example.com/start")
+        assert r_async.status_code == 200
+
+    assert seen_sync == seen_async
+    assert seen_sync == [
+        ("http://origin.example.com/start", "session=topsecret"),
+        ("https://origin.example.com/step2", "session=topsecret"),
+        ("https://evil.example.net/steal", None),
+        ("https://origin.example.com/bounce", None),
+    ]
+
+    # Client with base_url and base_url.setter both scope domainless cookies
+    c_base = httpx.Client(base_url="https://app.example.com", cookies={"k": "v"})
+    assert list(c_base.cookies.jar)[0].domain == "app.example.com"
+    c_base.cookies = httpx.Cookies({"k2": "v2"})
+    assert list(c_base.cookies.jar)[0].domain == "app.example.com"
+    already_scoped = httpx.Cookies()
+    already_scoped.set("k3", "v3", domain="app.example.com")
+    c_base.cookies = already_scoped
+    assert list(c_base.cookies.jar)[0].name == "k3"
+    c_base.close()
+
+    c_late = httpx.Client(cookies={"late": "1"})
+    assert list(c_late.cookies.jar)[0].domain == ""
+    c_late.base_url = ""
+    assert list(c_late.cookies.jar)[0].domain == ""
+    c_late.base_url = "https://late.example.com"
+    assert list(c_late.cookies.jar)[0].domain == "late.example.com"
+    c_late.close()

@@ -26,7 +26,14 @@ from ._exceptions import (
     TooManyRedirects,
     request_context,
 )
-from ._models import Cookies, Headers, Request, Response
+from ._models import (
+    Cookies,
+    Headers,
+    Request,
+    Response,
+    _filter_domainless_cookies,
+    _scope_cookies_for_url,
+)
 from ._status_codes import codes
 from ._transports.base import AsyncBaseTransport, BaseTransport
 from ._transports.default import AsyncHTTPTransport, HTTPTransport
@@ -185,6 +192,15 @@ class BoundAsyncStream(AsyncByteStream):
 EventHook = typing.Callable[..., typing.Any]
 
 
+def _build_client_cookies(cookies: CookieTypes | None, base_url: URL) -> Cookies:
+    if cookies is not None and base_url.host:
+        scoped = _scope_cookies_for_url(cookies, base_url)
+        if isinstance(scoped, Cookies) and scoped is not cookies:
+            return scoped
+        return Cookies(scoped)
+    return Cookies(cookies)
+
+
 class BaseClient:
     def __init__(
         self,
@@ -208,7 +224,7 @@ class BaseClient:
         self._auth = self._build_auth(auth)
         self._params = QueryParams(params)
         self.headers = Headers(headers)
-        self._cookies = Cookies(cookies)
+        self._cookies = _build_client_cookies(cookies, self._base_url)
         self._timeout = Timeout(timeout)
         self.follow_redirects = follow_redirects
         self.max_redirects = max_redirects
@@ -294,6 +310,8 @@ class BaseClient:
     @base_url.setter
     def base_url(self, url: URL | str) -> None:
         self._base_url = self._enforce_trailing_slash(URL(url))
+        if self._base_url.host:
+            self._cookies = _scope_cookies_for_url(self._cookies, self._base_url)
 
     @property
     def headers(self) -> Headers:
@@ -324,7 +342,7 @@ class BaseClient:
 
     @cookies.setter
     def cookies(self, cookies: CookieTypes) -> None:
-        self._cookies = Cookies(cookies)
+        self._cookies = _build_client_cookies(cookies, self._base_url)
 
     @property
     def params(self) -> QueryParams:
@@ -481,8 +499,18 @@ class BaseClient:
         url = self._redirect_url(request, response)
         headers = self._redirect_headers(request, url, method)
         stream = self._redirect_stream(request, method)
-        cookies = Cookies(self.cookies)
-        return Request(
+        cross_origin = not _same_origin(url, request.url)
+        https_upgrade = cross_origin and _is_https_redirect(request.url, url)
+        suppress_domainless = request._suppress_domainless_cookies or (
+            cross_origin and not https_upgrade
+        )
+        client_cookies = Cookies(self.cookies)
+        cookies: Cookies | None = (
+            _filter_domainless_cookies(client_cookies)
+            if suppress_domainless
+            else client_cookies
+        )
+        redirect_request = Request(
             method=method,
             url=url,
             headers=headers,
@@ -490,6 +518,9 @@ class BaseClient:
             stream=stream,
             extensions=request.extensions,
         )
+        if suppress_domainless:
+            redirect_request._suppress_domainless_cookies = True
+        return redirect_request
 
     def _redirect_method(self, request: Request, response: Response) -> str:
         """

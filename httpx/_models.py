@@ -3,6 +3,7 @@ from __future__ import annotations
 import codecs
 import datetime
 import email.message
+import ipaddress
 import json as jsonlib
 import re
 import typing
@@ -380,6 +381,8 @@ class Headers(typing.MutableMapping[str, str]):
 
 
 class Request:
+    _suppress_domainless_cookies: bool = False
+
     def __init__(
         self,
         method: str,
@@ -1076,6 +1079,135 @@ class Response:
                 await self.stream.aclose()
 
 
+_COOKIE_NAME_MATCH = re.compile(
+    r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+\Z",
+    re.ASCII,
+).match
+_COOKIE_VALUE_FORBIDDEN_SEARCH = re.compile(r"[\x00-\x1f\x7f;]").search
+
+
+def _validate_cookie_name_value(name: str, value: str) -> None:
+    if not isinstance(name, str):
+        raise TypeError(f"Cookie name must be str, got {type(name).__name__}.")
+    if _COOKIE_NAME_MATCH(name) is None:
+        raise ValueError(f"Invalid cookie name: {name!r}.")
+    if not isinstance(value, str):
+        raise TypeError(f"Cookie value must be str, got {type(value).__name__}.")
+    if _COOKIE_VALUE_FORBIDDEN_SEARCH(value) is not None:
+        raise ValueError(f"Invalid cookie value for {name!r}.")
+
+
+def _cookie_scope_for_url(url: URL | str) -> tuple[str, bool]:
+    parsed_url = url if isinstance(url, URL) else URL(url)
+    raw_host = parsed_url.raw_host.decode("ascii").lower()
+    if not raw_host:
+        domain = ""
+    elif ":" in raw_host:
+        try:
+            domain = f"[{ipaddress.IPv6Address(raw_host).compressed}]"
+        except ValueError:  # pragma: no cover
+            domain = f"[{raw_host}]"
+    elif "." not in raw_host:
+        domain = f"{raw_host}.local"
+    else:
+        domain = raw_host
+    return domain, parsed_url.scheme == "https"
+
+
+@typing.overload
+def _scope_cookies_for_url(cookies: Cookies, url: URL | str) -> Cookies: ...
+
+
+@typing.overload
+def _scope_cookies_for_url(
+    cookies: CookieTypes | None, url: URL | str
+) -> CookieTypes | None: ...
+
+
+def _scope_cookies_for_url(
+    cookies: CookieTypes | None, url: URL | str
+) -> CookieTypes | None:
+    if not cookies or not isinstance(cookies, (Mapping, list, Cookies, CookieJar)):
+        return cookies
+    if isinstance(cookies, (Cookies, CookieJar)):
+        source_jar = cookies.jar if isinstance(cookies, Cookies) else cookies
+        source_cookies = list(source_jar)
+        if not any(cookie.domain == "" for cookie in source_cookies):
+            return cookies
+        domain, secure = _cookie_scope_for_url(url)
+        policy = getattr(source_jar, "_policy", None)
+        scoped = Cookies(CookieJar(policy=policy))
+        for cookie in source_cookies:
+            if cookie.domain == "":
+                scoped.jar.set_cookie(
+                    Cookie(
+                        version=cookie.version,
+                        name=cookie.name,
+                        value=cookie.value,
+                        port=cookie.port,
+                        port_specified=cookie.port_specified,
+                        domain=domain,
+                        domain_specified=False,
+                        domain_initial_dot=False,
+                        path=cookie.path,
+                        path_specified=cookie.path_specified,
+                        secure=cookie.secure or secure,
+                        expires=cookie.expires,
+                        discard=cookie.discard,
+                        comment=cookie.comment,
+                        comment_url=cookie.comment_url,
+                        rest=dict(getattr(cookie, "_rest", {})),
+                        rfc2109=cookie.rfc2109,
+                    )
+                )
+            else:
+                scoped.jar.set_cookie(cookie)
+        return scoped
+
+    domain, secure = _cookie_scope_for_url(url)
+    scoped = Cookies()
+    items = cookies.items() if isinstance(cookies, Mapping) else cookies
+    for name, value in items:
+        _validate_cookie_name_value(name, value)
+        scoped.jar.set_cookie(
+            Cookie(
+                version=0,
+                name=name,
+                value=value,
+                port=None,
+                port_specified=False,
+                domain=domain,
+                domain_specified=False,
+                domain_initial_dot=False,
+                path="/",
+                path_specified=True,
+                secure=secure,
+                expires=None,
+                discard=True,
+                comment=None,
+                comment_url=None,
+                rest={"HttpOnly": ""},
+                rfc2109=False,
+            )
+        )
+    return scoped
+
+
+def _filter_domainless_cookies(cookies: Cookies) -> Cookies | None:
+    source_jar = cookies.jar
+    source_cookies = list(source_jar)
+    if not any(cookie.domain == "" for cookie in source_cookies):
+        return cookies
+    scoped_cookies = [cookie for cookie in source_cookies if cookie.domain != ""]
+    if not scoped_cookies:
+        return None
+    policy = getattr(source_jar, "_policy", None)
+    filtered = Cookies(CookieJar(policy=policy))
+    for cookie in scoped_cookies:
+        filtered.jar.set_cookie(cookie)
+    return filtered
+
+
 class Cookies(typing.MutableMapping[str, str]):
     """
     HTTP Cookies, as a mutable mapping.
@@ -1118,6 +1250,7 @@ class Cookies(typing.MutableMapping[str, str]):
         """
         Set a cookie value by name. May optionally include domain and path.
         """
+        _validate_cookie_name_value(name, value)
         kwargs = {
             "version": 0,
             "name": name,

@@ -96,3 +96,68 @@ def test_cookies_repr():
         "<Cookies[<Cookie foo=bar for http://blah.com />,"
         " <Cookie fizz=buzz for http://hello.com />]>"
     )
+
+
+def test_cookie_name_value_validation_and_scoping() -> None:
+    from httpx._models import _filter_domainless_cookies, _scope_cookies_for_url
+
+    cookies = httpx.Cookies()
+    for bad_name in ("", "bad name", "a;b", "a\r\nb", "a=b"):
+        with pytest.raises(ValueError, match="Invalid cookie name"):
+            cookies.set(bad_name, "v")
+    with pytest.raises(TypeError, match="Cookie name must be str"):
+        cookies.set(123, "v")  # type: ignore[arg-type]
+
+    for bad_val in ("secret; Evil=1", "secret\r\nX-Inject: 1", "secret\x00nul"):
+        with pytest.raises(ValueError, match="Invalid cookie value") as exc_info:
+            cookies.set("sid", bad_val)
+        assert "secret" not in str(exc_info.value)
+    with pytest.raises(TypeError, match="Cookie value must be str"):
+        cookies.set("sid", 123)  # type: ignore[arg-type]
+
+    # _scope_cookies_for_url across empty, dict, list, Cookies, IPv6, localhost
+    assert _scope_cookies_for_url(None, "https://example.com") is None
+    assert _scope_cookies_for_url({}, "https://example.com") == {}
+
+    scoped_dict = _scope_cookies_for_url({"a": "1"}, "https://example.com/p")
+    assert isinstance(scoped_dict, httpx.Cookies)
+    c_dict = list(scoped_dict.jar)[0]
+    assert c_dict.domain == "example.com"
+    assert c_dict.secure is True
+
+    scoped_list = _scope_cookies_for_url([("b", "2")], "http://localhost/p")
+    assert isinstance(scoped_list, httpx.Cookies)
+    c_list = list(scoped_list.jar)[0]
+    assert c_list.domain == "localhost.local"
+    assert c_list.secure is False
+
+    scoped_v6 = _scope_cookies_for_url({"v": "6"}, "https://[2001:0db8::0001]/")
+    assert isinstance(scoped_v6, httpx.Cookies)
+    assert list(scoped_v6.jar)[0].domain == "[2001:db8::1]"
+
+    scoped_rel = _scope_cookies_for_url({"r": "1"}, "/relative")
+    assert isinstance(scoped_rel, httpx.Cookies)
+    assert list(scoped_rel.jar)[0].domain == ""
+
+    mixed = httpx.Cookies()
+    mixed.set("dl", "1")
+    mixed.set("sc", "2", domain="keep.example.com")
+    scoped_mixed = _scope_cookies_for_url(mixed, "https://origin.example.com")
+    assert {c.name: c.domain for c in scoped_mixed.jar} == {
+        "dl": "origin.example.com",
+        "sc": "keep.example.com",
+    }
+    # Already-scoped jar returns unchanged
+    assert (
+        _scope_cookies_for_url(scoped_mixed, "https://other.example.com")
+        is scoped_mixed
+    )
+
+    # _filter_domainless_cookies: mixed, all-domainless, and none-domainless
+    filtered_mixed = _filter_domainless_cookies(mixed)
+    assert filtered_mixed is not None
+    assert [c.name for c in filtered_mixed.jar] == ["sc"]
+
+    only_dl = httpx.Cookies({"dl": "1"})
+    assert _filter_domainless_cookies(only_dl) is None
+    assert _filter_domainless_cookies(scoped_mixed) is scoped_mixed

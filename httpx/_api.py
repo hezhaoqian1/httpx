@@ -5,7 +5,7 @@ from contextlib import contextmanager
 
 from ._client import Client
 from ._config import DEFAULT_TIMEOUT_CONFIG
-from ._models import Response
+from ._models import Response, _scope_cookies_for_url
 from ._types import (
     AuthTypes,
     CookieTypes,
@@ -100,7 +100,7 @@ def request(
     ```
     """
     with Client(
-        cookies=cookies,
+        cookies=_scope_cookies_for_url(cookies, url),
         proxy=proxy,
         verify=verify,
         timeout=timeout,
@@ -150,7 +150,7 @@ def stream(
     [0]: /quickstart#streaming-responses
     """
     with Client(
-        cookies=cookies,
+        cookies=_scope_cookies_for_url(cookies, url),
         proxy=proxy,
         verify=verify,
         timeout=timeout,

@@ -3263,8 +3263,18 @@ def _is_blocked_by_secure_cookie(
 class _StrictCookieJar(CookieJar):
     def __init__(self, policy: CookiePolicy | None = None) -> None:
         super().__init__(policy=policy)
-        self._extracting_host = threading.local()
+        self._extracting_host_local: threading.local | None = None
         self._next_expiry: float | None = None
+
+    @property
+    def _extracting_host(self) -> threading.local:
+        local = self._extracting_host_local
+        if local is not None:
+            return local
+        with _cookie_jar_lock(self):
+            local = self._extracting_host_local or threading.local()
+            self._extracting_host_local = local
+            return local
 
     def _cookie_from_cookie_tuple(
         self,
@@ -3318,25 +3328,44 @@ class _StrictCookieJar(CookieJar):
     ) -> None:
         raw_host = _raw_request_cookie_host(request)
         is_secure = request.type == "https"
-        prev_host: str | None = getattr(self._extracting_host, "host", None)
-        prev_secure: bool | None = getattr(self._extracting_host, "is_secure", None)
-        self._extracting_host.host = raw_host
-        self._extracting_host.is_secure = is_secure
+        extracting_host = self._extracting_host
+        prev_host: str | None = getattr(extracting_host, "host", None)
+        prev_secure: bool | None = getattr(extracting_host, "is_secure", None)
+        extracting_host.host = raw_host
+        extracting_host.is_secure = is_secure
         try:
             super().extract_cookies(response, request)
         finally:
-            self._extracting_host.host = prev_host
-            self._extracting_host.is_secure = prev_secure
+            extracting_host.host = prev_host
+            extracting_host.is_secure = prev_secure
 
     def set_cookie(self, cookie: Cookie) -> None:
         with _cookie_jar_lock(self):
-            if getattr(
-                self._extracting_host, "is_secure", None
-            ) is False and _is_blocked_by_secure_cookie(
-                self.__dict__["_cookies"], cookie
+            extracting_host = self._extracting_host_local
+            if (
+                extracting_host is not None
+                and getattr(extracting_host, "is_secure", None) is False
+                and _is_blocked_by_secure_cookie(self.__dict__["_cookies"], cookie)
             ):
                 return
-            super().set_cookie(cookie)
+            if (
+                type(self) is _STRICT_COOKIE_JAR_CLS
+                and CookieJar.set_cookie is _STDLIB_COOKIEJAR_SET_COOKIE
+            ):
+                cookies_by_domain: dict[str, dict[str, dict[str, Cookie]]] = (
+                    self.__dict__["_cookies"]
+                )
+                by_path = cookies_by_domain.get(cookie.domain)
+                if by_path is None:
+                    by_path = {}
+                    cookies_by_domain[cookie.domain] = by_path
+                by_name = by_path.get(cookie.path)
+                if by_name is None:
+                    by_name = {}
+                    by_path[cookie.path] = by_name
+                by_name[cookie.name] = cookie
+            else:
+                super().set_cookie(cookie)
             if type(cookie) is not Cookie or "is_expired" in cookie.__dict__:
                 self._next_expiry = float("-inf")
             else:
@@ -3386,7 +3415,12 @@ class _StrictCookieJar(CookieJar):
         name: str | None = None,
     ) -> None:
         with _cookie_jar_lock(self):
-            extracting_host: str | None = getattr(self._extracting_host, "host", None)
+            extracting_local = self._extracting_host_local
+            extracting_host: str | None = (
+                getattr(extracting_local, "host", None)
+                if extracting_local is not None
+                else None
+            )
             if extracting_host is not None and domain is not None:
                 expected_host = (
                     f"[{extracting_host}]"
@@ -3403,7 +3437,8 @@ class _StrictCookieJar(CookieJar):
                 ):
                     return
                 if (
-                    getattr(self._extracting_host, "is_secure", None) is False
+                    extracting_local is not None
+                    and getattr(extracting_local, "is_secure", None) is False
                     and path is not None
                     and name is not None
                 ):
@@ -3420,6 +3455,10 @@ class _StrictCookieJar(CookieJar):
                 self._next_expiry = None
 
 
+_STDLIB_COOKIE = Cookie
+_STDLIB_COOKIE_INIT = Cookie.__init__
+_STDLIB_COOKIEJAR_SET_COOKIE = CookieJar.set_cookie
+_STRICT_COOKIE_JAR_CLS = _StrictCookieJar
 _STRICT_POLICY_RETURN_OK = _StrictCookiePolicy.return_ok
 _STRICT_POLICY_RETURN_OK_DOMAIN = _StrictCookiePolicy.return_ok_domain
 _STRICT_POLICY_SET_OK = _StrictCookiePolicy.set_ok
@@ -3498,14 +3537,68 @@ _COOKIE_VALUE_FORBIDDEN_SEARCH = re.compile(r"[\x00-\x1f\x7f;]").search
 
 
 def _validate_cookie_name_value(name: str, value: str) -> None:
-    if not isinstance(name, str):
+    if type(name) is not str and not isinstance(name, str):
         raise TypeError(f"Cookie name must be str, got {type(name).__name__}.")
     if _COOKIE_NAME_MATCH(name) is None:
         raise ValueError(f"Invalid cookie name: {name!r}.")
-    if not isinstance(value, str):
+    if type(value) is not str and not isinstance(value, str):
         raise TypeError(f"Cookie value must be str, got {type(value).__name__}.")
     if _COOKIE_VALUE_FORBIDDEN_SEARCH(value) is not None:
         raise ValueError(f"Invalid cookie value for {name!r}.")
+
+
+def _make_fast_cookie(
+    name: str,
+    value: str,
+    domain: str,
+    domain_specified: bool,
+    domain_initial_dot: bool,
+    path: str,
+    path_specified: bool,
+    secure: bool,
+    rest: dict[str, typing.Any],
+) -> Cookie:
+    if Cookie is _STDLIB_COOKIE and Cookie.__init__ is _STDLIB_COOKIE_INIT:
+        cookie = object.__new__(Cookie)
+        cookie.__dict__ = {
+            "version": 0,
+            "name": name,
+            "value": value,
+            "port": None,
+            "port_specified": False,
+            "domain": domain,
+            "domain_specified": domain_specified,
+            "domain_initial_dot": domain_initial_dot,
+            "path": path,
+            "path_specified": path_specified,
+            "secure": secure,
+            "expires": None,
+            "discard": True,
+            "comment": None,
+            "comment_url": None,
+            "rfc2109": False,
+            "_rest": rest,
+        }
+        return cookie
+    return Cookie(
+        version=0,
+        name=name,
+        value=value,
+        port=None,
+        port_specified=False,
+        domain=domain,
+        domain_specified=domain_specified,
+        domain_initial_dot=domain_initial_dot,
+        path=path,
+        path_specified=path_specified,
+        secure=secure,
+        expires=None,
+        discard=True,
+        comment=None,
+        comment_url=None,
+        rest=rest,
+        rfc2109=False,
+    )
 
 
 @typing.overload
@@ -3521,9 +3614,12 @@ def _scope_cookies_for_url(
 def _scope_cookies_for_url(
     cookies: CookieTypes | None, url: URL | str
 ) -> CookieTypes | None:
-    if not cookies or not isinstance(cookies, (Mapping, list, Cookies, CookieJar)):
+    if not cookies:
         return cookies
-    if isinstance(cookies, (Cookies, CookieJar)):
+    items: typing.Iterable[tuple[typing.Any, typing.Any]]
+    if isinstance(cookies, dict):
+        items = cookies.items()
+    elif isinstance(cookies, (Cookies, CookieJar)):
         source_jar = cookies.jar if isinstance(cookies, Cookies) else cookies
         with _cookie_jar_lock(source_jar):
             source_cookies = list(source_jar)
@@ -3576,43 +3672,47 @@ def _scope_cookies_for_url(
             else:
                 scoped.jar.set_cookie(cookie)
         return scoped
-
-    raw_host, domain, secure = _cookie_scope_for_url(url)
-    scoped = Cookies()
-    items = (
-        cookies.items()
-        if isinstance(cookies, Mapping)
-        else (
+    elif isinstance(cookies, Mapping):
+        items = cookies.items()
+    elif isinstance(cookies, list):
+        items = (
             item
             if type(item) is tuple and len(item) == 2
             else _unpack_cookie_item(item)
             for item in cookies
         )
-    )
+    else:
+        return cookies
+
+    raw_host, domain, secure = _cookie_scope_for_url(url)
+    scoped = Cookies()
+    if (
+        type(scoped.jar) is _STRICT_COOKIE_JAR_CLS
+        and _StrictCookieJar.set_cookie is _STRICT_JAR_SET_COOKIE
+        and CookieJar.set_cookie is _STDLIB_COOKIEJAR_SET_COOKIE
+    ):
+        by_name: dict[str, Cookie] = {}
+        for name, value in items:
+            _validate_cookie_name_value(name, value)
+            rest = (
+                {"HttpOnly": "", "_httpx_host": raw_host}
+                if raw_host
+                else {"HttpOnly": ""}
+            )
+            by_name[name] = _make_fast_cookie(
+                name, value, domain, False, False, "/", True, secure, rest
+            )
+        if by_name:
+            scoped.jar.__dict__["_cookies"][domain] = {"/": by_name}
+        return scoped
     for name, value in items:
         _validate_cookie_name_value(name, value)
         rest = (
             {"HttpOnly": "", "_httpx_host": raw_host} if raw_host else {"HttpOnly": ""}
         )
         scoped.jar.set_cookie(
-            Cookie(
-                version=0,
-                name=name,
-                value=value,
-                port=None,
-                port_specified=False,
-                domain=domain,
-                domain_specified=False,
-                domain_initial_dot=False,
-                path="/",
-                path_specified=True,
-                secure=secure,
-                expires=None,
-                discard=True,
-                comment=None,
-                comment_url=None,
-                rest=rest,
-                rfc2109=False,
+            _make_fast_cookie(
+                name, value, domain, False, False, "/", True, secure, rest
             )
         )
     return scoped
@@ -3690,6 +3790,30 @@ class Cookies(typing.MutableMapping[str, str]):
     def __init__(self, cookies: CookieTypes | None = None) -> None:
         if cookies is None:
             self.jar: CookieJar = _StrictCookieJar(policy=_StrictCookiePolicy())
+        elif type(cookies) is dict or (
+            not isinstance(cookies, (Cookies, CookieJar))
+            and isinstance(cookies, Mapping)
+        ):
+            self.jar = _StrictCookieJar(policy=_StrictCookiePolicy())
+            if (
+                type(self) is Cookies
+                and type(self).set is _COOKIES_SET
+                and "set" not in self.__dict__
+                and type(self.jar) is _STRICT_COOKIE_JAR_CLS
+                and _StrictCookieJar.set_cookie is _STRICT_JAR_SET_COOKIE
+                and CookieJar.set_cookie is _STDLIB_COOKIEJAR_SET_COOKIE
+            ):
+                by_name: dict[str, Cookie] = {}
+                for key, value in cookies.items():
+                    _validate_cookie_name_value(key, value)
+                    by_name[key] = _make_fast_cookie(
+                        key, value, "", False, False, "/", True, False, {"HttpOnly": ""}
+                    )
+                if by_name:
+                    self.jar.__dict__["_cookies"][""] = {"/": by_name}
+            else:
+                for key, value in cookies.items():
+                    self.set(key, value)
         elif isinstance(cookies, Cookies):
             policy = getattr(cookies.jar, "_policy", None)
             effective_policy = policy if policy is not None else _StrictCookiePolicy()
@@ -3705,18 +3829,35 @@ class Cookies(typing.MutableMapping[str, str]):
                 self.jar.set_cookie(cookie)
         elif isinstance(cookies, CookieJar):
             self.jar = cookies
-        elif isinstance(cookies, Mapping):
-            self.jar = _StrictCookieJar(policy=_StrictCookiePolicy())
-            for key, value in cookies.items():
-                self.set(key, value)
         elif isinstance(cookies, list):
             self.jar = _StrictCookieJar(policy=_StrictCookiePolicy())
-            for item in cookies:
-                if type(item) is tuple and len(item) == 2:
-                    key, value = item
-                else:
-                    key, value = _unpack_cookie_item(item)
-                self.set(key, value)
+            if (
+                type(self) is Cookies
+                and type(self).set is _COOKIES_SET
+                and "set" not in self.__dict__
+                and type(self.jar) is _STRICT_COOKIE_JAR_CLS
+                and _StrictCookieJar.set_cookie is _STRICT_JAR_SET_COOKIE
+                and CookieJar.set_cookie is _STDLIB_COOKIEJAR_SET_COOKIE
+            ):
+                by_name = {}
+                for item in cookies:
+                    if type(item) is tuple and len(item) == 2:
+                        key, value = item
+                    else:
+                        key, value = _unpack_cookie_item(item)
+                    _validate_cookie_name_value(key, value)
+                    by_name[key] = _make_fast_cookie(
+                        key, value, "", False, False, "/", True, False, {"HttpOnly": ""}
+                    )
+                if by_name:
+                    self.jar.__dict__["_cookies"][""] = {"/": by_name}
+            else:
+                for item in cookies:
+                    if type(item) is tuple and len(item) == 2:
+                        key, value = item
+                    else:
+                        key, value = _unpack_cookie_item(item)
+                    self.set(key, value)
         else:
             raise TypeError(
                 "Invalid type for 'cookies'. Expected Cookies, CookieJar, "
@@ -4325,27 +4466,20 @@ class Cookies(typing.MutableMapping[str, str]):
         Set a cookie value by name. May optionally include domain and path.
         """
         _validate_cookie_name_value(name, value)
-        domain = _normalize_cookie_domain(domain)
-        if not isinstance(path, str):
+        if domain or type(domain) is not str:
+            domain = _normalize_cookie_domain(domain)
+        if type(path) is not str and not isinstance(path, str):
             raise TypeError(f"Cookie path must be str, got {type(path).__name__}.")
-        cookie = Cookie(
-            version=0,
-            name=name,
-            value=value,
-            port=None,
-            port_specified=False,
-            domain=domain,
-            domain_specified=bool(domain),
-            domain_initial_dot=domain.startswith("."),
-            path=path,
-            path_specified=bool(path),
-            secure=False,
-            expires=None,
-            discard=True,
-            comment=None,
-            comment_url=None,
-            rest={"HttpOnly": ""},
-            rfc2109=False,
+        cookie = _make_fast_cookie(
+            name,
+            value,
+            domain,
+            bool(domain),
+            domain.startswith("."),
+            path,
+            bool(path),
+            False,
+            {"HttpOnly": ""},
         )
         self.jar.set_cookie(cookie)
 
@@ -4662,5 +4796,6 @@ class Cookies(typing.MutableMapping[str, str]):
             return info
 
 
+_COOKIES_SET = Cookies.set
 _COOKIES_COMPAT_REQUEST = Cookies._CookieCompatRequest
 _COOKIES_COMPAT_RESPONSE = Cookies._CookieCompatResponse

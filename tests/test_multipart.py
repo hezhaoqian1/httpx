@@ -467,3 +467,108 @@ class TestHeaderParamHTML5Formatting:
         files = {"upload": (filename, b"<file content>")}
         request = httpx.Request("GET", "https://www.example.com", files=files)
         assert expected in request.read()
+
+    def test_del_character_escaped(self):
+        filename = "hello\x7fworld"
+        expected = b'filename="hello%7Fworld"'
+        files = {"upload": (filename, b"<file content>")}
+        request = httpx.Request("POST", "https://www.example.com", files=files)
+        assert expected in request.read()
+
+
+def test_multipart_rewind_failure_raises_when_tell_nonzero() -> None:
+    class _NonZeroUnseekable:
+        def __init__(self, pos: int | None, raise_on_tell: bool = False) -> None:
+            self._pos = pos
+            self._raise_on_tell = raise_on_tell
+            self._done = False
+
+        def seek(self, offset: int, whence: int = 0) -> int:
+            raise io.UnsupportedOperation("cannot seek")
+
+        def read(self, size: int = -1) -> bytes:
+            if self._done:
+                return b""
+            self._done = True
+            return b"payload"
+
+        def tell(self) -> int:
+            if self._raise_on_tell:
+                raise OSError("tell failed")
+            assert self._pos is not None
+            return self._pos
+
+    class _NoTellUnseekable:
+        def __init__(self) -> None:
+            self._done = False
+
+        def seek(self, offset: int, whence: int = 0) -> int:
+            raise io.UnsupportedOperation("cannot seek")
+
+        def read(self, size: int = -1) -> bytes:
+            if self._done:
+                return b""
+            self._done = True
+            return b"payload"
+
+    # Non-zero tell() + failed seek(0) re-raises instead of silently truncating.
+    req_bad = httpx.Request(
+        "POST",
+        "https://www.example.com",
+        files={"f": ("a.bin", _NonZeroUnseekable(5))},  # type: ignore[dict-item]
+    )
+    with pytest.raises(io.UnsupportedOperation):
+        req_bad.read()
+
+    class _NoSeekReadable:
+        def __init__(self) -> None:
+            self._done = False
+
+        def read(self, size: int = -1) -> bytes:
+            if self._done:
+                return b""
+            self._done = True
+            return b"payload"
+
+    # Zero tell(), failing tell(), missing tell(), and missing seek() remain allowed.
+    for fileobj in (
+        _NonZeroUnseekable(0),
+        _NonZeroUnseekable(None, raise_on_tell=True),
+        _NoTellUnseekable(),
+        _NoSeekReadable(),
+    ):
+        req_ok = httpx.Request(
+            "POST",
+            "https://www.example.com",
+            files={"f": ("a.bin", fileobj)},  # type: ignore[dict-item]
+        )
+        assert b"payload" in req_ok.read()
+
+
+@pytest.mark.parametrize(
+    "invalid_files",
+    ["ab", b"ab", bytearray(b"ab"), memoryview(b"ab"), 123],
+)
+def test_multipart_rejects_invalid_files_container(invalid_files: typing.Any) -> None:
+    with pytest.raises(TypeError):
+        httpx.Request("POST", "https://www.example.com", files=invalid_files)
+
+
+@pytest.mark.parametrize(
+    "invalid_item, exc_type",
+    [
+        ("ab", TypeError),
+        (b"ab", TypeError),
+        (bytearray(b"ab"), TypeError),
+        (memoryview(b"ab"), TypeError),
+        ({"a": "1", "b": "2"}, TypeError),
+        (123, TypeError),
+        (("only-one",), ValueError),
+        (("a", "b", "c"), ValueError),
+    ],
+)
+def test_multipart_rejects_invalid_files_items(
+    invalid_item: typing.Any, exc_type: type[Exception]
+) -> None:
+    with pytest.raises(exc_type):
+        httpx.Request("POST", "https://www.example.com", files=[invalid_item])

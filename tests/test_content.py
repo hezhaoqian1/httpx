@@ -516,3 +516,38 @@ def test_allow_nan_false():
         ValueError, match="Out of range float values are not JSON compliant"
     ):
         httpx.Response(200, json=data_with_inf)
+
+
+@pytest.mark.anyio
+async def test_non_callable_read_and_aread_attributes_fall_back_to_iteration() -> None:
+    class SyncIterableWithNonCallableRead:
+        read = "not-callable"
+
+        def __iter__(self) -> typing.Iterator[bytes]:
+            yield b"hello"
+
+    class AsyncIterableWithNonCallableAread:
+        aread = "not-callable"
+
+        async def __aiter__(self) -> typing.AsyncIterator[bytes]:
+            yield b"world"
+
+    sync_req = httpx.Request(
+        "POST", "https://example.com", content=SyncIterableWithNonCallableRead()
+    )
+    assert sync_req.read() == b"hello"
+
+    async_req = httpx.Request(
+        "POST", "https://example.com", content=AsyncIterableWithNonCallableAread()
+    )
+    assert await async_req.aread() == b"world"
+
+
+@pytest.mark.parametrize("bad_value", [123, b"bytes", ["list"]])
+def test_response_text_and_html_require_str(bad_value: typing.Any) -> None:
+    assert httpx.Response(200, text="hi").content == b"hi"
+    assert httpx.Response(200, html="<p>hi</p>").content == b"<p>hi</p>"
+    with pytest.raises(TypeError):
+        httpx.Response(200, text=bad_value)
+    with pytest.raises(TypeError):
+        httpx.Response(200, html=bad_value)

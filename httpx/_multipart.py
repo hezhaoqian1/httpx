@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import collections.abc
 import io
 import mimetypes
 import os
@@ -21,7 +22,7 @@ from ._utils import (
     to_bytes,
 )
 
-_HTML5_FORM_ENCODING_REPLACEMENTS = {'"': "%22", "\\": "\\\\"}
+_HTML5_FORM_ENCODING_REPLACEMENTS = {'"': "%22", "\\": "\\\\", "\x7f": "%7F"}
 _HTML5_FORM_ENCODING_REPLACEMENTS.update(
     {chr(c): "%{:02X}".format(c) for c in range(0x1F + 1) if c != 0x1B}
 )
@@ -208,8 +209,15 @@ class FileField:
         if hasattr(self.file, "seek"):
             try:
                 self.file.seek(0)
-            except io.UnsupportedOperation:
-                pass
+            except io.UnsupportedOperation as exc:
+                tell = getattr(self.file, "tell", None)
+                if callable(tell):
+                    try:
+                        pos = tell()
+                    except OSError:
+                        pos = 0
+                    if pos != 0:
+                        raise exc
 
         chunk = self.file.read(self.CHUNK_SIZE)
         while chunk:
@@ -219,6 +227,36 @@ class FileField:
     def render(self) -> typing.Iterator[bytes]:
         yield self.render_headers()
         yield from self.render_data()
+
+
+def _iter_file_items(
+    files: RequestFiles,
+) -> typing.Iterator[tuple[str, FileTypes]]:
+    if type(files) is dict or isinstance(files, collections.abc.Mapping):
+        yield from files.items()
+        return
+    if not isinstance(files, collections.abc.Iterable) or isinstance(
+        files, (str, bytes, bytearray, memoryview)
+    ):
+        raise TypeError(
+            "Invalid type for 'files'. Expected a mapping or iterable of "
+            f"(name, value) pairs, got {type(files).__name__}."
+        )
+    for item in files:
+        if isinstance(
+            item, (str, bytes, bytearray, memoryview, collections.abc.Mapping)
+        ) or not isinstance(item, collections.abc.Iterable):
+            raise TypeError(
+                "Invalid item in 'files'. Expected a (name, value) pair, "
+                f"got {type(item).__name__}."
+            )
+        pair = tuple(item)
+        if len(pair) != 2:
+            raise ValueError(
+                f"Invalid item in 'files'. Expected a 2-tuple, got length {len(pair)}."
+            )
+        name, value = typing.cast(tuple[str, FileTypes], pair)
+        yield name, value
 
 
 class MultipartStream(SyncByteStream, AsyncByteStream):
@@ -251,8 +289,7 @@ class MultipartStream(SyncByteStream, AsyncByteStream):
             else:
                 yield DataField(name=name, value=value)
 
-        file_items = files.items() if isinstance(files, typing.Mapping) else files
-        for name, value in file_items:
+        for name, value in _iter_file_items(files):
             yield FileField(name=name, value=value)
 
     def iter_chunks(self) -> typing.Iterator[bytes]:

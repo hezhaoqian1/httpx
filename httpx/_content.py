@@ -7,6 +7,8 @@ from typing import (
     Any,
     AsyncIterable,
     AsyncIterator,
+    Awaitable,
+    Callable,
     Iterable,
     Iterator,
     Mapping,
@@ -46,18 +48,22 @@ class IteratorByteStream(SyncByteStream):
         self._stream = stream
         self._is_stream_consumed = False
         self._is_generator = inspect.isgenerator(stream)
+        read_method = getattr(stream, "read", None)
+        self._read: Callable[[int], bytes] | None = (
+            read_method if callable(read_method) else None
+        )
 
     def __iter__(self) -> Iterator[bytes]:
         if self._is_stream_consumed and self._is_generator:
             raise StreamConsumed()
 
         self._is_stream_consumed = True
-        if hasattr(self._stream, "read"):
+        if self._read is not None:
             # File-like interfaces should use 'read' directly.
-            chunk = self._stream.read(self.CHUNK_SIZE)
+            chunk = self._read(self.CHUNK_SIZE)
             while chunk:
                 yield chunk
-                chunk = self._stream.read(self.CHUNK_SIZE)
+                chunk = self._read(self.CHUNK_SIZE)
         else:
             # Otherwise iterate.
             for part in self._stream:
@@ -71,18 +77,22 @@ class AsyncIteratorByteStream(AsyncByteStream):
         self._stream = stream
         self._is_stream_consumed = False
         self._is_generator = inspect.isasyncgen(stream)
+        aread_method = getattr(stream, "aread", None)
+        self._aread: Callable[[int], Awaitable[bytes]] | None = (
+            aread_method if callable(aread_method) else None
+        )
 
     async def __aiter__(self) -> AsyncIterator[bytes]:
         if self._is_stream_consumed and self._is_generator:
             raise StreamConsumed()
 
         self._is_stream_consumed = True
-        if hasattr(self._stream, "aread"):
+        if self._aread is not None:
             # File-like interfaces should use 'aread' directly.
-            chunk = await self._stream.aread(self.CHUNK_SIZE)
+            chunk = await self._aread(self.CHUNK_SIZE)
             while chunk:
                 yield chunk
-                chunk = await self._stream.aread(self.CHUNK_SIZE)
+                chunk = await self._aread(self.CHUNK_SIZE)
         else:
             # Otherwise iterate.
             async for part in self._stream:
@@ -158,6 +168,8 @@ def encode_multipart_data(
 
 
 def encode_text(text: str) -> tuple[dict[str, str], ByteStream]:
+    if not isinstance(text, str):
+        raise TypeError(f"Expected str for 'text', got {type(text).__name__}.")
     body = text.encode("utf-8")
     content_length = str(len(body))
     content_type = "text/plain; charset=utf-8"
@@ -166,6 +178,8 @@ def encode_text(text: str) -> tuple[dict[str, str], ByteStream]:
 
 
 def encode_html(html: str) -> tuple[dict[str, str], ByteStream]:
+    if not isinstance(html, str):
+        raise TypeError(f"Expected str for 'html', got {type(html).__name__}.")
     body = html.encode("utf-8")
     content_length = str(len(body))
     content_type = "text/html; charset=utf-8"

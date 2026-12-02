@@ -2772,6 +2772,7 @@ class AsyncClient(BaseClient):
         start = time.perf_counter()
 
         if not isinstance(request.stream, AsyncByteStream):
+            _close_sync_request_stream(request.stream, suppress_errors=True)
             raise RuntimeError(
                 "Attempted to send a sync request with an AsyncClient instance."
             )

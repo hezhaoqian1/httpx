@@ -460,3 +460,30 @@ def test_client_decode_text_using_explicit_encoding():
         assert response.reason_phrase == "OK"
         assert response.encoding == "ISO-8859-1"
         assert response.text == text
+
+
+def test_http_transport_rejects_async_request_stream() -> None:
+    request = httpx.Request(
+        "POST", "https://example.org", stream=httpx.AsyncByteStream()
+    )
+    with httpx.HTTPTransport() as transport:
+        with pytest.raises(
+            RuntimeError,
+            match="Attempted to send an async request with an HTTPTransport instance.",
+        ):
+            transport.handle_request(request)
+
+
+@pytest.mark.anyio
+async def test_async_http_transport_rejects_sync_request_stream() -> None:
+    request = httpx.Request(
+        "POST", "https://example.org", stream=httpx.SyncByteStream()
+    )
+    async with httpx.AsyncHTTPTransport() as transport:
+        with pytest.raises(
+            RuntimeError,
+            match=(
+                "Attempted to send a sync request with an AsyncHTTPTransport instance."
+            ),
+        ):
+            await transport.handle_async_request(request)

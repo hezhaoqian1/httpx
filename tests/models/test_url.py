@@ -861,3 +861,51 @@ def test_ipv6_url_copy_with_host(url_str, new_host):
     assert url.host == "::ffff:192.168.0.1"
     assert url.netloc == b"[::ffff:192.168.0.1]:1234"
     assert str(url) == "http://[::ffff:192.168.0.1]:1234"
+
+
+def test_url_component_kwargs_reject_at_and_scrub_encode_host_errors():
+    from httpx._urlparse import encode_host, urlparse
+
+    secret = "SUPERSECRET_987"
+    base = httpx.URL("https://example.com/")
+
+    for bad_kwargs in (
+        {"scheme": "https", "netloc": f"alice:{secret}@evil.com".encode("ascii")},
+        {"scheme": "https", "netloc": f"alice:{secret}@[::1]:8080".encode("ascii")},
+        {"scheme": "https", "host": f"alice:{secret}@evil.com"},
+        {"scheme": "https", "host": f"[alice:{secret}@evil.com]"},
+    ):
+        with pytest.raises(httpx.InvalidURL) as exc:
+            httpx.URL(**bad_kwargs)
+        assert secret not in str(exc.value)
+
+    for copy_kwargs in (
+        {"netloc": f"alice:{secret}@evil.com".encode("ascii")},
+        {"host": f"alice:{secret}@evil.com"},
+        {"host": f"[alice:{secret}@evil.com]"},
+    ):
+        with pytest.raises(httpx.InvalidURL) as exc:
+            base.copy_with(**copy_kwargs)
+        assert secret not in str(exc.value)
+
+    with pytest.raises(httpx.InvalidURL) as exc_port:
+        urlparse(scheme="https", host="example.com", port=f"{secret}@evil.com")
+    assert secret not in str(exc_port.value)
+
+    with pytest.raises(httpx.InvalidURL) as exc_ipv6:
+        encode_host(f"[alice:{secret}@evil.com]")
+    assert secret not in str(exc_ipv6.value)
+    assert "[alice:[secure]@evil.com]" in str(exc_ipv6.value)
+
+    with pytest.raises(httpx.InvalidURL) as exc_idna:
+        encode_host(f"alice:{secret}@ü..invalid")
+    assert secret not in str(exc_idna.value)
+    assert "alice:[secure]@ü..invalid" in str(exc_idna.value)
+
+    with pytest.raises(httpx.InvalidURL) as exc_user_only:
+        encode_host("alice@ü..invalid")
+    assert "alice@ü..invalid" in str(exc_user_only.value)
+
+    with pytest.raises(httpx.InvalidURL) as exc_no_at:
+        encode_host("[invalid-no-at]")
+    assert "[invalid-no-at]" in str(exc_no_at.value)

@@ -460,3 +460,53 @@ def test_client_decode_text_using_explicit_encoding():
         assert response.reason_phrase == "OK"
         assert response.encoding == "ISO-8859-1"
         assert response.text == text
+
+
+@pytest.mark.parametrize(
+    "bad_sni",
+    [
+        123,
+        b"non-ascii-\xff.example.com",
+        "bad\x00host.example.com",
+        "bad host.example.com",
+        "bad\r\nhost.example.com",
+        "2001:db8::zzzz",
+        "fe80::1%eth0",
+        "[fe80::1%eth0]",
+        "a" * 64 + ".example.com",
+        ".".join(["a" * 60] * 5),
+        "example\uff0ecom/evil",
+    ],
+)
+def test_sync_transport_rejects_invalid_sni_hostname(
+    server: typing.Any, bad_sni: typing.Any
+) -> None:
+    with httpx.Client() as client:
+        with pytest.raises(httpx.ConnectError, match="Invalid sni_hostname"):
+            client.get(server.url, extensions={"sni_hostname": bad_sni})
+
+
+@pytest.mark.parametrize(
+    "valid_sni, expected_sni",
+    [
+        (None, None),
+        ("", ""),
+        ("example.com", "example.com"),
+        (b"example.com", "example.com"),
+        (bytearray(b"example.com"), "example.com"),
+        (memoryview(b"example.com"), "example.com"),
+        ("müller.example.com", "müller.example.com"),
+        ("2001:db8::1", "2001:db8::1"),
+        ("[2001:db8::1]", "[2001:db8::1]"),
+    ],
+)
+def test_sync_transport_normalizes_valid_sni_hostname(
+    server: typing.Any, valid_sni: typing.Any, expected_sni: str | None
+) -> None:
+    orig_ext: dict[str, typing.Any] = {"sni_hostname": valid_sni}
+    with httpx.Client() as client:
+        response = client.get(server.url, extensions=orig_ext)
+        assert response.status_code == 200
+    assert orig_ext["sni_hostname"] is valid_sni
+    normalized = httpx._transports.default._normalize_sni_hostname_extension(orig_ext)
+    assert normalized["sni_hostname"] == expected_sni

@@ -27,6 +27,8 @@ client = httpx.Client(transport=transport)
 from __future__ import annotations
 
 import contextlib
+import ipaddress
+import re
 import typing
 from types import TracebackType
 
@@ -67,6 +69,11 @@ SOCKET_OPTION = typing.Union[
 ]
 
 __all__ = ["AsyncHTTPTransport", "HTTPTransport"]
+
+_ASCII_SNI_HOSTNAME_MATCH = re.compile(
+    r"[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63})*\.?\Z",
+    re.ASCII,
+).match
 
 HTTPCORE_EXC_MAP: dict[type[Exception], type[httpx.HTTPError]] = {}
 
@@ -116,6 +123,59 @@ def map_httpcore_exceptions() -> typing.Iterator[None]:
 
         message = str(exc)
         raise mapped_exc(message) from exc
+
+
+def _normalize_sni_hostname_extension(
+    extensions: typing.MutableMapping[str, typing.Any],
+) -> typing.MutableMapping[str, typing.Any]:
+    if not extensions or "sni_hostname" not in extensions:
+        return extensions
+    sni_hostname = extensions["sni_hostname"]
+    if sni_hostname is None:
+        return extensions
+    normalized = extensions
+    if isinstance(sni_hostname, (bytes, bytearray, memoryview)):
+        try:
+            decoded_sni = bytes(sni_hostname).decode("ascii")
+        except UnicodeDecodeError as exc:
+            raise ConnectError(f"Invalid sni_hostname: {exc}") from exc
+        normalized = dict(extensions)
+        normalized["sni_hostname"] = decoded_sni
+    elif isinstance(sni_hostname, str):
+        decoded_sni = sni_hostname
+    else:
+        raise ConnectError(f"Invalid sni_hostname type: {type(sni_hostname).__name__}")
+    if decoded_sni and not (
+        len(decoded_sni) <= 255 and _ASCII_SNI_HOSTNAME_MATCH(decoded_sni) is not None
+    ):
+        if "\x00" in decoded_sni:
+            raise ConnectError("Invalid sni_hostname: embedded null byte")
+        if ":" in decoded_sni:
+            ipv6_candidate = (
+                decoded_sni[1:-1]
+                if decoded_sni.startswith("[") and decoded_sni.endswith("]")
+                else decoded_sni
+            )
+            try:
+                ipv6 = ipaddress.IPv6Address(ipv6_candidate)
+            except ValueError as exc:
+                raise ConnectError(f"Invalid sni_hostname: {exc}") from exc
+            if ipv6.scope_id is not None:
+                raise ConnectError(
+                    f"Invalid sni_hostname: scope ID not allowed ({decoded_sni!r})"
+                )
+        else:
+            try:
+                encoded_sni = decoded_sni.encode("idna")
+            except UnicodeError as exc:
+                raise ConnectError(f"Invalid sni_hostname: {exc}") from exc
+            if len(encoded_sni) > 255:
+                raise ConnectError(
+                    "Invalid sni_hostname: encoded length exceeds 255 bytes"
+                )
+            if _ASCII_SNI_HOSTNAME_MATCH(encoded_sni.decode("ascii")) is None:
+                raise ConnectError(f"Invalid sni_hostname: {decoded_sni!r}")
+    return normalized
 
 
 class ResponseStream(SyncByteStream):
@@ -234,6 +294,7 @@ class HTTPTransport(BaseTransport):
         assert isinstance(request.stream, SyncByteStream)
         import httpcore
 
+        extensions = _normalize_sni_hostname_extension(request.extensions)
         req = httpcore.Request(
             method=request.method,
             url=httpcore.URL(
@@ -244,7 +305,7 @@ class HTTPTransport(BaseTransport):
             ),
             headers=request.headers.raw,
             content=request.stream,
-            extensions=request.extensions,
+            extensions=extensions,
         )
         with map_httpcore_exceptions():
             resp = self._pool.handle_request(req)
@@ -378,6 +439,7 @@ class AsyncHTTPTransport(AsyncBaseTransport):
         assert isinstance(request.stream, AsyncByteStream)
         import httpcore
 
+        extensions = _normalize_sni_hostname_extension(request.extensions)
         req = httpcore.Request(
             method=request.method,
             url=httpcore.URL(
@@ -388,7 +450,7 @@ class AsyncHTTPTransport(AsyncBaseTransport):
             ),
             headers=request.headers.raw,
             content=request.stream,
-            extensions=request.extensions,
+            extensions=extensions,
         )
         with map_httpcore_exceptions():
             resp = await self._pool.handle_async_request(req)

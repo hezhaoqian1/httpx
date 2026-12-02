@@ -373,3 +373,34 @@ async def test_server_extensions(server):
         response = await client.get(url)
     assert response.status_code == 200
     assert response.extensions["http_version"] == b"HTTP/1.1"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "bad_sni",
+    [
+        123,
+        b"non-ascii-\xff.example.com",
+        "bad\x00host.example.com",
+        "bad\r\nhost.example.com",
+        "fe80::1%eth0",
+        ".".join(["a" * 60] * 5),
+    ],
+)
+async def test_async_transport_rejects_invalid_sni_hostname(
+    server: typing.Any, bad_sni: typing.Any
+) -> None:
+    async with httpx.AsyncClient() as client:
+        with pytest.raises(httpx.ConnectError, match="Invalid sni_hostname"):
+            await client.get(server.url, extensions={"sni_hostname": bad_sni})
+
+
+@pytest.mark.anyio
+async def test_async_transport_normalizes_bytes_sni_hostname(
+    server: typing.Any,
+) -> None:
+    orig_ext: dict[str, typing.Any] = {"sni_hostname": b"example.com"}
+    async with httpx.AsyncClient() as client:
+        response = await client.get(server.url, extensions=orig_ext)
+        assert response.status_code == 200
+    assert orig_ext["sni_hostname"] == b"example.com"

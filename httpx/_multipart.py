@@ -368,6 +368,8 @@ class FileField:
         file_obj = self.file
 
         if type(file_obj) is io.BytesIO:
+            if file_obj.closed:
+                return None
             pos = file_obj.tell()
             size = file_obj.seek(0, io.SEEK_END)
             file_obj.seek(pos)
@@ -421,7 +423,7 @@ class FileField:
         return headers
 
     def _rewind_for_read(self, file_obj: typing.IO[bytes]) -> None:
-        if type(file_obj) is io.BytesIO:
+        if type(file_obj) is io.BytesIO and not file_obj.closed:
             file_obj.seek(0)
             return
         seekable = False

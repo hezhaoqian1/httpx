@@ -316,8 +316,9 @@ def test_pr33d_slots_datafield_and_filefield_contracts() -> None:
     closed_bio = io.BytesIO(b"closed")
     ff_closed = FileField("u", ("c.bin", closed_bio, "application/octet-stream"))
     closed_bio.close()
+    assert ff_closed.get_length() is None
     with pytest.raises(ValueError, match="closed"):
-        ff_closed.get_length()
+        list(ff_closed.render())
 
     # str / bytes subclasses + bytearray / memoryview snapshot + direct render_data()
     ff_str = FileField("u", ("s.txt", "café", "text/plain"))

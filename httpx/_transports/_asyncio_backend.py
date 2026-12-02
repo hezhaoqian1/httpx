@@ -513,6 +513,11 @@ class _AsyncIOStream(httpcore.AsyncNetworkStream):
             await self.aclose()
             raise httpcore.ConnectError("TLS handshake failed to return a transport.")
 
+        if proto.closed_locally:
+            _abort_transport(new_transport)
+            await self.aclose()
+            raise httpcore.ConnectError("Stream was closed during TLS handshake.")
+
         self._transport = new_transport
         proto.transport = new_transport
         return self

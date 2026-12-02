@@ -133,13 +133,13 @@ AUTHORITY_REGEX = re.compile(
         r"(?::(?P<port>{port}))?"
     ).format(
         userinfo=".*",  # Any character sequence.
-        host=r"(?:\[[^\[\]]*\]|[^:@\[\]]*)",  # Either an IPv6 address enclosed
+        host=r"(?:\[[^@\[\]]*\]|[^:@\[\]]*)",  # Either an IPv6 address enclosed
         # within square brackets, or any character sequence excluding
         # ':', '@', '[', or ']'.
         port=r"[^@\[\]]*",  # Exclude '@'/'['/'']' to prevent userinfo backtracking.
     )
 )
-_HOSTPORT_REGEX = re.compile(r"(\[[^\[\]]*\]|[^:@\[\]]*)(?::([^@\[\]]*))?")
+_HOSTPORT_REGEX = re.compile(r"(\[[^@\[\]]*\]|[^:@\[\]]*)(?::([^@\[\]]*))?")
 
 
 # If we call urlparse with an individual component, then we need to regex
@@ -152,7 +152,7 @@ COMPONENT_REGEX = {
     "query": re.compile("[^#]*"),
     "fragment": re.compile(".*"),
     "userinfo": re.compile("[^@]*"),
-    "host": re.compile(r"(\[[^\[\]]*\]|[^:@\[\]]*)"),
+    "host": re.compile(r"(\[[^@\[\]]*\]|[^:@\[\]]*)"),
     "port": re.compile(".*"),
 }
 
@@ -378,7 +378,10 @@ def _validate_component(key: str, value: str) -> None:
     elif key == "path":
         if "?" in value or "#" in value:
             raise InvalidURL("Invalid URL component 'path'")
-    elif key in ("fragment", "port"):
+    elif key == "port":
+        if "@" in value:
+            raise InvalidURL("Invalid URL component 'port'")
+    elif key == "fragment":
         return
     elif not COMPONENT_REGEX[key].fullmatch(value):
         raise InvalidURL(f"Invalid URL component '{key}'")
@@ -397,6 +400,8 @@ def _split_raw_path(raw_path: str | None) -> tuple[str, str | None]:
 
 
 def _split_netloc(netloc: str) -> tuple[str, str | None]:
+    if "@" in netloc:
+        raise InvalidURL("Invalid URL component 'netloc'")
     if netloc.startswith("["):
         host, sep, rest = netloc.partition("]")
         if not sep or (rest and not rest.startswith(":")):
@@ -446,6 +451,8 @@ def _normalize_and_validate_kwargs(kwargs: dict[str, str | None]) -> None:
     # Ensure that IPv6 "host" addresses are always escaped with "[...]".
     if "host" in kwargs:
         host = kwargs.get("host") or ""
+        if "@" in host:
+            raise InvalidURL("Invalid URL component 'host'")
         if ":" in host and "[" not in host and "]" not in host:
             kwargs["host"] = f"[{host}]"
 
@@ -751,6 +758,14 @@ def urlparse(url: str = "", **kwargs: str | None) -> ParseResult:
 _IDNA_LDH_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 
 
+def _scrub_host_for_error(host: str) -> str:
+    if "@" not in host:
+        return host
+    if host.startswith("[") and host.endswith("]"):
+        return f"[{_mask_authority_credentials(host[1:-1])}]"
+    return _mask_authority_credentials(host)
+
+
 def _encode_punycode_host(host: str, lower_host: str) -> str:
     try:
         return idna.encode(lower_host).decode("ascii")
@@ -763,14 +778,14 @@ def _encode_punycode_host(host: str, lower_host: str) -> str:
         if len(stripped) > 253 or any(
             not _IDNA_LDH_LABEL_RE.fullmatch(label) for label in labels
         ):
-            raise InvalidURL(f"Invalid IDNA hostname: {host!r}")
+            raise InvalidURL(f"Invalid IDNA hostname: {_scrub_host_for_error(host)!r}")
         try:
             lower_host.encode("ascii").decode("idna")
         except UnicodeError:
-            raise InvalidURL(f"Invalid IDNA hostname: {host!r}")
+            raise InvalidURL(f"Invalid IDNA hostname: {_scrub_host_for_error(host)!r}")
         return lower_host
     except idna.IDNAError:
-        raise InvalidURL(f"Invalid IDNA hostname: {host!r}")
+        raise InvalidURL(f"Invalid IDNA hostname: {_scrub_host_for_error(host)!r}")
 
 
 def encode_host(host: str) -> str:
@@ -801,11 +816,11 @@ def encode_host(host: str) -> str:
         # square bracket characters are allowed in the URI syntax."
         inner = host[1:-1]
         if "%" in inner:
-            raise InvalidURL(f"Invalid IPv6 address: {host!r}")
+            raise InvalidURL(f"Invalid IPv6 address: {_scrub_host_for_error(host)!r}")
         try:
             ipaddress.IPv6Address(inner)
         except ipaddress.AddressValueError:
-            raise InvalidURL(f"Invalid IPv6 address: {host!r}")
+            raise InvalidURL(f"Invalid IPv6 address: {_scrub_host_for_error(host)!r}")
         return inner.lower()
 
     elif host.isascii():
@@ -822,14 +837,16 @@ def encode_host(host: str) -> str:
         if _HOST_UNSAFE_SEARCH(lower_host) is None:
             return lower_host
         if _HOST_DELIMITER_SEARCH(lower_host) is not None:
-            raise InvalidURL(f"Invalid URL component 'host': {host!r}")
+            raise InvalidURL(
+                f"Invalid URL component 'host': {_scrub_host_for_error(host)!r}"
+            )
         return quote(lower_host, safe=HOST_SAFE).lower()
 
     # IDNA hostnames
     try:
         return idna.encode(host.lower()).decode("ascii")
     except idna.IDNAError:
-        raise InvalidURL(f"Invalid IDNA hostname: {host!r}")
+        raise InvalidURL(f"Invalid IDNA hostname: {_scrub_host_for_error(host)!r}")
 
 
 def normalize_port(port: str | int | None, scheme: str) -> int | None:

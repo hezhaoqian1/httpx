@@ -304,14 +304,25 @@ class BaseClient:
 
     @headers.setter
     def headers(self, headers: HeaderTypes) -> None:
-        client_headers = Headers(
-            {
-                b"Accept": b"*/*",
-                b"Accept-Encoding": ACCEPT_ENCODING.encode("ascii"),
-                b"Connection": b"keep-alive",
-                b"User-Agent": USER_AGENT.encode("ascii"),
-            }
-        )
+        if isinstance(headers, Headers) and headers._explicit_encoding:
+            client_headers = Headers(
+                {
+                    "Accept": "*/*",
+                    "Accept-Encoding": ACCEPT_ENCODING,
+                    "Connection": "keep-alive",
+                    "User-Agent": USER_AGENT,
+                },
+                encoding=headers.encoding,
+            )
+        else:
+            client_headers = Headers(
+                {
+                    b"Accept": b"*/*",
+                    b"Accept-Encoding": ACCEPT_ENCODING.encode("ascii"),
+                    b"Connection": b"keep-alive",
+                    b"User-Agent": USER_AGENT.encode("ascii"),
+                }
+            )
         client_headers.update(headers)
         self._headers = client_headers
 

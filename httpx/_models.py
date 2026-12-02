@@ -51,6 +51,8 @@ from ._utils import to_bytes_or_str, to_str
 __all__ = ["Cookies", "Headers", "Request", "Response"]
 
 SENSITIVE_HEADERS = {"authorization", "proxy-authorization"}
+_ASCII_COMPATIBLE_ENCODINGS = frozenset({"ascii", "utf-8", "iso-8859-1", "latin-1"})
+_DISALLOWED_TEXT_ENCODINGS = frozenset({"undefined", "punycode", "idna"})
 
 
 def _is_known_encoding(encoding: str) -> bool:
@@ -136,6 +138,23 @@ def _obfuscate_sensitive_headers(
         yield k, v
 
 
+def _validate_header_encoding(encoding: object) -> str:
+    if not isinstance(encoding, str):
+        raise TypeError(
+            f"Invalid type for 'encoding'. Expected str, got {type(encoding).__name__}."
+        )
+    encoding_str = encoding if type(encoding) is str else str(encoding)
+    if encoding_str in _ASCII_COMPATIBLE_ENCODINGS:
+        return encoding_str
+    codec_info = codecs.lookup(encoding_str)
+    if (
+        not getattr(codec_info, "_is_text_encoding", True)
+        or codec_info.name in _DISALLOWED_TEXT_ENCODINGS
+    ):
+        raise LookupError(f"Encoding {encoding_str!r} is not a text encoding.")
+    return encoding_str
+
+
 class Headers(typing.MutableMapping[str, str]):
     """
     HTTP headers, as a case-insensitive multi-dict.
@@ -146,10 +165,31 @@ class Headers(typing.MutableMapping[str, str]):
         headers: HeaderTypes | None = None,
         encoding: str | None = None,
     ) -> None:
+        if encoding is not None:
+            encoding = _validate_header_encoding(encoding)
         self._list = []  # type: typing.List[typing.Tuple[bytes, bytes, bytes]]
 
         if isinstance(headers, Headers):
             self._list = list(headers._list)
+            if encoding is None:
+                self._encoding: str | None = headers._encoding
+                self._explicit_encoding: bool = headers._explicit_encoding
+            else:
+                self._encoding = encoding
+                self._explicit_encoding = True
+                if (
+                    encoding != headers._encoding
+                    and self._list
+                    and (
+                        encoding not in _ASCII_COMPATIBLE_ENCODINGS
+                        or (
+                            headers._encoding is not None
+                            and headers._encoding not in _ASCII_COMPATIBLE_ENCODINGS
+                        )
+                    )
+                ):
+                    self._normalize_keys_for_encoding(encoding)
+            return
         elif isinstance(headers, Mapping):
             for k, v in headers.items():
                 bytes_key = _normalize_header_key(k, encoding)
@@ -162,6 +202,27 @@ class Headers(typing.MutableMapping[str, str]):
                 self._list.append((bytes_key, bytes_key.lower(), bytes_value))
 
         self._encoding = encoding
+        self._explicit_encoding = encoding is not None
+        if (
+            encoding is not None
+            and self._list
+            and encoding not in _ASCII_COMPATIBLE_ENCODINGS
+        ):
+            self._normalize_keys_for_encoding(encoding)
+
+    def _normalize_keys_for_encoding(self, encoding: str) -> None:
+        ascii_compat = encoding in _ASCII_COMPATIBLE_ENCODINGS
+        normalized: list[tuple[bytes, bytes, bytes]] = []
+        for raw_k, _, raw_v in self._list:
+            if not ascii_compat:
+                try:
+                    lower_k = raw_k.decode(encoding).lower().encode(encoding)
+                except UnicodeError:
+                    lower_k = raw_k.lower()
+            else:
+                lower_k = raw_k.lower()
+            normalized.append((raw_k, lower_k, raw_v))
+        self._list = normalized
 
     @property
     def encoding(self) -> str:
@@ -190,7 +251,22 @@ class Headers(typing.MutableMapping[str, str]):
 
     @encoding.setter
     def encoding(self, value: str) -> None:
+        value = _validate_header_encoding(value)
+        prev_encoding = self._encoding
+        if (
+            value != prev_encoding
+            and self._list
+            and (
+                value not in _ASCII_COMPATIBLE_ENCODINGS
+                or (
+                    prev_encoding is not None
+                    and prev_encoding not in _ASCII_COMPATIBLE_ENCODINGS
+                )
+            )
+        ):
+            self._normalize_keys_for_encoding(value)
         self._encoding = value
+        self._explicit_encoding = True
 
     @property
     def raw(self) -> list[tuple[bytes, bytes]]:
@@ -260,7 +336,7 @@ class Headers(typing.MutableMapping[str, str]):
         values = [
             item_value.decode(self.encoding)
             for _, item_key, item_value in self._list
-            if item_key.lower() == get_header_key
+            if item_key == get_header_key
         ]
 
         if not split_commas:
@@ -272,11 +348,90 @@ class Headers(typing.MutableMapping[str, str]):
         return split_values
 
     def update(self, headers: HeaderTypes | None = None) -> None:  # type: ignore
-        headers = Headers(headers)
-        for key in headers.keys():
-            if key in self:
-                self.pop(key)
-        self._list.extend(headers._list)
+        if not headers:
+            return
+        if not isinstance(headers, Headers):
+            if self._explicit_encoding:
+                headers = Headers(headers, encoding=self._encoding)
+            elif self.encoding == "ascii":
+                headers = Headers(headers, encoding=None)
+            else:
+                raw_input: typing.Any = (
+                    headers
+                    if isinstance(headers, (Mapping, list, tuple))
+                    else list(headers)
+                )
+                try:
+                    headers = Headers(raw_input, encoding=None)
+                except UnicodeEncodeError:
+                    headers = Headers(raw_input, encoding="utf-8")
+        src_enc = headers.encoding
+        dst_enc = self.encoding
+        src_is_implicit_latin1 = (
+            not headers._explicit_encoding and src_enc == "iso-8859-1"
+        )
+        if (
+            (
+                dst_enc == src_enc
+                and (
+                    self._explicit_encoding
+                    or src_is_implicit_latin1
+                    or dst_enc in ("ascii", "utf-8")
+                )
+            )
+            or (
+                not self._explicit_encoding
+                and dst_enc == "ascii"
+                and (src_enc == "utf-8" or src_is_implicit_latin1)
+            )
+            or (src_enc == "ascii" and dst_enc in _ASCII_COMPATIBLE_ENCODINGS)
+        ):
+            update_keys = {key for _, key, _ in headers._list}
+            if self._list:
+                self._list = [item for item in self._list if item[1] not in update_keys]
+            self._list.extend(headers._list)
+            if not self._explicit_encoding:
+                self._encoding = None
+            return
+
+        target_enc = dst_enc if self._explicit_encoding else "utf-8"
+        update_str_keys: set[str] = set()
+        incoming: list[tuple[bytes, bytes, bytes]] = []
+        for raw_k, _, v in headers._list:
+            dec_k = raw_k.decode(src_enc)
+            lower_k = dec_k.lower()
+            update_str_keys.add(lower_k)
+            incoming.append(
+                (
+                    dec_k.encode(target_enc),
+                    lower_k.encode(target_enc),
+                    v.decode(src_enc).encode(target_enc),
+                )
+            )
+        if self._list:
+            if not self._explicit_encoding and dst_enc != target_enc:
+                reencoded: list[tuple[bytes, bytes, bytes]] = []
+                for raw_k, _, v in self._list:
+                    dec_k = raw_k.decode(dst_enc)
+                    lower_k = dec_k.lower()
+                    if lower_k not in update_str_keys:
+                        reencoded.append(
+                            (
+                                dec_k.encode(target_enc),
+                                lower_k.encode(target_enc),
+                                v.decode(dst_enc).encode(target_enc),
+                            )
+                        )
+                self._list = reencoded
+            else:
+                self._list = [
+                    item
+                    for item in self._list
+                    if item[0].decode(dst_enc).lower() not in update_str_keys
+                ]
+        self._list.extend(incoming)
+        if not self._explicit_encoding:
+            self._encoding = None
 
     def copy(self) -> Headers:
         return Headers(self, encoding=self.encoding)
@@ -306,9 +461,10 @@ class Headers(typing.MutableMapping[str, str]):
         Set the header `key` to `value`, removing any duplicate entries.
         Retains insertion order.
         """
-        set_key = key.encode(self._encoding or "utf-8")
-        set_value = value.encode(self._encoding or "utf-8")
-        lookup_key = set_key.lower()
+        encoding = self._encoding or "utf-8"
+        set_key = key.encode(encoding)
+        set_value = value.encode(encoding)
+        lookup_key = key.lower().encode(encoding)
 
         found_indexes = [
             idx
@@ -334,7 +490,7 @@ class Headers(typing.MutableMapping[str, str]):
         pop_indexes = [
             idx
             for idx, (_, item_key, _) in enumerate(self._list)
-            if item_key.lower() == del_key
+            if item_key == del_key
         ]
 
         if not pop_indexes:
@@ -411,9 +567,7 @@ class Request:
                 files=files,
                 json=json,
                 boundary=get_multipart_boundary_from_content_type(
-                    content_type=content_type.encode(self.headers.encoding)
-                    if content_type
-                    else None
+                    content_type=content_type.encode("utf-8") if content_type else None
                 ),
             )
             self._prepare(headers)

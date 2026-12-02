@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import contextlib
 import typing
+from collections.abc import Mapping, Sized
 from types import TracebackType
 
 if typing.TYPE_CHECKING:
@@ -69,6 +70,99 @@ SOCKET_OPTION = typing.Union[
 __all__ = ["AsyncHTTPTransport", "HTTPTransport"]
 
 HTTPCORE_EXC_MAP: dict[type[Exception], type[httpx.HTTPError]] = {}
+_DEFAULT_TIMEOUT_MESSAGES: dict[type[httpx.HTTPError], str] = {
+    PoolTimeout: "Timed out waiting to acquire a connection from the pool.",
+    ConnectTimeout: "Timed out while connecting to the host.",
+    ReadTimeout: "Timed out while receiving data from the host.",
+    WriteTimeout: "Timed out while sending data to the host.",
+    TimeoutException: "Operation timed out.",
+}
+
+
+def _has_saturated_h2_connection(pool: typing.Any, req: typing.Any) -> bool:
+    conns = getattr(pool, "_connections", None)
+    if not conns:
+        return False
+    origin = getattr(getattr(req, "url", None), "origin", None)
+    for conn in list(conns):
+        can_handle = getattr(conn, "can_handle_request", None)
+        if origin is not None and callable(can_handle) and not can_handle(origin):
+            continue
+        inner = getattr(conn, "_connection", conn)
+        max_streams = getattr(inner, "_max_streams", None)
+        events = getattr(inner, "_events", None)
+        if (
+            isinstance(max_streams, int)
+            and max_streams > 0
+            and isinstance(events, Sized)
+            and len(events) >= max_streams
+        ):
+            return True
+    return False
+
+
+def _format_pool_timeout_message(
+    request: Request,
+    extensions: Mapping[str, typing.Any],
+    limits: Limits,
+    *,
+    http2: bool = False,
+    h2_streams_saturated: bool = False,
+) -> str:
+    origin = (
+        f"{request.url.scheme}://{request.url.netloc.decode('ascii')}"
+        if request.url.scheme and request.url.raw_host
+        else ""
+    )
+    details: list[str] = []
+    if limits.max_connections is not None:
+        details.append(f"max_connections={limits.max_connections}")
+    timeout_ext = extensions.get("timeout")
+    if isinstance(timeout_ext, Mapping):
+        pool_timeout = timeout_ext.get("pool")
+        if pool_timeout is not None:
+            details.append(f"pool_timeout={pool_timeout}s")
+    if h2_streams_saturated:
+        details.append("HTTP/2 concurrent streams saturated")
+    elif http2:
+        details.append("http2=True")
+    target = f" for {origin!r}" if origin else ""
+    suffix = f" ({', '.join(details)})" if details else ""
+    return f"Timed out waiting to acquire a connection from the pool{target}{suffix}."
+
+
+def _validate_http_versions(http1: bool, http2: bool) -> None:
+    if not http1 and not http2:
+        raise ValueError("At least one of 'http1' or 'http2' must be enabled.")
+    if http2:
+        try:
+            import h2  # noqa
+        except ImportError:
+            raise ImportError(
+                "Using http2=True, but the 'h2' package is not installed. "
+                "Make sure to install httpx using `pip install httpx[http2]`."
+            ) from None
+
+
+def _validate_limits(limits: Limits) -> Limits:
+    if not isinstance(limits, Limits):
+        raise TypeError(
+            f"Invalid type for 'limits'. Expected Limits, got {type(limits).__name__}."
+        )
+    return limits
+
+
+def _validate_proxy(proxy: ProxyTypes | None) -> Proxy | None:
+    if proxy is None:
+        return None
+    if isinstance(proxy, (str, URL)):
+        return Proxy(url=proxy)
+    if not isinstance(proxy, Proxy):
+        raise TypeError(
+            "Invalid type for 'proxy'. Expected str, URL, or Proxy,"
+            f" got {type(proxy).__name__}."
+        )
+    return proxy
 
 
 def _load_httpcore_exceptions() -> dict[type[Exception], type[httpx.HTTPError]]:
@@ -114,7 +208,7 @@ def map_httpcore_exceptions() -> typing.Iterator[None]:
         if mapped_exc is None:  # pragma: no cover
             raise
 
-        message = str(exc)
+        message = str(exc) or _DEFAULT_TIMEOUT_MESSAGES.get(mapped_exc, "")
         raise mapped_exc(message) from exc
 
 
@@ -147,10 +241,15 @@ class HTTPTransport(BaseTransport):
         retries: int = 0,
         socket_options: typing.Iterable[SOCKET_OPTION] | None = None,
     ) -> None:
+        _validate_http_versions(http1, http2)
+        limits = _validate_limits(limits)
+        proxy = _validate_proxy(proxy)
+
         import httpcore
 
-        proxy = Proxy(url=proxy) if isinstance(proxy, (str, URL)) else proxy
         ssl_context = create_ssl_context(verify=verify, cert=cert, trust_env=trust_env)
+        self._limits = limits
+        self._http2 = http2
 
         if proxy is None:
             self._pool = httpcore.ConnectionPool(
@@ -246,8 +345,38 @@ class HTTPTransport(BaseTransport):
             content=request.stream,
             extensions=request.extensions,
         )
-        with map_httpcore_exceptions():
-            resp = self._pool.handle_request(req)
+        try:
+            with map_httpcore_exceptions():
+                resp = self._pool.handle_request(req)
+        except PoolTimeout as exc:
+            cause = exc.__cause__
+            if cause is not None and not str(cause):
+                h2_saturated = self._http2 and _has_saturated_h2_connection(
+                    self._pool, req
+                )
+                raise PoolTimeout(
+                    _format_pool_timeout_message(
+                        request,
+                        request.extensions,
+                        self._limits,
+                        http2=self._http2,
+                        h2_streams_saturated=h2_saturated,
+                    ),
+                    request=request,
+                ) from cause
+            exc._request = request
+            raise
+        except LocalProtocolError as exc:
+            if (
+                self._http2
+                and exc.__cause__ is not None
+                and "max outbound streams" in str(exc).lower()
+            ):
+                raise LocalProtocolError(
+                    f"{exc} (HTTP/2 concurrent stream limit reached).",
+                    request=request,
+                ) from exc.__cause__
+            raise
 
         assert isinstance(resp.stream, typing.Iterable)
 
@@ -291,10 +420,15 @@ class AsyncHTTPTransport(AsyncBaseTransport):
         retries: int = 0,
         socket_options: typing.Iterable[SOCKET_OPTION] | None = None,
     ) -> None:
+        _validate_http_versions(http1, http2)
+        limits = _validate_limits(limits)
+        proxy = _validate_proxy(proxy)
+
         import httpcore
 
-        proxy = Proxy(url=proxy) if isinstance(proxy, (str, URL)) else proxy
         ssl_context = create_ssl_context(verify=verify, cert=cert, trust_env=trust_env)
+        self._limits = limits
+        self._http2 = http2
 
         if proxy is None:
             self._pool = httpcore.AsyncConnectionPool(
@@ -390,8 +524,38 @@ class AsyncHTTPTransport(AsyncBaseTransport):
             content=request.stream,
             extensions=request.extensions,
         )
-        with map_httpcore_exceptions():
-            resp = await self._pool.handle_async_request(req)
+        try:
+            with map_httpcore_exceptions():
+                resp = await self._pool.handle_async_request(req)
+        except PoolTimeout as exc:
+            cause = exc.__cause__
+            if cause is not None and not str(cause):
+                h2_saturated = self._http2 and _has_saturated_h2_connection(
+                    self._pool, req
+                )
+                raise PoolTimeout(
+                    _format_pool_timeout_message(
+                        request,
+                        request.extensions,
+                        self._limits,
+                        http2=self._http2,
+                        h2_streams_saturated=h2_saturated,
+                    ),
+                    request=request,
+                ) from cause
+            exc._request = request
+            raise
+        except LocalProtocolError as exc:
+            if (
+                self._http2
+                and exc.__cause__ is not None
+                and "max outbound streams" in str(exc).lower()
+            ):
+                raise LocalProtocolError(
+                    f"{exc} (HTTP/2 concurrent stream limit reached).",
+                    request=request,
+                ) from exc.__cause__
+            raise
 
         assert isinstance(resp.stream, typing.AsyncIterable)
 

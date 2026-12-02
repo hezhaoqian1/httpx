@@ -263,3 +263,69 @@ def test_proxy_with_mounts():
 
     transport = client._transport_for_url(httpx.URL("http://example.com"))
     assert transport == proxy_transport
+
+
+@pytest.mark.parametrize(
+    ["url", "env", "expected"],
+    [
+        # CIDR NO_PROXY bypasses proxy for hosts inside range, proxies outside.
+        (
+            "http://192.168.10.5",
+            {"ALL_PROXY": "http://localhost:123", "NO_PROXY": "192.168.0.0/16"},
+            None,
+        ),
+        (
+            "http://10.0.0.1",
+            {"ALL_PROXY": "http://localhost:123", "NO_PROXY": "192.168.0.0/16"},
+            "http://localhost:123",
+        ),
+        # IPv4-mapped IPv6 cannot bypass IPv4 NO_PROXY (and vice versa).
+        (
+            "http://[::ffff:127.0.0.1]",
+            {"ALL_PROXY": "http://localhost:123", "NO_PROXY": "127.0.0.1"},
+            None,
+        ),
+        (
+            "http://192.0.2.10",
+            {"ALL_PROXY": "http://localhost:123", "NO_PROXY": "::ffff:192.0.2.0/120"},
+            None,
+        ),
+        # Leading wildcard in NO_PROXY does not double-star and matches subdomains.
+        (
+            "https://sub.example.com",
+            {"ALL_PROXY": "http://localhost:123", "NO_PROXY": "*.example.com"},
+            None,
+        ),
+        (
+            "https://example.com",
+            {"ALL_PROXY": "http://localhost:123", "NO_PROXY": "*.example.com"},
+            "http://localhost:123",
+        ),
+        # Trailing-dot FQDN cannot bypass NO_PROXY.
+        (
+            "https://internal.example.com.",
+            {"ALL_PROXY": "http://localhost:123", "NO_PROXY": "internal.example.com"},
+            None,
+        ),
+        # Invalid NO_PROXY CIDR entry does not crash client or spoof exact IP bypass.
+        (
+            "http://192.168.0.0",
+            {"ALL_PROXY": "http://localhost:123", "NO_PROXY": "192.168.0.0/notcidr"},
+            "http://localhost:123",
+        ),
+    ],
+)
+@pytest.mark.parametrize("client_class", [httpx.Client, httpx.AsyncClient])
+def test_proxies_environ_noproxy_spoofing(
+    monkeypatch, client_class, url, env, expected
+):
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+
+    client = client_class()
+    transport = client._transport_for_url(httpx.URL(url))
+
+    if expected is None:
+        assert transport == client._transport
+    else:
+        assert transport._pool._proxy_url == url_to_origin(expected)

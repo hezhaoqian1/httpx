@@ -1,14 +1,19 @@
 from __future__ import annotations
 
 import codecs
+import contextlib
 import datetime
 import email.message
+import http.cookiejar
 import json as jsonlib
 import re
 import typing
 import urllib.request
 from collections.abc import Mapping
 from http.cookiejar import Cookie, CookieJar
+
+if typing.TYPE_CHECKING:  # pragma: no cover
+    from http.client import HTTPResponse
 
 from ._content import ByteStream, UnattachedStream, encode_request, encode_response
 from ._decoders import (
@@ -1076,6 +1081,119 @@ class Response:
                 await self.stream.aclose()
 
 
+_STDLIB_COOKIEJAR_EXTRACT_COOKIES = CookieJar.extract_cookies
+_STDLIB_MAKE_COOKIES = CookieJar.make_cookies
+_STDLIB_SPLIT_HEADER_WORDS: typing.Callable[
+    [typing.Sequence[str]], list[list[tuple[str, str | None]]]
+] = http.cookiejar.__dict__["split_header_words"]
+_STDLIB_JOIN_HEADER_WORDS: typing.Callable[
+    [typing.Sequence[typing.Sequence[tuple[str, str | None]]]], str
+] = http.cookiejar.__dict__["join_header_words"]
+
+
+class _CookieHeadersInfo:
+    def __init__(self, set_cookie: list[str], set_cookie2: list[str]) -> None:
+        self._headers: dict[str, list[str]] = {
+            "set-cookie": set_cookie,
+            "set-cookie2": set_cookie2,
+        }
+
+    def get_all(self, name: str, failobj: typing.Any = None) -> typing.Any:
+        values = self._headers.get(name.lower())
+        return list(values) if values else failobj
+
+
+class _SingleHeaderCookieCompatResponse:
+    def __init__(self, info: _CookieHeadersInfo) -> None:
+        self._info = info
+
+    def info(self) -> _CookieHeadersInfo:
+        return self._info
+
+
+def _extract_cookies_ordered_stdlib(
+    jar: CookieJar,
+    response: HTTPResponse,
+    request: urllib.request.Request,
+) -> None:
+    headers = response.info()
+    ns_hdrs = headers.get_all("Set-Cookie", []) or []
+    raw_sc2_hdrs = headers.get_all("Set-Cookie2", []) or []
+    rfc2965_enabled = bool(getattr(jar.__dict__.get("_policy"), "rfc2965", False))
+    rfc2965_hdrs = raw_sc2_hdrs if rfc2965_enabled else []
+
+    if not rfc2965_hdrs:
+        if len(ns_hdrs) > 1:
+            with jar.__dict__["_cookies_lock"]:
+                for hdr in ns_hdrs:
+                    jar.extract_cookies(
+                        typing.cast(
+                            "HTTPResponse",
+                            _SingleHeaderCookieCompatResponse(
+                                _CookieHeadersInfo([hdr], [])
+                            ),
+                        ),
+                        request,
+                    )
+            return
+        if raw_sc2_hdrs:
+            if ns_hdrs:
+                jar.extract_cookies(
+                    typing.cast(
+                        "HTTPResponse",
+                        _SingleHeaderCookieCompatResponse(
+                            _CookieHeadersInfo(list(ns_hdrs), [])
+                        ),
+                    ),
+                    request,
+                )
+            return
+        jar.extract_cookies(response, request)
+        return
+
+    with jar.__dict__["_cookies_lock"]:
+        for hdr in ns_hdrs:
+            jar.extract_cookies(
+                typing.cast(
+                    "HTTPResponse",
+                    _SingleHeaderCookieCompatResponse(_CookieHeadersInfo([hdr], [])),
+                ),
+                request,
+            )
+        for hdr in rfc2965_hdrs:
+            sc2_items = [hdr]
+            if "," in hdr:
+                parts = _STDLIB_SPLIT_HEADER_WORDS([hdr])
+                if len(parts) > 1:
+                    sc2_items = [_STDLIB_JOIN_HEADER_WORDS([part]) for part in parts]
+            for item in sc2_items:
+                jar.extract_cookies(
+                    typing.cast(
+                        "HTTPResponse",
+                        _SingleHeaderCookieCompatResponse(
+                            _CookieHeadersInfo([], [item])
+                        ),
+                    ),
+                    request,
+                )
+
+
+def _prune_empty_cookie_buckets(jar: CookieJar) -> None:
+    cookies_by_domain = jar.__dict__.get("_cookies")
+    if not isinstance(cookies_by_domain, dict):
+        return
+    lock = jar.__dict__.get("_cookies_lock")
+    with lock if lock is not None else contextlib.nullcontext():
+        for domain in list(cookies_by_domain):
+            by_path = cookies_by_domain[domain]
+            if isinstance(by_path, dict):
+                for path in list(by_path):
+                    if not by_path[path]:
+                        del by_path[path]
+            if not by_path:
+                del cookies_by_domain[domain]
+
+
 class Cookies(typing.MutableMapping[str, str]):
     """
     HTTP Cookies, as a mutable mapping.
@@ -1105,7 +1223,22 @@ class Cookies(typing.MutableMapping[str, str]):
         urllib_response = self._CookieCompatResponse(response)
         urllib_request = self._CookieCompatRequest(response.request)
 
-        self.jar.extract_cookies(urllib_response, urllib_request)  # type: ignore
+        jar_cls = type(self.jar)
+        if (
+            getattr(jar_cls, "extract_cookies", None)
+            is _STDLIB_COOKIEJAR_EXTRACT_COOKIES
+            and getattr(jar_cls, "make_cookies", None) is _STDLIB_MAKE_COOKIES
+            and "extract_cookies" not in self.jar.__dict__
+            and "make_cookies" not in self.jar.__dict__
+        ):
+            _extract_cookies_ordered_stdlib(
+                self.jar,
+                typing.cast("HTTPResponse", urllib_response),
+                urllib_request,
+            )
+        else:
+            self.jar.extract_cookies(urllib_response, urllib_request)  # type: ignore
+        _prune_empty_cookie_buckets(self.jar)
 
     def set_cookie_header(self, request: Request) -> None:
         """
@@ -1176,7 +1309,9 @@ class Cookies(typing.MutableMapping[str, str]):
         in order to specify exactly which cookie to delete.
         """
         if domain is not None and path is not None:
-            return self.jar.clear(domain, path, name)
+            self.jar.clear(domain, path, name)
+            _prune_empty_cookie_buckets(self.jar)
+            return
 
         remove = [
             cookie
@@ -1188,6 +1323,7 @@ class Cookies(typing.MutableMapping[str, str]):
 
         for cookie in remove:
             self.jar.clear(cookie.domain, cookie.path, cookie.name)
+        _prune_empty_cookie_buckets(self.jar)
 
     def clear(self, domain: str | None = None, path: str | None = None) -> None:
         """
@@ -1201,6 +1337,7 @@ class Cookies(typing.MutableMapping[str, str]):
             assert domain is not None
             args.append(path)
         self.jar.clear(*args)
+        _prune_empty_cookie_buckets(self.jar)
 
     def update(self, cookies: CookieTypes | None = None) -> None:  # type: ignore
         cookies = Cookies(cookies)

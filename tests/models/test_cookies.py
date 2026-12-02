@@ -96,3 +96,172 @@ def test_cookies_repr():
         "<Cookies[<Cookie foo=bar for http://blah.com />,"
         " <Cookie fizz=buzz for http://hello.com />]>"
     )
+
+
+@pytest.mark.parametrize(
+    "jar_factory",
+    [
+        http.cookiejar.CookieJar,
+        http.cookiejar.MozillaCookieJar,
+        http.cookiejar.LWPCookieJar,
+    ],
+)
+def test_set_cookie_wire_order_set_then_revoke_and_revoke_then_set(jar_factory):
+    request = httpx.Request("GET", "https://example.com/")
+
+    # Set followed by revocation in the same response must leave the cookie absent
+    # and prune empty domain/path buckets.
+    set_then_revoke = httpx.Cookies(jar_factory())
+    resp1 = httpx.Response(
+        200,
+        request=request,
+        headers=[
+            ("Set-Cookie", "sid=new; Path=/"),
+            ("Set-Cookie", "sid=dead; Path=/; Max-Age=0"),
+        ],
+    )
+    set_then_revoke.extract_cookies(resp1)
+    assert "sid" not in set_then_revoke
+    assert set_then_revoke.jar._cookies == {}  # type: ignore[attr-defined]
+
+    # Revocation followed by set in the same response must retain the new value.
+    revoke_then_set = httpx.Cookies(jar_factory())
+    revoke_then_set.set("sid", "old", domain="example.com", path="/")
+    resp2 = httpx.Response(
+        200,
+        request=request,
+        headers=[
+            ("Set-Cookie", "sid=dead; Path=/; Max-Age=0"),
+            ("Set-Cookie", "sid=fresh; Path=/"),
+        ],
+    )
+    revoke_then_set.extract_cookies(resp2)
+    assert revoke_then_set.get("sid", domain="example.com", path="/") == "fresh"
+
+
+def test_set_cookie2_ignored_when_rfc2965_disabled():
+    request = httpx.Request("GET", "https://example.com/")
+
+    # Set-Cookie2 alone is ignored under default policy (rfc2965=False).
+    cookies_only_sc2 = httpx.Cookies()
+    resp_only_sc2 = httpx.Response(
+        200,
+        request=request,
+        headers=[("Set-Cookie2", 'sc2=1; Version=1; Path="/"')],
+    )
+    cookies_only_sc2.extract_cookies(resp_only_sc2)
+    assert dict(cookies_only_sc2) == {}
+
+    # Single Set-Cookie alongside ignored Set-Cookie2 extracts only Set-Cookie.
+    cookies_mixed = httpx.Cookies()
+    resp_mixed = httpx.Response(
+        200,
+        request=request,
+        headers=[
+            ("Set-Cookie", "sc=1; Path=/"),
+            ("Set-Cookie2", 'sc2=2; Version=1; Path="/"'),
+        ],
+    )
+    cookies_mixed.extract_cookies(resp_mixed)
+    assert dict(cookies_mixed) == {"sc": "1"}
+
+
+def test_set_cookie2_rfc2965_wire_order_folded_and_quoted_commas():
+    request = httpx.Request("GET", "https://example.com/")
+    policy = http.cookiejar.DefaultCookiePolicy(rfc2965=True)
+
+    # Folded comma-separated Set-Cookie2 set-then-revoke honors wire order.
+    jar = http.cookiejar.CookieJar(policy=policy)
+    cookies = httpx.Cookies(jar)
+    resp = httpx.Response(
+        200,
+        request=request,
+        headers=[
+            ("Set-Cookie", "legacy=1; Path=/"),
+            (
+                "Set-Cookie2",
+                'sid="new"; Version=1; Path="/", '
+                'sid="dead"; Version=1; Path="/"; Max-Age=0',
+            ),
+            ("Set-Cookie2", 'portcookie="ok"; Version=1; Path="/"; Port="80,443"'),
+            ("Set-Cookie2", 'plain="yes"; Version=1; Path="/"'),
+        ],
+    )
+    cookies.extract_cookies(resp)
+    assert "sid" not in cookies
+    assert cookies.get("legacy") == "1"
+    assert cookies.get("portcookie") == "ok"
+    assert cookies.get("plain") == "yes"
+
+
+def test_custom_cookiejar_extract_cookies_override_preserved():
+    called = False
+
+    class CustomJar(http.cookiejar.CookieJar):
+        def extract_cookies(self, response, request):
+            nonlocal called
+            called = True
+            return super().extract_cookies(response, request)
+
+    jar = CustomJar()
+    cookies = httpx.Cookies(jar)
+    request = httpx.Request("GET", "https://example.com/")
+    response = httpx.Response(
+        200, request=request, headers=[("Set-Cookie", "a=1; Path=/")]
+    )
+    cookies.extract_cookies(response)
+    assert called is True
+    assert cookies.get("a") == "1"
+
+
+def test_cookies_delete_and_clear_prune_empty_buckets():
+    cookies = httpx.Cookies()
+    cookies.set("a", "1", domain="example.com", path="/p1")
+    cookies.set("b", "2", domain="example.com", path="/p1")
+    cookies.set("c", "3", domain="example.com", path="/p2")
+
+    # Deleting one cookie from a multi-cookie path keeps the path bucket.
+    cookies.delete("a", domain="example.com", path="/p1")
+    assert "/p1" in cookies.jar._cookies["example.com"]  # type: ignore[attr-defined]
+
+    # Deleting the last cookie in /p1 removes /p1 while keeping /p2.
+    cookies.delete("b", domain="example.com", path="/p1")
+    assert list(cookies.jar._cookies["example.com"]) == ["/p2"]  # type: ignore[attr-defined]
+
+    # Clearing /p2 leaves no cookies for example.com and removes the domain bucket.
+    cookies.clear(domain="example.com", path="/p2")
+    assert cookies.jar._cookies == {}  # type: ignore[attr-defined]
+
+    # Deleting by name alone also prunes empty buckets.
+    cookies.set("solo", "1", domain="example.org", path="/")
+    cookies.delete("solo")
+    assert cookies.jar._cookies == {}  # type: ignore[attr-defined]
+
+
+def test_custom_lockless_and_no_cookies_dict_jar_pruning_safe():
+    class NoDictJar(http.cookiejar.CookieJar):
+        def __init__(self) -> None:
+            pass
+
+        def extract_cookies(self, response, request):
+            return None
+
+        def clear(self, domain=None, path=None, name=None):
+            return None
+
+    no_dict = httpx.Cookies(NoDictJar())
+    req = httpx.Request("GET", "https://example.com/")
+    resp = httpx.Response(200, request=req, headers=[("Set-Cookie", "a=1; Path=/")])
+    no_dict.extract_cookies(resp)
+    no_dict.clear()
+
+    class LocklessJar(http.cookiejar.CookieJar):
+        def __init__(self) -> None:
+            self._cookies = {"empty.com": {"/": {}}, "non_dict": []}
+
+        def clear(self, domain=None, path=None, name=None):
+            return None
+
+    lockless = httpx.Cookies(LocklessJar())
+    lockless.clear()
+    assert lockless.jar._cookies == {}  # type: ignore[attr-defined]

@@ -462,11 +462,22 @@ class _AsyncIOStream(httpcore.AsyncNetworkStream):
         if ssl_context.check_hostname and not server_hostname:
             await self.aclose()
             raise ValueError("check_hostname requires server_hostname")
-        if server_hostname is not None and not server_hostname:
-            await self.aclose()
-            raise ValueError(
-                "server_hostname cannot be an empty string or start with a leading dot."
-            )
+        if server_hostname is not None:
+            if isinstance(server_hostname, str):
+                is_leading_dot = server_hostname.startswith(".")
+                has_nul = "\x00" in server_hostname
+            else:
+                is_leading_dot = server_hostname.startswith(b".")
+                has_nul = b"\x00" in server_hostname
+            if not server_hostname or is_leading_dot:
+                await self.aclose()
+                raise ValueError(
+                    "server_hostname cannot be an empty string or start with a "
+                    "leading dot."
+                )
+            if has_nul:
+                await self.aclose()
+                raise ValueError("server_hostname must not contain NUL bytes.")
 
         if proto.reading_paused:
             proto.reading_paused = False

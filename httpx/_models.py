@@ -440,8 +440,15 @@ class Request:
 
     def _prepare(self, default_headers: dict[str, str]) -> None:
         for key, value in default_headers.items():
-            # Ignore Transfer-Encoding if the Content-Length has been set explicitly.
-            if key.lower() == "transfer-encoding" and "Content-Length" in self.headers:
+            # Ignore Transfer-Encoding if Content-Length is set explicitly,
+            # and ignore Content-Length if Transfer-Encoding is set explicitly
+            # (RFC 9112 §6.3).
+            lower_key = key.lower()
+            if (
+                lower_key == "transfer-encoding" and "content-length" in self.headers
+            ) or (
+                lower_key == "content-length" and "transfer-encoding" in self.headers
+            ):
                 continue
             self.headers.setdefault(key, value)
 
@@ -570,8 +577,15 @@ class Response:
 
     def _prepare(self, default_headers: dict[str, str]) -> None:
         for key, value in default_headers.items():
-            # Ignore Transfer-Encoding if the Content-Length has been set explicitly.
-            if key.lower() == "transfer-encoding" and "content-length" in self.headers:
+            # Ignore Transfer-Encoding if Content-Length is set explicitly,
+            # and ignore Content-Length if Transfer-Encoding is set explicitly
+            # (RFC 9112 §6.3).
+            lower_key = key.lower()
+            if (
+                lower_key == "transfer-encoding" and "content-length" in self.headers
+            ) or (
+                lower_key == "content-length" and "transfer-encoding" in self.headers
+            ):
                 continue
             self.headers.setdefault(key, value)
 

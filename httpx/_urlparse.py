@@ -35,6 +35,7 @@ UNRESERVED_CHARACTERS = (
 SUB_DELIMS = "!$&'()*+,;="
 
 PERCENT_ENCODED_REGEX = re.compile("%[A-Fa-f0-9]{2}")
+_HOST_DELIMITER_SEARCH = re.compile(r"[/?#\\]").search
 
 # https://url.spec.whatwg.org/#percent-encoded-bytes
 
@@ -210,6 +211,16 @@ class ParseResult(typing.NamedTuple):
         )
 
 
+def _mask_authority_credentials(authority: str) -> str:
+    userinfo, sep, hostport = authority.rpartition("@")
+    if not sep:
+        return authority
+    username, colon, _ = userinfo.partition(":")
+    if colon:
+        return f"{username}:[secure]@{hostport}"
+    return authority
+
+
 def urlparse(url: str = "", **kwargs: str | None) -> ParseResult:
     # Initial basic checks on allowable URLs.
     # ---------------------------------------
@@ -301,6 +312,11 @@ def urlparse(url: str = "", **kwargs: str | None) -> ParseResult:
     query = kwargs.get("query", url_dict["query"])
     frag = kwargs.get("fragment", url_dict["fragment"])
 
+    if "\\" in authority:
+        raise InvalidURL(
+            f"Invalid authority: {_mask_authority_credentials(authority)!r}"
+        )
+
     # The AUTHORITY_REGEX will always match, but may have empty components.
     authority_match = AUTHORITY_REGEX.match(authority)
     assert authority_match is not None
@@ -382,7 +398,9 @@ def encode_host(host: str) -> str:
         # From https://datatracker.ietf.org/doc/html/rfc3986/#section-3.2.2
         #
         # reg-name    = *( unreserved / pct-encoded / sub-delims )
-        WHATWG_SAFE = '"`{}%|\\'
+        if _HOST_DELIMITER_SEARCH(host) is not None:
+            raise InvalidURL(f"Invalid URL component 'host': {host!r}")
+        WHATWG_SAFE = '"`{}%|'
         return quote(host.lower(), safe=SUB_DELIMS + WHATWG_SAFE)
 
     # IDNA hostnames

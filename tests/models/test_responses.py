@@ -1038,3 +1038,26 @@ def test_response_decode_text_using_explicit_encoding():
     assert response.reason_phrase == "OK"
     assert response.encoding == "cp1252"
     assert response.text == text
+
+
+@pytest.mark.parametrize(
+    "kwargs, expected_content_type",
+    [
+        ({"content": b"hello"}, None),
+        ({"text": "hello"}, "text/plain; charset=utf-8"),
+        ({"html": "<p>hi</p>"}, "text/html; charset=utf-8"),
+        ({"json": {"k": 1}}, "application/json"),
+    ],
+)
+def test_response_explicit_transfer_encoding_omits_content_length(
+    kwargs: dict[str, typing.Any], expected_content_type: str | None
+) -> None:
+    response = httpx.Response(
+        200,
+        headers={"Transfer-Encoding": "chunked"},
+        **kwargs,
+    )
+    assert "content-length" not in response.headers
+    assert response.headers["transfer-encoding"] == "chunked"
+    if expected_content_type is not None:
+        assert response.headers["content-type"] == expected_content_type

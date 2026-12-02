@@ -239,3 +239,62 @@ def test_request_params():
 
     request = httpx.Request("GET", "http://example.com?a=1", params={})
     assert str(request.url) == "http://example.com"
+
+
+@pytest.mark.parametrize(
+    "kwargs, expected_content_type",
+    [
+        ({"content": b"hello"}, None),
+        ({"content": "hello"}, None),
+        ({"json": {"a": 1}}, "application/json"),
+        ({"data": {"a": "1"}}, "application/x-www-form-urlencoded"),
+        ({"files": {"f": ("a.txt", b"hi")}}, "multipart/form-data;"),
+    ],
+)
+def test_request_explicit_transfer_encoding_omits_content_length(
+    kwargs: dict[str, typing.Any], expected_content_type: str | None
+) -> None:
+    request = httpx.Request(
+        "POST",
+        "https://example.org/",
+        headers={"Transfer-Encoding": "chunked"},
+        **kwargs,
+    )
+    assert "content-length" not in request.headers
+    assert request.headers["transfer-encoding"] == "chunked"
+    if expected_content_type is not None:
+        assert request.headers["content-type"].startswith(expected_content_type)
+
+
+@pytest.mark.anyio
+async def test_client_sync_and_async_omit_content_length_with_transfer_encoding() -> (
+    None
+):
+    seen: list[tuple[bool, str | None]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(
+            (
+                "content-length" in request.headers,
+                request.headers.get("transfer-encoding"),
+            )
+        )
+        return httpx.Response(200, text="ok", headers={"Transfer-Encoding": "chunked"})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        sync_resp = client.post(
+            "https://example.org/",
+            json={"a": 1},
+            headers={"Transfer-Encoding": "chunked"},
+        )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as aclient:
+        async_resp = await aclient.post(
+            "https://example.org/",
+            json={"a": 1},
+            headers={"Transfer-Encoding": "chunked"},
+        )
+
+    assert seen == [(False, "chunked"), (False, "chunked")]
+    for resp in (sync_resp, async_resp):
+        assert "content-length" not in resp.headers
+        assert resp.headers["transfer-encoding"] == "chunked"

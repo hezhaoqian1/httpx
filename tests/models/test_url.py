@@ -861,3 +861,106 @@ def test_ipv6_url_copy_with_host(url_str, new_host):
     assert url.host == "::ffff:192.168.0.1"
     assert url.netloc == b"[::ffff:192.168.0.1]:1234"
     assert str(url) == "http://[::ffff:192.168.0.1]:1234"
+
+
+@pytest.mark.parametrize(
+    "raw_url",
+    [
+        "https://evil.com\\@trusted.example/api",
+        "http://evil.com\\@trusted.example/api",
+        "//evil.com\\@trusted.example/api",
+        "https://evil.com\\trusted.example/",
+        "https://user:pass\\@trusted.example/api",
+        "https://[2001:db8::1]\\@trusted.example/",
+    ],
+)
+def test_url_rejects_raw_backslash_in_authority(raw_url: str) -> None:
+    with pytest.raises(httpx.InvalidURL, match="Invalid authority"):
+        httpx.URL(raw_url)
+
+
+def test_url_rejects_raw_backslash_in_authority_kwarg_and_join() -> None:
+    with pytest.raises(httpx.InvalidURL, match="Invalid authority"):
+        httpx._urlparse.urlparse(
+            "https://example.com/", authority="evil.com\\@trusted.example"
+        )
+    base = httpx.URL("https://trusted.example/app")
+    with pytest.raises(httpx.InvalidURL, match="Invalid authority"):
+        base.join("//evil.com\\@trusted.example/secret")
+
+
+@pytest.mark.parametrize(
+    "bad_host",
+    [
+        "evil.com/path",
+        "evil.com?q=1",
+        "evil.com#frag",
+        "evil.com\\trusted.example",
+        "127.0.0.1/path",
+        "127.0.0.1\\trusted",
+        "EVIL.COM/ADMIN",
+    ],
+)
+def test_url_rejects_host_delimiters_and_backslash(bad_host: str) -> None:
+    base = httpx.URL("https://example.com/v1")
+    with pytest.raises(httpx.InvalidURL, match="Invalid URL component 'host'"):
+        base.copy_with(host=bad_host)
+    with pytest.raises(httpx.InvalidURL, match="Invalid URL component 'host'"):
+        httpx.URL(scheme="https", host=bad_host)
+    with pytest.raises(httpx.InvalidURL, match="Invalid URL component 'host'"):
+        httpx._urlparse.encode_host(bad_host)
+
+
+@pytest.mark.parametrize(
+    "bad_netloc",
+    [
+        b"evil.com\\@trusted.example",
+        b"evil.com/path",
+        b"evil.com?q=1",
+        b"evil.com#frag",
+        b"evil.com:80/path",
+    ],
+)
+def test_url_rejects_delimiters_and_backslash_in_netloc(bad_netloc: bytes) -> None:
+    base = httpx.URL("https://example.com/")
+    with pytest.raises(httpx.InvalidURL):
+        httpx.URL("https://example.com/", netloc=bad_netloc)
+    with pytest.raises(httpx.InvalidURL):
+        base.copy_with(netloc=bad_netloc)
+
+
+def test_url_preserves_encoded_backslash_userinfo_and_non_authority_backslashes() -> (
+    None
+):
+    encoded = httpx.URL("https://DOMAIN%5Cuser:p%5Cw@corp.example/api")
+    assert encoded.username == "DOMAIN\\user"
+    assert encoded.password == "p\\w"
+    assert encoded.userinfo == b"DOMAIN%5Cuser:p%5Cw"
+    assert encoded.host == "corp.example"
+
+    by_user_pass = httpx.URL("https://corp.example/api").copy_with(
+        username="DOMAIN\\user",
+        password="p\\w",
+    )
+    assert by_user_pass.userinfo == b"DOMAIN%5Cuser:p%5Cw"
+    assert by_user_pass.copy_with(path="/v2").userinfo == b"DOMAIN%5Cuser:p%5Cw"
+
+    spaced = httpx.URL("https://example.com/").copy_with(host="foo bar")
+    assert spaced.host == "foo%20bar"
+
+    non_auth = httpx.URL("https://example.com/a\\b?k=\\v#f\\g")
+    assert non_auth.host == "example.com"
+    assert non_auth.path == "/a\\b"
+    assert non_auth.query == b"k=\\v"
+    assert non_auth.fragment == "f\\g"
+
+
+def test_url_masks_credentials_on_backslash_authority_error() -> None:
+    with pytest.raises(httpx.InvalidURL) as exc_secret:
+        httpx.URL("https://alice:SECRET@evil.com\\foo/")
+    assert "SECRET" not in str(exc_secret.value)
+    assert "alice:[secure]@evil.com" in str(exc_secret.value)
+
+    with pytest.raises(httpx.InvalidURL) as exc_user_only:
+        httpx.URL("https://alice@evil.com\\foo/")
+    assert "alice@evil.com" in str(exc_user_only.value)

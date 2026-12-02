@@ -51,6 +51,8 @@ from ._utils import to_bytes_or_str, to_str
 __all__ = ["Cookies", "Headers", "Request", "Response"]
 
 SENSITIVE_HEADERS = {"authorization", "proxy-authorization"}
+_COOKIE_DOMAIN_FORBIDDEN_SEARCH = re.compile(r"[\x00-\x20\x7f;]").search
+_COOKIE_PATH_FORBIDDEN_SEARCH = re.compile(r"[\x00-\x1f\x7f;]").search
 
 
 def _is_known_encoding(encoding: str) -> bool:
@@ -1118,6 +1120,18 @@ class Cookies(typing.MutableMapping[str, str]):
         """
         Set a cookie value by name. May optionally include domain and path.
         """
+        if type(domain) is not str or domain:
+            if not isinstance(domain, str):
+                raise TypeError(
+                    f"Cookie domain must be str, got {type(domain).__name__}."
+                )
+            if _COOKIE_DOMAIN_FORBIDDEN_SEARCH(domain) is not None:
+                raise ValueError(f"Invalid cookie domain: {domain!r}.")
+        if type(path) is not str or path != "/":
+            if not isinstance(path, str):
+                raise TypeError(f"Cookie path must be str, got {type(path).__name__}.")
+            if _COOKIE_PATH_FORBIDDEN_SEARCH(path) is not None:
+                raise ValueError(f"Invalid cookie path: {path!r}.")
         kwargs = {
             "version": 0,
             "name": name,
@@ -1151,6 +1165,10 @@ class Cookies(typing.MutableMapping[str, str]):
         Get a cookie by name. May optionally include domain and path
         in order to specify exactly which cookie to retrieve.
         """
+        if domain is not None and not isinstance(domain, str):
+            raise TypeError(f"Cookie domain must be str, got {type(domain).__name__}.")
+        if path is not None and not isinstance(path, str):
+            raise TypeError(f"Cookie path must be str, got {type(path).__name__}.")
         value = None
         for cookie in self.jar:
             if cookie.name == name:
@@ -1175,6 +1193,10 @@ class Cookies(typing.MutableMapping[str, str]):
         Delete a cookie by name. May optionally include domain and path
         in order to specify exactly which cookie to delete.
         """
+        if domain is not None and not isinstance(domain, str):
+            raise TypeError(f"Cookie domain must be str, got {type(domain).__name__}.")
+        if path is not None and not isinstance(path, str):
+            raise TypeError(f"Cookie path must be str, got {type(path).__name__}.")
         if domain is not None and path is not None:
             return self.jar.clear(domain, path, name)
 
@@ -1196,8 +1218,14 @@ class Cookies(typing.MutableMapping[str, str]):
         """
         args = []
         if domain is not None:
+            if not isinstance(domain, str):
+                raise TypeError(
+                    f"Cookie domain must be str, got {type(domain).__name__}."
+                )
             args.append(domain)
         if path is not None:
+            if not isinstance(path, str):
+                raise TypeError(f"Cookie path must be str, got {type(path).__name__}.")
             assert domain is not None
             args.append(path)
         self.jar.clear(*args)

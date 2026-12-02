@@ -96,3 +96,84 @@ def test_cookies_repr():
         "<Cookies[<Cookie foo=bar for http://blah.com />,"
         " <Cookie fizz=buzz for http://hello.com />]>"
     )
+
+
+@pytest.mark.parametrize(
+    "bad_domain",
+    [
+        "example.com\r\n.evil.com\tTRUE\t/\tFALSE\t0\tinjected\tpwn",
+        "example.com\n.evil.com",
+        "example.com\t.evil.com",
+        "example.com\x00",
+        "example.com evil.com",
+        "example.com;Path=/",
+    ],
+)
+def test_cookies_set_rejects_invalid_domain(bad_domain: str) -> None:
+    cookies = httpx.Cookies()
+    with pytest.raises(ValueError, match="Invalid cookie domain"):
+        cookies.set("session", "abc", domain=bad_domain)
+    assert len(cookies) == 0
+
+
+@pytest.mark.parametrize(
+    "bad_path",
+    ["/a\r\n", "/a\tb", "/a\x00b", "/a\x7fb", "/a;Domain=.evil.com"],
+)
+def test_cookies_set_rejects_invalid_path(bad_path: str) -> None:
+    cookies = httpx.Cookies()
+    with pytest.raises(ValueError, match="Invalid cookie path"):
+        cookies.set("session", "abc", domain="example.com", path=bad_path)
+    assert len(cookies) == 0
+
+
+def test_cookies_set_validates_domain_and_path_types() -> None:
+    class _AlwaysEq:
+        def __eq__(self, other: object) -> bool:
+            return True  # pragma: no cover
+
+        def __bool__(self) -> bool:
+            raise AssertionError("__bool__ must not run")  # pragma: no cover
+
+    class _MyStr(str):
+        pass
+
+    cookies = httpx.Cookies()
+    with pytest.raises(TypeError, match="Cookie domain must be str"):
+        cookies.set("x", "1", domain=_AlwaysEq())  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="Cookie path must be str"):
+        cookies.set("x", "1", path=_AlwaysEq())  # type: ignore[arg-type]
+
+    cookies.set("ok", "1", domain=_MyStr("example.org"), path=_MyStr("/"))
+    cookies.set("ok2", "2", domain="example.org", path="/with space")
+    assert cookies.get("ok", domain="example.org", path="/") == "1"
+    assert cookies.get("ok2", domain="example.org", path="/with space") == "2"
+
+
+def test_cookies_get_delete_clear_validate_domain_and_path_types() -> None:
+    cookies = httpx.Cookies()
+    cookies.set("a", "1", domain="example.org", path="/")
+
+    for bad in (123, b"/"):
+        with pytest.raises(TypeError, match="Cookie domain must be str"):
+            cookies.get("a", domain=bad)  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="Cookie path must be str"):
+            cookies.get("a", path=bad)  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="Cookie domain must be str"):
+            cookies.delete("a", domain=bad)  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="Cookie path must be str"):
+            cookies.delete("a", path=bad)  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="Cookie domain must be str"):
+            cookies.clear(domain=bad)  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="Cookie path must be str"):
+            cookies.clear(domain="example.org", path=bad)  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="Cookie path must be str"):
+            cookies.clear(path=bad)  # type: ignore[arg-type]
+
+    # Mapping.get(non_str_key) still returns default without raising TypeError.
+    assert cookies.get(123) is None  # type: ignore[arg-type]
+    cookies.delete("a", domain="example.org", path="/")
+    assert cookies.get("a") is None
+    cookies.set("b", "2", domain="example.org", path="/")
+    cookies.clear(domain="example.org", path="/")
+    assert cookies.get("b") is None

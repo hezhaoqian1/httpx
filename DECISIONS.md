@@ -307,6 +307,16 @@ User directives logged:
    - Cut & verified `#80` (`7879a33` DigestAuth `extensions["target"]`), `#81` (`494443c` RFC 6265 relative `Set-Cookie Path` default-path fallback), `#82` (`cb3c940` `BaseClient._enforce_trailing_slash` & `_merge_url` query/fragment preservation), `#83` (`a8190d5` RFC 8288 `_parse_header_links` hardening), and `#84` (`df966f9` URL component `@` rejection & `encode_host` scrubbing) directly on `origin/master@e347fb5`, and folded `PR-63B` into `#2` (`2d120db`). All 6 passed `ruff`, `mypy httpx tests` (60/60), 100% modified-line branch coverage, `7a97d618` 1st-try `APPROVE`, and `PATCH_CRLF_COUNT=0`.
 4. **Wave 39 Auto-Started**: Read-only scout `30e37cb1` running fast audit on `d42430c` for `PR-64A..C` + `#85..#89`.
 
+## 2026-12-03 02:46 (+08:00) — Wave 39 100% Complete (`PR-64A..C`, `5,041` Offline Tests + `#85..#88` & Amended `#73`/`#78` = 88/88 Strictly Disjoint Approved Standalone Branches)
+1. **Strict Local-Only Push Pause Maintained**: Zero `git push` executed across `ai-lab/httpx-hardening`, `upstream/*`, or `origin`.
+2. **Wave 39 Part A Complete (`5,041 passed / 1 skipped / 0 failed` Offline)**:
+   - `0cafa7e` (`PR-64A`): Validated `Cookies.set()` `domain` & `path` with symmetric exact-`str` fast-path guards (`type(...) is not str`) and regex rejection of ASCII CTLs, whitespace (domain), and `;`, blocking `MozillaCookieJar.save()` line/tab injection (`7a97d618` v2 `APPROVE`, `5,022 passed`).
+   - `ffe176b` (`PR-64B`): Added upfront `bool`/non-`int` and bytes-like `TypeError` guards in `_AsyncIOStream.read()`, `_AsyncIOStream.write()` (widened contravariantly to `bytes | bytearray | memoryview`), and `_AsyncIONetworkBackend.connect_tcp()` (`7a97d618` 1st-try `APPROVE`, `5,038 passed`).
+   - `cdeeb4f` (`PR-64C`): Fixed `httpx/_main.py:546` (`content is not None`) so `--content ""` defaults to `POST` matching `--json '""'` (`7a97d618` 1st-try `APPROVE`, **`5,041 passed / 1 skipped / 0 failed`**).
+3. **Wave 39 Part B Complete (88/88 Strictly Disjoint Approved Standalone Local Branches)**:
+   - Cut & verified `#85` (`2f368d4` cookies set domain/path injection), `#86` (`6e0c19a` transport `local_address` validation), `#87` (`d995f22` `Content-Type` charset RFC 2231), `#88` (`e22a6c0` async mismatched sync response cleanup), and folded `PR-40D` into `#73` (`f270e5b`) and `PR-64C` into `#78` (`254a351`). Dropped temporary `fix-content-reject-mapping-subclasses` after `7a97d618` flagged overlap with `#74` (`f47bc9e`) to preserve 100% disjointness (`PATCH_CRLF_COUNT=0`).
+4. **Wave 40 Auto-Started (`PR-65A..C` + `#89..#93`)**: Starting RED-first with `PR-65A` (`Location` HTTP OWS stripping in `BaseClient._redirect_url()`), `PR-65B` (`_AsyncIONetworkBackend` `host`/`local_address`/`path` `str` guards), and `PR-65C` (`Cookies.get`/`delete`/`clear` `path` `TypeError` symmetry).
+
 
 
 

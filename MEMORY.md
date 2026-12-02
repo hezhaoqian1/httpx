@@ -1,18 +1,32 @@
-# 会话交接与最新状态（2026-12-03 01:34 +08:00）
+# 会话交接与最新状态（2026-12-03 02:46 +08:00）
 
 ## 0. 仓库与铁律
-- **工作区 / 分支**：`D:\oss-labs\httpx`，分支 `ai-lab/httpx-hardening`（基于 `encode/httpx@e347fb5`，HTTPX `0.29.0`；含 Wave 24–38 本地共领先上游 **297 commits**，领先 `github/ai-lab/httpx-hardening` 30 commits，全量离线回归突破 **`5,002 passed, 1 skipped, 0 failed`**，本地独立 `upstream/*` PR 分支达到 **84/84 全部 `APPROVE`**）。
+- **工作区 / 分支**：`D:\oss-labs\httpx`，分支 `ai-lab/httpx-hardening`（基于 `encode/httpx@e347fb5`，HTTPX `0.29.0`；含 Wave 24–39 本地共领先上游 **301 commits**，领先 `github/ai-lab/httpx-hardening` 34 commits，全量离线回归 **`5,041 passed, 1 skipped, 0 failed`**，本地独立 `upstream/*` PR 分支达到 **88/88 严格零重叠且全部 `APPROVE`**）。
 - **硬约束**：
   1. **只做本地提交，严禁 `git push`**（用户多次明确确认：GitHub 登录修复前，`ai-lab/httpx-hardening`、全部 `upstream/*` 以及 `origin` 均严禁推送）。
   2. **严禁修改 `httpcore` 或 `venv/`**（上游 `httpcore` 问题统一写入 `HOURLY_BRIEF.md` Section 6F）。
   3. **子代理模型与长期复用（2026-12-02 更新）**：派子代理一律使用 `Model: "inherit"`；遵循最新 `D:\oss-labs\SUBAGENT_POLICY.md`，**严禁按运行时间或里程碑更换子代理**，同角色多轮长期复用攒深度上下文，仅在「上下文明显吃紧/忘事」「连续两轮零产出卡死」「彻底换赛道」三种情况下才先写交接再换。**严禁在只读子代理正在读取工作区时执行 `git checkout`**。
   4. **单提交门禁**：RED 先行复现 → 修复（Sync/Async 1:1 对等，性能改动必须提供空闲 CPU 实测前后对比）→ `ruff format --check` + `ruff check` + `mypy --strict httpx <new_test>`（`httpx/` 保持 `5 typed / 0 bare # type: ignore`，`_models.py`/`_auth.py` 0 裸 `assert`）→ 修改行与新增 lab 测试 **100% 语句+分支覆盖** → 独立只读 `research` 子代理 `VERDICT: APPROVE` → 全量离线单进程 `pytest`（`-m "not network" -k "not test_download and not (test_timeouts and test_write_timeout)"`）→ 清理 `test`/`.coverage` → 本地提交。
 - **当前常驻子代理与心跳**：
-  - 当前常驻只读评审员（`research`，`Model: inherit`）：**`7a97d618-2c5f-436b-a615-0dab6bdcc853`**（已审过 `PR-50C`..`PR-63C` 及全部 `upstream/*` `#34..#84` + 修订分支，Wave 38 Part B `6/6` 首轮 `APPROVE` — **持续长期复用**）。
-  - 当前常驻性能与上游分析师（`research`，`Model: inherit`）：**`30e37cb1-dc9a-4f9d-baac-a0e55524f34a`**（Wave 35/36/37/38 连续四轮零误报挖出高价值真 bug，当前正进行 Wave 39 限时侦察 — **持续长期复用**）。
-  - 15 分钟静默心跳：**`99aceff7-d9d9-4f79-9fdd-88915c7c2cdd/task-6315`**（`*/15 * * * *`，`IsDaemon: true`，重启后已重建）。
+  - 当前常驻只读评审员（`research`，`Model: inherit`）：**`7a97d618-2c5f-436b-a615-0dab6bdcc853`**（已审过 `PR-50C`..`PR-64C` 及全部 `upstream/*` `#34..#88` + 修订分支，Wave 39 精准拦截 `PR-64A` `_AlwaysEq` 与重复分支 `#88` 重叠 — **持续长期复用**）。
+  - 当前常驻性能与上游分析师（`research`，`Model: inherit`）：**`30e37cb1-dc9a-4f9d-baac-a0e55524f34a`**（Wave 35–40 连续六轮零误报挖出高价值真 bug — **持续长期复用**）。
+  - 15 分钟静默心跳：**`99aceff7-d9d9-4f79-9fdd-88915c7c2cdd/task-6315`**（`*/15 * * * *`，`IsDaemon: true`，活跃中）。
 
-## 1. Wave 38 全部完成（`PR-63A..C` 突破 5,002 测试里程碑 + `#80..#84` & 修订 `#2` 达 84/84 独立分支里程碑）
+## 1. Wave 39 全部完成（`PR-64A..C` 达 5,041 测试 + `#85..#88` & 修订 `#73`/`#78` 达 88/88 零重叠独立分支）
+- **Wave 39 Part A（`PR-64A..C`，`5,041 passed / 1 skipped / 0 failed`）**：
+  - `0cafa7e` **`PR-64A`**：`Cookies.set()` 前置精确 `str` 快路径守卫并拒收 `domain`/`path` 中的 ASCII 控制符、空白与分号，封堵 `MozillaCookieJar.save()` 换行/制表符注入（`7a97d618` v2 `APPROVE`，`5,022 passed`）。
+  - `ffe176b` **`PR-64B`**：`_AsyncIOStream.read`/`write`（协/逆变扩宽至 `bytes | bytearray | memoryview`）与 `_AsyncIONetworkBackend.connect_tcp` 前置拒收 `bool`/非 `int`/非 bytes-like（`7a97d618` 首轮 `APPROVE`，`5,038 passed`）。
+  - `cdeeb4f` **`PR-64C`**：`httpx/_main.py:546` 改为 `content is not None`，修复 `--content ""` 误发 `GET` 而非 `POST`（`7a97d618` 首轮 `APPROVE`，**`5,041 passed / 1 skipped / 0 failed`**）。
+- **Wave 39 Part B（`#85..#88` + 修订 `#73`/`#78`，总计 88/88 严格零重叠独立 `upstream/*` 分支，`PATCH_CRLF_COUNT=0`）**：
+  - `#85` `upstream/fix-cookies-set-domain-path-injection` (`2f368d4`, `26 passed`)
+  - `#86` `upstream/fix-transport-local-address-validation` (`6e0c19a`, `33 passed`)
+  - `#87` `upstream/fix-content-type-charset-rfc2231` (`d995f22`, `115 passed`)
+  - `#88` `upstream/fix-async-mismatched-sync-response-cleanup` (`e22a6c0`, `89 passed`)
+  - 修订 `#73` `upstream/fix-headers-encoding-update-and-multibyte-keys` (`f270e5b`, `83 passed`, 合入 `PR-40D`)
+  - 修订 `#78` `upstream/fix-cli-security-and-input-hardening` (`254a351`, `12 passed, 1 deselected`, 合入 `PR-64C`)
+- **Wave 40 自动启动（严格本地提交）**：Part A `PR-65A`（`BaseClient._redirect_url` 剥离 HTTP OWS `" \t"`）、`PR-65B`（`_AsyncIONetworkBackend` `host`/`local_address`/`path` 前置 `str` 校验）、`PR-65C`（`Cookies.get`/`delete`/`clear` `path` `TypeError` 对称校验）；Part B `#89..#93`。
+
+## 1A. Wave 38 全部完成（`PR-63A..C` 突破 5,002 测试里程碑 + `#80..#84` & 修订 `#2` 达 84/84 独立分支里程碑）
 - **Wave 38 Part A（`PR-63A..C`，`5,002 passed / 1 skipped / 0 failed`）**：
   - `d043716` **`PR-63A`**：禁止 `[...]` 中出现 `@`，在 `_split_netloc`/`host=`/`port=` 前置拒收 `@`，并在 `encode_host`/`_encode_punycode_host` 用 `_scrub_host_for_error` 脱敏防明文密码泄露（`788 passed`，`7a97d618` 首轮 `APPROVE`，`4,946 passed`）。
   - `18e8f29` **`PR-63B`**：`MultipartStream.__init__` 实施 RFC 2046 §5.1.1 70 字节上限与 RFC 9110 §5.6.2 77 字节 `tchar` 字符集（拒全部 17 个 HTTP 分隔符），同步收紧 `test_pr33d` 旧等价断言（`267 passed`，`7a97d618` v2 `APPROVE`，`4,980 passed`）。

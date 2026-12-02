@@ -543,7 +543,7 @@ def main(
     grouped_data = _group_form_data(data)
     has_json = json is not _UNSET
     if not method:
-        method = "POST" if content or data or files or has_json else "GET"
+        method = "POST" if content is not None or data or files or has_json else "GET"
 
     request_headers = list(headers)
     request_content: str | bytes | None = content

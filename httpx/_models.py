@@ -12,6 +12,7 @@ from http.cookiejar import Cookie, CookieJar
 
 from ._content import ByteStream, UnattachedStream, encode_request, encode_response
 from ._decoders import (
+    _DISALLOWED_TEXT_ENCODINGS,
     SUPPORTED_DECODERS,
     ByteChunker,
     ContentDecoder,
@@ -51,17 +52,24 @@ from ._utils import to_bytes_or_str, to_str
 __all__ = ["Cookies", "Headers", "Request", "Response"]
 
 SENSITIVE_HEADERS = {"authorization", "proxy-authorization"}
+_CONTENT_ENCODING_ALIASES = {"x-gzip": "gzip"}
 
 
-def _is_known_encoding(encoding: str) -> bool:
+def _is_known_encoding(encoding: object) -> bool:
     """
-    Return `True` if `encoding` is a known codec.
+    Return `True` if `encoding` is a known text codec.
     """
-    try:
-        codecs.lookup(encoding)
-    except LookupError:
+    if not isinstance(encoding, str):
         return False
-    return True
+    try:
+        codec_info = codecs.lookup(encoding)
+    except (LookupError, ValueError):
+        return False
+    return (
+        getattr(codec_info, "_is_text_encoding", True)
+        and codec_info.name not in _DISALLOWED_TEXT_ENCODINGS
+        and codec_info.incrementaldecoder is not None
+    )
 
 
 def _normalize_header_key(key: str | bytes, encoding: str | None = None) -> bytes:
@@ -667,7 +675,14 @@ class Response:
                 if isinstance(self.default_encoding, str):
                     encoding = self.default_encoding
                 elif hasattr(self, "_content"):
-                    encoding = self.default_encoding(self._content)
+                    detected = self.default_encoding(self._content)
+                    encoding = (
+                        detected
+                        if isinstance(detected, str) and _is_known_encoding(detected)
+                        else None
+                    )
+                else:
+                    return "utf-8"
             self._encoding = encoding or "utf-8"
         return self._encoding
 
@@ -703,14 +718,22 @@ class Response:
         """
         if not hasattr(self, "_decoder"):
             decoders: list[ContentDecoder] = []
-            values = self.headers.get_list("content-encoding", split_commas=True)
+            values = [
+                item
+                for header_value in self.headers.get_list("content-encoding")
+                for item in header_value.split(",")
+            ]
             for value in values:
-                value = value.strip().lower()
+                value = value.strip(" \t").lower()
+                if not value:
+                    continue
+                value = _CONTENT_ENCODING_ALIASES.get(value, value)
                 try:
                     decoder_cls = SUPPORTED_DECODERS[value]
                     decoders.append(decoder_cls())
                 except KeyError:
-                    continue
+                    decoders.clear()
+                    break
 
             if len(decoders) == 1:
                 self._decoder = decoders[0]

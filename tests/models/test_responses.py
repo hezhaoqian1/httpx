@@ -1038,3 +1038,63 @@ def test_response_decode_text_using_explicit_encoding():
     assert response.reason_phrase == "OK"
     assert response.encoding == "cp1252"
     assert response.text == text
+
+
+def test_response_disallowed_charset_and_content_encoding_hardening() -> None:
+    import gzip
+
+    # Non-text / disallowed charsets in Content-Type fall back safely to utf-8
+    for bad_charset in ("bz2", "zlib", "hex", "idna", "punycode", "undefined"):
+        r = httpx.Response(
+            200,
+            headers={"Content-Type": f"text/plain; charset={bad_charset}"},
+            content=b"hello",
+        )
+        assert r.encoding == "utf-8"
+        assert r.text == "hello"
+
+    # x-gzip alias and RFC 9110 OWS-only trimming
+    gz = gzip.compress(b"decoded-xgzip")
+    r_xgz = httpx.Response(
+        200, headers={"Content-Encoding": "\t x-gzip \t, "}, content=gz
+    )
+    assert r_xgz.content == b"decoded-xgzip"
+
+    # Any unsupported encoding in Content-Encoding disables partial decoding
+    r_unknown = httpx.Response(
+        200, headers={"Content-Encoding": "gzip, unsupported-enc"}, content=gz
+    )
+    assert r_unknown.content == gz
+
+    # Non-OWS whitespace (VT, FF) must NOT be stripped as OWS
+    for non_ows_header in ("\x0bgzip", "\x0cgzip", "gzip, \x0bgzip"):
+        r_non_ows = httpx.Response(
+            200, headers={"Content-Encoding": non_ows_header}, content=gz
+        )
+        assert r_non_ows.content == gz
+
+    # Callable default_encoding returning non-str, unknown, or disallowed codec
+    # falls back safely to utf-8, and _is_known_encoding rejects non-str inputs.
+    from httpx._models import _is_known_encoding
+
+    assert _is_known_encoding(123) is False
+    for bad_detected in (None, 123, b"utf-8", ["utf-8"], "bz2", "nonexistent-codec"):
+        r_cb = httpx.Response(
+            200,
+            content=b"hello",
+            default_encoding=lambda _data, val=bad_detected: val,  # type: ignore[misc]
+        )
+        assert r_cb.encoding == "utf-8"
+        assert r_cb.text == "hello"
+
+    # Unread streaming response with callable default_encoding and disallowed charset
+    # returns utf-8 without caching so callable runs once read().
+    r_stream = httpx.Response(
+        200,
+        headers={"Content-Type": "text/plain; charset=bz2"},
+        stream=httpx.ByteStream(b"hello"),
+        default_encoding=lambda _data: "latin-1",
+    )
+    assert r_stream.encoding == "utf-8"
+    r_stream.read()
+    assert r_stream.encoding == "latin-1"

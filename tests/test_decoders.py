@@ -353,3 +353,138 @@ def test_invalid_content_encoding_header():
         content=body,
     )
     assert response.content == body
+
+
+def test_compressed_eof_adler32_trailing_and_multiframe_integrity() -> None:
+    import gzip
+
+    import brotli
+    import zstandard
+
+    from httpx._decoders import (
+        BrotliDecoder,
+        DeflateDecoder,
+        GZipDecoder,
+        TextDecoder,
+        ZStandardDecoder,
+    )
+
+    # 1. Deflate: Adler-32 corruption must NOT bypass via raw-deflate fallback
+    valid_zlib = zlib.compress(b"hello world")
+    bad_adler = valid_zlib[:-1] + bytes([valid_zlib[-1] ^ 0xFF])
+    d_adler = DeflateDecoder()
+    with pytest.raises(httpx.DecodingError):
+        d_adler.decode(bad_adler)
+
+    # Deflate: 1-byte chunking (zlib & raw deflate), truncated EOF, trailing data
+    raw_deflate = zlib.compress(b"raw payload")[2:-4]
+    for payload, expected in (
+        (valid_zlib, b"hello world"),
+        (raw_deflate, b"raw payload"),
+    ):
+        d = DeflateDecoder()
+        out = b"".join(d.decode(bytes([b])) for b in payload) + d.flush()
+        assert out == expected
+
+    d_trunc = DeflateDecoder()
+    d_trunc.decode(valid_zlib[:-3])
+    with pytest.raises(httpx.DecodingError, match="Incomplete deflate"):
+        d_trunc.flush()
+
+    d_1byte = DeflateDecoder()
+    assert d_1byte.decode(b"\x78") == b""
+    with pytest.raises(httpx.DecodingError):
+        d_1byte.flush()
+
+    d_1byte_bad = DeflateDecoder()
+    assert d_1byte_bad.decode(b"\xff") == b""
+    with pytest.raises(httpx.DecodingError):
+        d_1byte_bad.flush()
+
+    d_trail = DeflateDecoder()
+    with pytest.raises(httpx.DecodingError, match="trailing data"):
+        d_trail.decode(valid_zlib + b"junk")
+
+    d_after_eof = DeflateDecoder()
+    assert d_after_eof.decode(valid_zlib) == b"hello world"
+    with pytest.raises(httpx.DecodingError, match="trailing data"):
+        d_after_eof.decode(b"x")
+
+    d_empty = DeflateDecoder()
+    assert d_empty.decode(b"") == b""
+    assert d_empty.flush() == b""
+    with pytest.raises(httpx.DecodingError, match="trailing data"):
+        d_empty.decode(valid_zlib)
+
+    # 2. GZip: multi-member (single & split chunks), truncated EOF, decode after flush
+    gz1 = gzip.compress(b"part1-")
+    gz2 = gzip.compress(b"part2")
+    g_single = GZipDecoder()
+    assert g_single.decode(gz1 + gz2) + g_single.flush() == b"part1-part2"
+
+    g_split = GZipDecoder()
+    assert g_split.decode(b"") == b""
+    assert g_split.decode(gz1) + g_split.decode(gz2) + g_split.flush() == b"part1-part2"
+    with pytest.raises(httpx.DecodingError, match="after flush"):
+        g_split.decode(gz1)
+
+    g_trunc = GZipDecoder()
+    g_trunc.decode(gz1[:-2])
+    with pytest.raises(httpx.DecodingError, match="Incomplete gzip"):
+        g_trunc.flush()
+    assert GZipDecoder().flush() == b""
+
+    # 3. Brotli: truncated EOF, trailing data, decode after flush
+    br_ok = brotli.compress(b"brotli-body")
+    b_trunc = BrotliDecoder()
+    b_trunc.decode(br_ok[:-2])
+    with pytest.raises(httpx.DecodingError, match="Incomplete brotli"):
+        b_trunc.flush()
+
+    b_trail = BrotliDecoder()
+    assert b_trail.decode(br_ok) == b"brotli-body"
+    with pytest.raises(httpx.DecodingError, match="Trailing data"):
+        b_trail.decode(b"extra")
+
+    b_flush = BrotliDecoder()
+    assert b_flush.decode(br_ok) + b_flush.flush() == b"brotli-body"
+    with pytest.raises(httpx.DecodingError, match="after flush"):
+        b_flush.decode(br_ok)
+
+    # 4. Zstd: multi-frame across chunks, truncated EOF, decode after flush
+    z1 = zstandard.ZstdCompressor().compress(b"z1-")
+    z2 = zstandard.ZstdCompressor().compress(b"z2")
+    z_split = ZStandardDecoder()
+    assert z_split.decode(b"") == b""
+    assert z_split.decode(z1) + z_split.decode(z2) + z_split.flush() == b"z1-z2"
+    with pytest.raises(httpx.DecodingError, match="after flush"):
+        z_split.decode(z1)
+
+    z_trunc = ZStandardDecoder()
+    z_trunc.decode(z1[:-2])
+    with pytest.raises(httpx.DecodingError, match="incomplete"):
+        z_trunc.flush()
+
+    # 5. TextDecoder rejects non-text/disallowed codecs, handles BOM-less UTF-16/32
+    for bad_enc in (
+        "bz2",
+        "zlib",
+        "base64",
+        "hex",
+        "rot_13",
+        "idna",
+        "punycode",
+        "undefined",
+    ):
+        with pytest.raises(LookupError):
+            TextDecoder(encoding=bad_enc)
+
+    td16 = TextDecoder(encoding="utf-16")
+    assert td16.decode("hello".encode("utf-16-le")) + td16.flush() == "hello"
+
+    td32 = TextDecoder(encoding="utf-32")
+    assert td32.decode("hi".encode("utf-32-le")) + td32.flush() == "hi"
+
+    # With BOM present, utf-16/utf-32 decode cleanly without fallback
+    td16_bom = TextDecoder(encoding="utf-16")
+    assert td16_bom.decode("ok".encode("utf-16")) + td16_bom.flush() == "ok"

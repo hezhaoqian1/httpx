@@ -60,26 +60,70 @@ class DeflateDecoder(ContentDecoder):
     See: https://stackoverflow.com/questions/1838699
     """
 
+    _FALLBACK_BUFFER_LIMIT = 64
+
     def __init__(self) -> None:
         self.first_attempt = True
         self.decompressor = zlib.decompressobj()
+        self._buffer = b""
+        self._fallback_buffer = b""
+        self.seen_data = False
+        self._flushed = False
 
     def decode(self, data: bytes) -> bytes:
+        if not data:
+            return b""
+        if self._flushed or self.decompressor.eof:
+            raise DecodingError("Unexpected trailing data after deflate stream")
+
+        self.seen_data = True
+        if self.first_attempt and not self._fallback_buffer:
+            data = self._buffer + data
+            if len(data) < 2:
+                self._buffer = data
+                return b""
+            self._buffer = b""
+
         was_first_attempt = self.first_attempt
-        self.first_attempt = False
         try:
-            return self.decompressor.decompress(data)
+            output = self.decompressor.decompress(data)
         except zlib.error as exc:
-            if was_first_attempt:
+            if was_first_attempt and "incorrect data check" not in str(exc):
+                replay = self._fallback_buffer + data
+                self.first_attempt = False
+                self._fallback_buffer = b""
                 self.decompressor = zlib.decompressobj(-zlib.MAX_WBITS)
-                return self.decode(data)
+                return self.decode(replay)
             raise DecodingError(str(exc)) from exc
 
+        if self.decompressor.unused_data:
+            raise DecodingError("Unexpected trailing data after deflate stream")
+        if was_first_attempt:
+            if (
+                output
+                or self.decompressor.eof
+                or len(self._fallback_buffer) + len(data) > self._FALLBACK_BUFFER_LIMIT
+            ):
+                self.first_attempt = False
+                self._fallback_buffer = b""
+            else:
+                self._fallback_buffer += data
+        return output
+
     def flush(self) -> bytes:
+        self._flushed = True
+        if not self.seen_data:
+            return b""
+        if self._buffer:
+            self._buffer = b""
+            raise DecodingError("Incomplete deflate stream.")
         try:
-            return self.decompressor.flush()
+            output = self.decompressor.flush()
         except zlib.error as exc:  # pragma: no cover
             raise DecodingError(str(exc)) from exc
+        if not self.decompressor.eof:
+            raise DecodingError("Incomplete deflate stream.")
+        return output
 
 
 class GZipDecoder(ContentDecoder):
@@ -91,18 +135,39 @@ class GZipDecoder(ContentDecoder):
 
     def __init__(self) -> None:
         self.decompressor = zlib.decompressobj(zlib.MAX_WBITS | 16)
+        self.seen_data = False
+        self._flushed = False
 
     def decode(self, data: bytes) -> bytes:
+        if not data:
+            return b""
+        if self._flushed:
+            raise DecodingError("Cannot decode data after flush.")
+        self.seen_data = True
+        chunks: list[bytes] = []
         try:
-            return self.decompressor.decompress(data)
+            if self.decompressor.eof:
+                self.decompressor = zlib.decompressobj(zlib.MAX_WBITS | 16)
+            chunks.append(self.decompressor.decompress(data))
+            while self.decompressor.eof and self.decompressor.unused_data:
+                unused_data = self.decompressor.unused_data
+                self.decompressor = zlib.decompressobj(zlib.MAX_WBITS | 16)
+                chunks.append(self.decompressor.decompress(unused_data))
         except zlib.error as exc:
             raise DecodingError(str(exc)) from exc
+        return b"".join(chunks)
 
     def flush(self) -> bytes:
+        self._flushed = True
+        if not self.seen_data:
+            return b""
         try:
-            return self.decompressor.flush()
+            output = self.decompressor.flush()
         except zlib.error as exc:  # pragma: no cover
             raise DecodingError(str(exc)) from exc
+        if not self.decompressor.eof:
+            raise DecodingError("Incomplete gzip stream.")
+        return output
 
 
 class BrotliDecoder(ContentDecoder):
@@ -125,6 +190,7 @@ class BrotliDecoder(ContentDecoder):
 
         self.decompressor = brotli.Decompressor()
         self.seen_data = False
+        self._flushed = False
         self._decompress: typing.Callable[[bytes], bytes]
         if hasattr(self.decompressor, "decompress"):
             # The 'brotlicffi' package.
@@ -136,6 +202,14 @@ class BrotliDecoder(ContentDecoder):
     def decode(self, data: bytes) -> bytes:
         if not data:
             return b""
+        if self._flushed:
+            raise DecodingError("Cannot decode data after flush.")
+        if (
+            self.seen_data
+            and hasattr(self.decompressor, "is_finished")
+            and self.decompressor.is_finished()
+        ):
+            raise DecodingError("Trailing data after end of brotli stream.")
         self.seen_data = True
         try:
             return self._decompress(data)
@@ -143,16 +217,18 @@ class BrotliDecoder(ContentDecoder):
             raise DecodingError(str(exc)) from exc
 
     def flush(self) -> bytes:
+        self._flushed = True
         if not self.seen_data:
             return b""
         try:
             if hasattr(self.decompressor, "finish"):
                 # Only available in the 'brotlicffi' package.
-
-                # As the decompressor decompresses eagerly, this
-                # will never actually emit any data. However, it will potentially throw
-                # errors if a truncated or damaged data stream has been used.
-                self.decompressor.finish()  # pragma: no cover
+                return bytes(self.decompressor.finish())  # pragma: no cover
+            if (
+                hasattr(self.decompressor, "is_finished")
+                and not self.decompressor.is_finished()
+            ):
+                raise DecodingError("Incomplete brotli stream.")
             return b""
         except brotli.error as exc:  # pragma: no cover
             raise DecodingError(str(exc)) from exc
@@ -176,12 +252,19 @@ class ZStandardDecoder(ContentDecoder):
 
         self.decompressor = zstandard.ZstdDecompressor().decompressobj()
         self.seen_data = False
+        self._flushed = False
 
     def decode(self, data: bytes) -> bytes:
         assert zstandard is not None
+        if not data:
+            return b""
+        if self._flushed:
+            raise DecodingError("Cannot decode data after flush.")
         self.seen_data = True
         output = io.BytesIO()
         try:
+            if self.decompressor.eof:
+                self.decompressor = zstandard.ZstdDecompressor().decompressobj()
             output.write(self.decompressor.decompress(data))
             while self.decompressor.eof and self.decompressor.unused_data:
                 unused_data = self.decompressor.unused_data
@@ -192,11 +275,16 @@ class ZStandardDecoder(ContentDecoder):
         return output.getvalue()
 
     def flush(self) -> bytes:
+        self._flushed = True
         if not self.seen_data:
             return b""
-        ret = self.decompressor.flush()  # note: this is a no-op
+        assert zstandard is not None
+        try:
+            ret = self.decompressor.flush()  # note: this is a no-op
+        except zstandard.ZstdError as exc:  # pragma: no cover
+            raise DecodingError(str(exc)) from exc
         if not self.decompressor.eof:
-            raise DecodingError("Zstandard data is incomplete")  # pragma: no cover
+            raise DecodingError("Zstandard data is incomplete")
         return bytes(ret)
 
 
@@ -303,18 +391,46 @@ class TextChunker:
         return [value] if value else []
 
 
+_DISALLOWED_TEXT_ENCODINGS = frozenset({"idna", "punycode", "undefined"})
+
+
 class TextDecoder:
     """
     Handles incrementally decoding bytes into text
     """
 
     def __init__(self, encoding: str = "utf-8") -> None:
-        self.decoder = codecs.getincrementaldecoder(encoding)(errors="replace")
+        codec_info = codecs.lookup(encoding)
+        name = codec_info.name
+        if (
+            not getattr(codec_info, "_is_text_encoding", True)
+            or name in _DISALLOWED_TEXT_ENCODINGS
+            or codec_info.incrementaldecoder is None
+        ):
+            raise LookupError(f"unknown text encoding: {encoding!r}")
+        self._encoding_name = name
+        self._needs_bom_fallback = name in ("utf-16", "utf-32")
+        self.decoder = codec_info.incrementaldecoder(errors="replace")
+
+    def _decode_with_fallback(self, data: bytes, *, final: bool) -> str:
+        try:
+            return self.decoder.decode(data, final)
+        except UnicodeError:
+            buffered = self.decoder.getstate()[0]
+            fallback = "utf-16-le" if self._encoding_name == "utf-16" else "utf-32-le"
+            self._encoding_name = fallback
+            self._needs_bom_fallback = False
+            self.decoder = codecs.getincrementaldecoder(fallback)(errors="replace")
+            return self.decoder.decode(buffered + data, final)
 
     def decode(self, data: bytes) -> str:
+        if self._needs_bom_fallback:
+            return self._decode_with_fallback(data, final=False)
         return self.decoder.decode(data)
 
     def flush(self) -> str:
+        if self._needs_bom_fallback:
+            return self._decode_with_fallback(b"", final=True)
         return self.decoder.decode(b"", True)
 
 

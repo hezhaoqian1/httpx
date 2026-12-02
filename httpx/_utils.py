@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import codecs
+import io
 import ipaddress
 import os
 import re
+import tempfile
 import typing
 from urllib.request import getproxies
 
@@ -90,6 +93,28 @@ def to_bytes_or_str(value: str, match_type_of: typing.AnyStr) -> typing.AnyStr:
 
 def unquote(value: str) -> str:
     return value[1:-1] if value[0] == value[-1] == '"' else value
+
+
+_TEXT_STREAM_TYPES = (
+    io.TextIOBase,
+    codecs.StreamReader,
+    codecs.StreamReaderWriter,
+)
+
+
+def _is_text_mode_stream(stream: typing.Any) -> bool:
+    if type(stream) in (io.BytesIO, io.BufferedReader, io.FileIO):
+        return False
+    if isinstance(stream, _TEXT_STREAM_TYPES):
+        return True
+    inner = (
+        getattr(stream, "_file", None)
+        if isinstance(stream, tempfile.SpooledTemporaryFile)
+        else stream
+    )
+    if isinstance(inner, _TEXT_STREAM_TYPES):
+        return True
+    return isinstance(getattr(inner, "file", None), _TEXT_STREAM_TYPES)
 
 
 def peek_filelike_length(stream: typing.Any) -> int | None:

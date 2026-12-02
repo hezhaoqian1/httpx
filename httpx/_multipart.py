@@ -16,6 +16,7 @@ from ._types import (
     SyncByteStream,
 )
 from ._utils import (
+    _is_text_mode_stream,
     peek_filelike_length,
     primitive_value_to_str,
     to_bytes,
@@ -159,7 +160,7 @@ class FileField:
             raise TypeError(
                 "Multipart file uploads require 'io.BytesIO', not 'io.StringIO'."
             )
-        if isinstance(fileobj, io.TextIOBase):
+        if _is_text_mode_stream(fileobj):
             raise TypeError(
                 "Multipart file uploads must be opened in binary mode, not text mode."
             )

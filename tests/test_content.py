@@ -1,4 +1,8 @@
+import codecs
+import collections
 import io
+import tempfile
+import types
 import typing
 
 import pytest
@@ -516,3 +520,48 @@ def test_allow_nan_false():
         ValueError, match="Out of range float values are not JSON compliant"
     ):
         httpx.Response(200, json=data_with_inf)
+
+
+def test_content_rejects_text_mode_streams_without_rollover():
+    with pytest.raises(TypeError, match="not a text-mode stream"):
+        httpx.Request("POST", "https://www.example.com", content=io.StringIO("hi"))  # type: ignore[arg-type]
+
+    with tempfile.SpooledTemporaryFile(max_size=1024, mode="w+") as spooled_text:
+        spooled_text.write("hello")
+        spooled_text.seek(0)
+        with pytest.raises(TypeError, match="not a text-mode stream"):
+            httpx.Request("POST", "https://www.example.com", content=spooled_text)  # type: ignore[arg-type]
+        assert spooled_text.__dict__["_rolled"] is False
+
+    with tempfile.NamedTemporaryFile(mode="w+") as named_text:
+        named_text.write("hello")
+        named_text.seek(0)
+        with pytest.raises(TypeError, match="not a text-mode stream"):
+            httpx.Request("POST", "https://www.example.com", content=named_text)
+
+    reader = codecs.getreader("utf-8")(io.BytesIO(b"hello"))
+    with pytest.raises(TypeError, match="not a text-mode stream"):
+        httpx.Request("POST", "https://www.example.com", content=reader)
+
+    rw = codecs.StreamReaderWriter(
+        io.BytesIO(b"hello"), codecs.getreader("utf-8"), codecs.getwriter("utf-8")
+    )
+    with pytest.raises(TypeError, match="not a text-mode stream"):
+        httpx.Request("POST", "https://www.example.com", content=rw)
+
+    # Binary SpooledTemporaryFile remains accepted.
+    with tempfile.SpooledTemporaryFile(max_size=1024, mode="w+b") as spooled_bin:
+        spooled_bin.write(b"binary")
+        spooled_bin.seek(0)
+        req = httpx.Request("POST", "https://www.example.com", content=spooled_bin)
+        assert req.read() == b"binary"
+
+
+def test_content_rejects_mapping_subclasses():
+    for mapping in (
+        collections.UserDict({"a": "1"}),
+        types.MappingProxyType({"a": "1"}),
+        collections.OrderedDict({"a": "1"}),
+    ):
+        with pytest.raises(TypeError, match="Unexpected type for 'content'"):
+            httpx.Request("POST", "https://www.example.com", content=mapping)  # type: ignore[arg-type]

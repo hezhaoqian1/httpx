@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import codecs
 import io
 import tempfile
 import typing
@@ -467,3 +468,30 @@ class TestHeaderParamHTML5Formatting:
         files = {"upload": (filename, b"<file content>")}
         request = httpx.Request("GET", "https://www.example.com", files=files)
         assert expected in request.read()
+
+
+def test_multipart_rejects_text_spooled_named_and_codecs_streams() -> None:
+    with tempfile.SpooledTemporaryFile(max_size=1024, mode="w+") as spooled_text:
+        spooled_text.write("hello")
+        spooled_text.seek(0)
+        with pytest.raises(TypeError, match="not text mode"):
+            httpx.Request(
+                "POST",
+                "https://www.example.com",
+                files={"file": spooled_text},  # type: ignore[dict-item]
+            )
+        assert spooled_text.__dict__["_rolled"] is False
+
+    with tempfile.NamedTemporaryFile(mode="w+") as named_text:
+        named_text.write("hello")
+        named_text.seek(0)
+        with pytest.raises(TypeError, match="not text mode"):
+            httpx.Request(
+                "POST",
+                "https://www.example.com",
+                files={"file": named_text},  # type: ignore[dict-item]
+            )
+
+    reader = codecs.getreader("utf-8")(io.BytesIO(b"hello"))
+    with pytest.raises(TypeError, match="not text mode"):
+        httpx.Request("POST", "https://www.example.com", files={"file": reader})  # type: ignore[dict-item]

@@ -281,6 +281,8 @@ class _AsyncIOStream(httpcore.AsyncNetworkStream):
         return data
 
     async def read(self, max_bytes: int, timeout: float | None = None) -> bytes:
+        if isinstance(max_bytes, bool) or not isinstance(max_bytes, int):
+            raise TypeError(f"max_bytes must be int, got {type(max_bytes).__name__}.")
         timeout = _normalize_timeout(timeout)
         if max_bytes <= 0:
             raise ValueError("max_bytes must be a positive integer")
@@ -363,7 +365,14 @@ class _AsyncIOStream(httpcore.AsyncNetworkStream):
         if proto.closed or proto.closed_locally or self._transport.is_closing():
             raise httpcore.WriteError("Connection closed while writing.")
 
-    async def write(self, buffer: bytes, timeout: float | None = None) -> None:
+    async def write(
+        self, buffer: bytes | bytearray | memoryview, timeout: float | None = None
+    ) -> None:
+        if not isinstance(buffer, (bytes, bytearray, memoryview)):
+            raise TypeError(
+                "buffer must be bytes, bytearray, or memoryview, "
+                f"got {type(buffer).__name__}."
+            )
         timeout = _normalize_timeout(timeout)
         if not buffer:
             return
@@ -588,6 +597,8 @@ class _AsyncIONetworkBackend(httpcore.AsyncNetworkBackend):
     ) -> httpcore.AsyncNetworkStream:
         loop = asyncio.get_running_loop()
 
+        if isinstance(port, bool) or not isinstance(port, int):
+            raise TypeError(f"port must be int, got {type(port).__name__}.")
         if not (0 <= port <= 65535):
             raise httpcore.ConnectError(f"Invalid port: {port!r}")
         if "\x00" in host:

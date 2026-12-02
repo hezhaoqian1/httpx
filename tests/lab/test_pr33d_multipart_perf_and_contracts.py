@@ -156,9 +156,12 @@ def test_pr33d_boundary_validation_exact_256_byte_parity() -> None:
     with pytest.raises(ValueError, match="Invalid multipart boundary"):
         MultipartStream(data={}, files={}, boundary=b"")
 
+    http_delimiters = b'(),/:;<=>?@[\\]{}"'
     for byte_val in range(256):
         candidate = b"ok" + bytes([byte_val]) + b"end"
-        expected_invalid = byte_val <= 0x20 or byte_val >= 0x7F or byte_val in b';\\"'
+        expected_invalid = (
+            byte_val <= 0x20 or byte_val >= 0x7F or byte_val in http_delimiters
+        )
         if expected_invalid:
             with pytest.raises(ValueError, match="Invalid multipart boundary"):
                 MultipartStream(data={}, files={}, boundary=candidate)

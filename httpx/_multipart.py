@@ -31,7 +31,11 @@ _HTML5_FORM_ENCODING_REPLACEMENTS.update(
 _FORM_PARAM_SUB = re.compile(r'[\x00-\x1a\x1c-\x1f\x7f"\\]').sub
 _HEADER_NAME_FULLMATCH = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+").fullmatch
 _INVALID_HEADER_VALUE_SEARCH = re.compile(r"[\x00-\x08\x0a-\x1f\x7f]").search
-_VALID_BOUNDARY_BYTES = bytes(b for b in range(0x21, 0x7F) if b not in b';\\"')
+_MAX_BOUNDARY_LENGTH = 70
+# RFC 9110 §5.6.2 HTTP tchar bytes (valid unquoted tokens without HTTP delimiters).
+_VALID_BOUNDARY_BYTES = (
+    b"!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+)
 
 
 def _chunk_to_bytes(chunk: typing.Any) -> bytes:
@@ -519,7 +523,11 @@ class MultipartStream(SyncByteStream, AsyncByteStream):
                 "Invalid type for boundary. Expected bytes or None, "
                 f"got {type(boundary)}: {boundary!r}"
             )
-        elif not boundary or boundary.translate(None, _VALID_BOUNDARY_BYTES):
+        elif (
+            not boundary
+            or len(boundary) > _MAX_BOUNDARY_LENGTH
+            or boundary.translate(None, _VALID_BOUNDARY_BYTES)
+        ):
             raise ValueError("Invalid multipart boundary.")
 
         self.boundary = boundary

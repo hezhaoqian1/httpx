@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import typing
+from collections.abc import Iterable, Mapping
 from urllib.parse import parse_qs, quote_plus, unquote
 
 import idna
@@ -692,9 +693,9 @@ def _quote_query_plus(value: str) -> str:
 
 
 def _unpack_query_item(item: typing.Any) -> tuple[typing.Any, typing.Any]:
-    if isinstance(
-        item, (str, bytes, bytearray, memoryview, typing.Mapping)
-    ) or not isinstance(item, typing.Iterable):
+    if isinstance(item, (str, bytes, bytearray, memoryview, Mapping)) or not isinstance(
+        item, Iterable
+    ):
         raise TypeError(
             "Invalid query param item. Expected a (key, value) pair, "
             f"got {type(item).__name__}."
@@ -789,7 +790,7 @@ class QueryParams(typing.Mapping[str, str]):
             if isinstance(value, QueryParams):
                 self._dict = {k: list(v) for k, v in value._dict.items()}
                 return
-            if not isinstance(value, typing.Mapping):
+            if not isinstance(value, Mapping):
                 raise TypeError(
                     "Invalid type for 'params'. Expected QueryParams, mapping, "
                     "list/tuple of (key, value) pairs, str, bytes, or None, "

@@ -7,6 +7,7 @@ import re
 import sys
 import typing
 import urllib.parse
+from collections.abc import Iterable, Mapping
 
 from .._content import ByteStream
 from .._models import Request, Response, _snapshot_bytes
@@ -60,10 +61,8 @@ def _parse_wsgi_response_headers(
         items: typing.Iterable[typing.Any] = response_headers
     elif (
         response_headers is None
-        or isinstance(
-            response_headers, (str, bytes, bytearray, memoryview, typing.Mapping)
-        )
-        or not isinstance(response_headers, typing.Iterable)
+        or isinstance(response_headers, (str, bytes, bytearray, memoryview, Mapping))
+        or not isinstance(response_headers, Iterable)
     ):
         raise RuntimeError(
             "WSGI application passed invalid 'response_headers' to 'start_response'."
@@ -80,8 +79,8 @@ def _parse_wsgi_response_headers(
                 )
             key, value = item
         elif isinstance(
-            item, (str, bytes, bytearray, memoryview, typing.Mapping)
-        ) or not isinstance(item, typing.Iterable):
+            item, (str, bytes, bytearray, memoryview, Mapping)
+        ) or not isinstance(item, Iterable):
             raise RuntimeError(
                 "WSGI application passed invalid header item in 'response_headers'."
             )

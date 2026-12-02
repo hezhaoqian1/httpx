@@ -8,6 +8,7 @@ import re
 import time
 import typing
 import warnings
+from collections.abc import Iterable, Mapping
 from contextlib import asynccontextmanager, contextmanager
 from http.cookiejar import CookieJar
 from types import TracebackType
@@ -30,7 +31,12 @@ from ._config import (
     Proxy,
     Timeout,
 )
-from ._content import AsyncIteratorByteStream, ByteStream, IteratorByteStream
+from ._content import (
+    AsyncIteratorByteStream,
+    ByteStream,
+    IteratorByteStream,
+    encode_request,
+)
 from ._decoders import SUPPORTED_DECODERS
 from ._exceptions import (
     InvalidURL,
@@ -200,7 +206,7 @@ def _validate_transport_and_mounts(
         )
 
     if mounts is not None:
-        if not isinstance(mounts, typing.Mapping):
+        if not isinstance(mounts, Mapping):
             raise TypeError(
                 "Invalid type for 'mounts'. Expected a mapping or None, "
                 f"got {type(mounts).__name__}."
@@ -277,7 +283,7 @@ def _close_sync_content_on_error(content: object, data: object = None) -> None:
     target = (
         content
         if content is not None
-        else (data if not isinstance(data, typing.Mapping) else None)
+        else (data if not isinstance(data, Mapping) else None)
     )
     if isinstance(target, SyncByteStream):
         _close_sync_request_stream(target, suppress_errors=True)
@@ -295,7 +301,7 @@ async def _aclose_async_content_on_error(content: object, data: object = None) -
     target = (
         content
         if content is not None
-        else (data if not isinstance(data, typing.Mapping) else None)
+        else (data if not isinstance(data, Mapping) else None)
     )
     if isinstance(target, AsyncByteStream):
         await _aclose_async_request_stream(target, suppress_errors=True)
@@ -325,7 +331,7 @@ def _normalize_event_hooks(
 ) -> dict[str, list[EventHook]]:
     if event_hooks is None:
         return {"request": [], "response": []}
-    if not isinstance(event_hooks, typing.Mapping):
+    if not isinstance(event_hooks, Mapping):
         raise TypeError(
             "Invalid type for 'event_hooks'. Expected a mapping or None, "
             f"got {type(event_hooks).__name__}."
@@ -336,8 +342,8 @@ def _normalize_event_hooks(
             raise ValueError(
                 f"Unknown event hook key: {key!r}. Expected 'request' or 'response'."
             )
-        if not isinstance(hooks, typing.Iterable) or isinstance(
-            hooks, (str, bytes, bytearray, memoryview, typing.Mapping)
+        if not isinstance(hooks, Iterable) or isinstance(
+            hooks, (str, bytes, bytearray, memoryview, Mapping)
         ):
             raise TypeError(
                 f"Event hooks for {key!r} must be an iterable of callables, "
@@ -808,9 +814,7 @@ class BaseClient:
             extensions = {"timeout": resolved_timeout.as_dict()}
             own_extensions = True
         else:
-            if type(extensions) is not dict and not isinstance(
-                extensions, typing.Mapping
-            ):
+            if type(extensions) is not dict and not isinstance(extensions, Mapping):
                 raise TypeError(
                     "Invalid type for 'extensions'. Expected a mapping or None, "
                     f"got {type(extensions).__name__}."
@@ -833,10 +837,7 @@ class BaseClient:
             and type(method) is str
             and Request.__init__ is _REQUEST_INIT
             and Request._prepare is _REQUEST_PREPARE
-            and content is None
-            and data is None
             and files is None
-            and json is None
             and params is None
             and (cookies is None or type(cookies) is Cookies)
         ):
@@ -851,9 +852,22 @@ class BaseClient:
                 else bool(cookies)
             ):
                 cookies.set_cookie_header(req)
-            req._prepare({})
-            req.stream = ByteStream(b"")
-            req._content = b""
+            if content is None and data is None and json is None:
+                req._prepare({})
+                req.stream = ByteStream(b"")
+                req._content = b""
+            else:
+                default_headers, stream = encode_request(
+                    content=content,
+                    data=data,
+                    files=None,
+                    json=json,
+                    boundary=None,
+                )
+                req._prepare(default_headers)
+                req.stream = stream
+                if type(stream) is ByteStream:
+                    req._content = stream._stream
             return req
 
         return Request(
@@ -937,7 +951,7 @@ class BaseClient:
         """
         if cookies is not None:
             if cookies or not isinstance(
-                cookies, (Cookies, CookieJar, dict, list, typing.Mapping)
+                cookies, (Cookies, CookieJar, dict, list, Mapping)
             ):
                 merged_cookies = Cookies(self.cookies)
                 merged_cookies.update(cookies)
@@ -985,7 +999,7 @@ class BaseClient:
             if type(params) is QueryParams:
                 return params
             if not params and isinstance(
-                params, (dict, str, bytes, list, tuple, typing.Mapping)
+                params, (dict, str, bytes, list, tuple, Mapping)
             ):
                 return params
             return QueryParams(params)
@@ -997,7 +1011,7 @@ class BaseClient:
         if params is None:
             return base_params
         if not params and isinstance(
-            params, (dict, QueryParams, str, bytes, list, tuple, typing.Mapping)
+            params, (dict, QueryParams, str, bytes, list, tuple, Mapping)
         ):
             return base_params
         return base_params.merge(params)

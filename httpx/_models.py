@@ -13,7 +13,7 @@ import time
 import typing
 import urllib.parse
 import urllib.request
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from http.cookiejar import Cookie, CookieJar, CookiePolicy, DefaultCookiePolicy
 
 import idna
@@ -258,7 +258,7 @@ def _normalize_header_value(value: str | bytes, encoding: str | None = None) -> 
 
 def _unpack_header_item(item: typing.Any) -> tuple[typing.Any, typing.Any]:
     if isinstance(item, (str, bytes, bytearray, memoryview, Mapping)) or not isinstance(
-        item, typing.Iterable
+        item, Iterable
     ):
         raise TypeError(
             "Invalid header item. Expected a (name, value) pair, "
@@ -547,7 +547,7 @@ class Headers(typing.MutableMapping[str, str]):
         else:
             if isinstance(
                 headers, (str, bytes, bytearray, memoryview)
-            ) or not isinstance(headers, typing.Iterable):
+            ) or not isinstance(headers, Iterable):
                 raise TypeError(
                     "Invalid type for 'headers'. Expected a mapping or iterable of "
                     f"(name, value) pairs, got {type(headers).__name__}."
@@ -801,24 +801,26 @@ class Headers(typing.MutableMapping[str, str]):
     def update(self, headers: HeaderTypes | None = None) -> None:  # type: ignore[override]
         if headers is None:
             return
-        if isinstance(headers, (str, bytes, bytearray, memoryview)) or not isinstance(
-            headers, typing.Iterable
+        if type(headers) is dict:
+            if not headers:
+                return
+            if (
+                type(self) is Headers
+                and (
+                    not self._explicit_encoding
+                    or self._encoding in _ASCII_COMPATIBLE_ENCODINGS
+                )
+                and self._update_ascii_dict(headers)
+            ):
+                return
+        elif isinstance(headers, (str, bytes, bytearray, memoryview)) or not isinstance(
+            headers, Iterable
         ):
             raise TypeError(
                 "Invalid type for 'headers'. Expected a mapping or iterable of "
                 f"(name, value) pairs, got {type(headers).__name__}."
             )
-        if not headers:
-            return
-        if (
-            type(headers) is dict
-            and type(self) is Headers
-            and (
-                not self._explicit_encoding
-                or self._encoding in _ASCII_COMPATIBLE_ENCODINGS
-            )
-            and self._update_ascii_dict(headers)
-        ):
+        elif not headers:
             return
         if not isinstance(headers, Headers):
             if self._explicit_encoding:
@@ -1437,7 +1439,7 @@ class Response:
             self.history = list(history)
         elif isinstance(
             history, (str, bytes, bytearray, memoryview, Mapping)
-        ) or not isinstance(history, typing.Iterable):
+        ) or not isinstance(history, Iterable):
             raise TypeError(
                 "Invalid type for 'history'. Expected an iterable of Response "
                 f"instances or None, got {type(history).__name__}."
@@ -3580,7 +3582,7 @@ def _scope_cookies_for_url(
 
 def _unpack_cookie_item(item: typing.Any) -> tuple[typing.Any, typing.Any]:
     if isinstance(item, (str, bytes, bytearray, memoryview, Mapping)) or not isinstance(
-        item, typing.Iterable
+        item, Iterable
     ):
         raise TypeError(
             "Invalid cookie item. Expected a (name, value) pair, "
@@ -4141,6 +4143,9 @@ class Cookies(typing.MutableMapping[str, str]):
                 dot_dom = domain if (not domain or domain[0] == ".") else f".{domain}"
                 if not (dot_req_host.endswith(dot_dom) or dot_erhn.endswith(dot_dom)):
                     continue
+                bucket_ip = (
+                    _parse_cookie_ip(_normalize_cookie_host(domain)) if domain else None
+                )
                 for path, by_name in paths.items():
                     if not _cookie_path_matches(req_path, path):
                         continue
@@ -4159,14 +4164,20 @@ class Cookies(typing.MutableMapping[str, str]):
                             continue
                         cookie_domain = cookie.domain
                         if cookie_domain:
-                            cookie_ip = _parse_cookie_ip(
-                                _normalize_cookie_host(cookie_domain)
+                            cookie_ip = (
+                                bucket_ip
+                                if cookie_domain == domain
+                                else _parse_cookie_ip(
+                                    _normalize_cookie_host(cookie_domain)
+                                )
                             )
                             if req_ip is not None or cookie_ip is not None:
                                 if req_ip != cookie_ip:
                                     continue
                             elif not cookie.domain_specified:
-                                origin_host = cookie.get_nonstandard_attr("_httpx_host")
+                                origin_host = cookie.__dict__["_rest"].get(
+                                    "_httpx_host"
+                                )
                                 if origin_host is not None:
                                     if origin_host != raw_host:
                                         continue

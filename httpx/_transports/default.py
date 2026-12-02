@@ -32,6 +32,7 @@ import math
 import re
 import sys
 import typing
+from collections.abc import AsyncIterable, Iterable, Mapping, Sized
 from types import TracebackType
 
 if typing.TYPE_CHECKING:
@@ -125,7 +126,7 @@ def _has_saturated_h2_connection(pool: typing.Any, req: typing.Any) -> bool:
         if (
             isinstance(max_streams, int)
             and max_streams > 0
-            and isinstance(events, typing.Sized)
+            and isinstance(events, Sized)
             and len(events) >= max_streams
         ):
             return True
@@ -149,7 +150,7 @@ def _format_pool_timeout_message(
     if limits.max_connections is not None:
         details.append(f"max_connections={limits.max_connections}")
     timeout_ext = extensions.get("timeout")
-    if isinstance(timeout_ext, typing.Mapping):
+    if isinstance(timeout_ext, Mapping):
         pool_timeout = timeout_ext.get("pool")
         if pool_timeout is not None:
             details.append(f"pool_timeout={pool_timeout}s")
@@ -351,7 +352,7 @@ def _normalize_timeout_extension(
         normalized = dict(extensions)
         normalized.pop("timeout", None)
         return normalized
-    elif not isinstance(timeout, typing.Mapping):
+    elif not isinstance(timeout, Mapping):
         raise TypeError(
             "Invalid 'timeout' extension: expected a mapping or None, "
             f"got {type(timeout).__name__}."
@@ -794,8 +795,8 @@ def _normalize_socket_options(
     if socket_options is None:
         return None
     if isinstance(
-        socket_options, (str, bytes, bytearray, memoryview, typing.Mapping)
-    ) or not isinstance(socket_options, typing.Iterable):
+        socket_options, (str, bytes, bytearray, memoryview, Mapping)
+    ) or not isinstance(socket_options, Iterable):
         raise TypeError(
             "Invalid type for 'socket_options'. Expected an iterable of socket "
             f"option tuples or None, got {type(socket_options).__name__}."
@@ -1041,7 +1042,7 @@ class HTTPTransport(BaseTransport):
         try:
             if tracked_stream is not None:
                 tracked_stream.close_active_iters()
-            if not isinstance(resp.stream, typing.Iterable):
+            if not isinstance(resp.stream, Iterable):
                 raise RuntimeError(
                     "Expected a sync iterable response stream from pool."
                 )
@@ -1344,7 +1345,7 @@ class AsyncHTTPTransport(AsyncBaseTransport):
         try:
             if tracked_stream is not None:
                 await tracked_stream.aclose_active_iters()
-            if not isinstance(resp.stream, typing.AsyncIterable):
+            if not isinstance(resp.stream, AsyncIterable):
                 raise RuntimeError(
                     "Expected an async iterable response stream from pool."
                 )

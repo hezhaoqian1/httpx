@@ -30,7 +30,7 @@ from ._config import (
     Proxy,
     Timeout,
 )
-from ._content import AsyncIteratorByteStream, IteratorByteStream
+from ._content import AsyncIteratorByteStream, ByteStream, IteratorByteStream
 from ._decoders import SUPPORTED_DECODERS
 from ._exceptions import (
     InvalidURL,
@@ -39,7 +39,6 @@ from ._exceptions import (
     request_context,
 )
 from ._models import (
-    _ASCII_COMPATIBLE_ENCODINGS,
     Cookies,
     Headers,
     Request,
@@ -76,8 +75,19 @@ from ._types import (
     SyncByteStream,
     TimeoutTypes,
 )
+from ._urlparse import (
+    _PATH_UNSAFE_SEARCH,
+    MAX_URL_LENGTH,
+    ParseResult,
+    _check_url_length,
+    _tuple_new,
+    normalize_path,
+)
 from ._urls import URL, QueryParams, _encode_query_dict_fast
 from ._utils import URLPattern, canonical_host, get_environment_proxies
+
+_REQUEST_INIT = Request.__init__
+_REQUEST_PREPARE = Request._prepare
 
 if typing.TYPE_CHECKING:
     import ssl  # pragma: no cover
@@ -710,39 +720,56 @@ class BaseClient:
             and "?" not in url
             and type(self)._merge_url is BaseClient._merge_url
             and type(self)._merge_queryparams is BaseClient._merge_queryparams
+            and "_merge_url" not in self.__dict__
+            and "_merge_queryparams" not in self.__dict__
         ):
             base_url = self.base_url
             if type(base_url) is URL:
                 base_ref = base_url._uri_reference
                 if base_ref.scheme and base_ref.host and base_ref.fragment is None:
-                    base_path = base_ref.path or "/"
-                    merge_raw_path = base_path + url.lstrip("/")
-                    client_params = self.params
-                    if params is None and not client_params:
-                        if base_ref.query is not None:
-                            merge_raw_path = f"{merge_raw_path}?{base_ref.query}"
-                        fast_url = URL.__new__(URL)
-                        fast_url._uri_reference = base_ref._copy_with_raw_path(
-                            merge_raw_path
+                    merge_path = (base_ref.path or "/") + url.lstrip("/")
+                    if (
+                        len(merge_path) <= MAX_URL_LENGTH
+                        and _PATH_UNSAFE_SEARCH(merge_path) is None
+                    ):
+                        parsed_path = (
+                            normalize_path(merge_path)
+                            if "/." in merge_path
+                            else merge_path
                         )
-                    else:
-                        fast_query: str | None = None
-                        if (
-                            params is not None
-                            and not client_params
-                            and type(params) is dict
-                        ):
-                            fast_query = _encode_query_dict_fast(params)
-                        if fast_query is None:
-                            merged_params = self._merge_queryparams(params)
-                            fast_query = str(merged_params) if merged_params else ""
-                        if fast_query:
-                            merge_raw_path = f"{merge_raw_path}?{fast_query}"
+                        client_params = self.params
+                        if params is None and not client_params:
+                            parsed_query = base_ref.query
+                        else:
+                            fast_query = (
+                                _encode_query_dict_fast(params)
+                                if params is not None
+                                and not client_params
+                                and type(params) is dict
+                                else None
+                            )
+                            if fast_query is None:
+                                merged_params = self._merge_queryparams(params)
+                                fast_query = str(merged_params) if merged_params else ""
+                            if len(fast_query) > MAX_URL_LENGTH:
+                                raise InvalidURL("URL component 'query' too long")
+                            parsed_query = fast_query or None
+                            params = None
                         fast_url = URL.__new__(URL)
-                        fast_url._uri_reference = base_ref._copy_with_raw_path(
-                            merge_raw_path
+                        fast_url._uri_reference = _check_url_length(
+                            _tuple_new(
+                                ParseResult,
+                                (
+                                    base_ref.scheme,
+                                    base_ref.userinfo,
+                                    base_ref.host,
+                                    base_ref.port,
+                                    parsed_path,
+                                    parsed_query,
+                                    None,
+                                ),
+                            )
                         )
-                        params = None
 
         if fast_url is not None:
             url = fast_url
@@ -752,8 +779,13 @@ class BaseClient:
             if params is not None and type(url) is URL:
                 url = url.copy_with(params=params)
                 params = None
+        own_headers = (
+            type(self)._merge_headers is BaseClient._merge_headers
+            and "_merge_headers" not in self.__dict__
+        )
         headers = self._merge_headers(headers)
         cookies = self._merge_cookies(cookies)
+        own_extensions = False
         if extensions is None:
             resolved_timeout = (
                 self.timeout
@@ -762,6 +794,7 @@ class BaseClient:
                 else Timeout(timeout)
             )
             extensions = {"timeout": resolved_timeout.as_dict()}
+            own_extensions = True
         else:
             if type(extensions) is not dict and not isinstance(
                 extensions, typing.Mapping
@@ -778,6 +811,39 @@ class BaseClient:
                     else Timeout(timeout)
                 )
                 extensions = {**extensions, "timeout": resolved_timeout.as_dict()}
+                own_extensions = True
+
+        if (
+            own_headers
+            and own_extensions
+            and type(headers) is Headers
+            and type(url) is URL
+            and type(method) is str
+            and Request.__init__ is _REQUEST_INIT
+            and Request._prepare is _REQUEST_PREPARE
+            and content is None
+            and data is None
+            and files is None
+            and json is None
+            and params is None
+            and (cookies is None or type(cookies) is Cookies)
+        ):
+            req = Request.__new__(Request)
+            req.method = method.upper()
+            req.url = url
+            req.headers = headers
+            req.extensions = typing.cast(dict[str, typing.Any], extensions)
+            if cookies is not None and (
+                bool(cookies.jar.__dict__["_cookies"])
+                if type(cookies.jar) is _StrictCookieJar
+                else bool(cookies)
+            ):
+                cookies.set_cookie_header(req)
+            req._prepare({})
+            req.stream = ByteStream(b"")
+            req._content = b""
+            return req
+
         return Request(
             method,
             url,
@@ -889,44 +955,8 @@ class BaseClient:
             merged_headers._explicit_encoding = client_headers._explicit_encoding
         else:
             merged_headers = Headers(client_headers)
-        if headers is None:
-            return merged_headers
-        if type(headers) is dict and (
-            not merged_headers._explicit_encoding
-            or merged_headers._encoding in _ASCII_COMPATIBLE_ENCODINGS
-        ):
-            if not headers:
-                return merged_headers
-            incoming: list[tuple[bytes, bytes, bytes]] = []
-            update_keys: set[bytes] = set()
-            all_ascii_str = True
-            for k, v in headers.items():
-                if type(k) is str and type(v) is str and k.isascii() and v.isascii():
-                    raw_k = k.encode("ascii")
-                    lower_k = raw_k.lower()
-                    incoming.append((raw_k, lower_k, v.encode("ascii")))
-                    update_keys.add(lower_k)
-                else:
-                    all_ascii_str = False
-                    break
-            if all_ascii_str:
-                header_list = merged_headers._list
-                has_collision = False
-                for _, existing_key, _ in header_list:
-                    if existing_key in update_keys:
-                        has_collision = True
-                        break
-                if has_collision:
-                    merged_headers._list = [
-                        item for item in header_list if item[1] not in update_keys
-                    ]
-                    merged_headers._list.extend(incoming)
-                    if not merged_headers._explicit_encoding:
-                        merged_headers._encoding = None
-                else:
-                    header_list.extend(incoming)
-                return merged_headers
-        merged_headers.update(headers)
+        if headers is not None:
+            merged_headers.update(headers)
         return merged_headers
 
     def _merge_queryparams(
@@ -1695,17 +1725,26 @@ class Client(BaseClient):
         redirects_followed: list[int] | None = None,
     ) -> Response:
         if redirects_followed is None:
-            redirects_followed = [sum(1 for r in history if r.has_redirect_location)]
+            redirects_followed = (
+                [sum(1 for r in history if r.has_redirect_location)] if history else [0]
+            )
         while True:
             try:
-                self._set_timeout(request)
+                if (
+                    "timeout" not in request.extensions
+                    or type(self)._set_timeout is not BaseClient._set_timeout
+                    or "_set_timeout" in self.__dict__
+                ):
+                    self._set_timeout(request)
                 if self.max_redirects < 0 or redirects_followed[0] > self.max_redirects:
                     raise TooManyRedirects(
                         "Exceeded maximum allowed redirects.", request=request
                     )
 
-                for hook in list(self._event_hooks["request"]):
-                    _invoke_sync_event_hook(hook, request)
+                request_hooks = self._event_hooks["request"]
+                if request_hooks:
+                    for hook in list(request_hooks):
+                        _invoke_sync_event_hook(hook, request)
             except BaseException:
                 if isinstance(request.stream, SyncByteStream):
                     _close_request_stream_on_error(request.stream)
@@ -1714,9 +1753,14 @@ class Client(BaseClient):
             response = self._send_single_request(request)
             next_request: Request | None = None
             try:
-                response.history = list(history)
-                for hook in list(self._event_hooks["response"]):
-                    _invoke_sync_event_hook(hook, response)
+                if history:
+                    response.history = list(history)
+                elif response.history:
+                    response.history = []
+                response_hooks = self._event_hooks["response"]
+                if response_hooks:
+                    for hook in list(response_hooks):
+                        _invoke_sync_event_hook(hook, response)
 
                 if not response.has_redirect_location:
                     return response
@@ -2633,17 +2677,26 @@ class AsyncClient(BaseClient):
         redirects_followed: list[int] | None = None,
     ) -> Response:
         if redirects_followed is None:
-            redirects_followed = [sum(1 for r in history if r.has_redirect_location)]
+            redirects_followed = (
+                [sum(1 for r in history if r.has_redirect_location)] if history else [0]
+            )
         while True:
             try:
-                self._set_timeout(request)
+                if (
+                    "timeout" not in request.extensions
+                    or type(self)._set_timeout is not BaseClient._set_timeout
+                    or "_set_timeout" in self.__dict__
+                ):
+                    self._set_timeout(request)
                 if self.max_redirects < 0 or redirects_followed[0] > self.max_redirects:
                     raise TooManyRedirects(
                         "Exceeded maximum allowed redirects.", request=request
                     )
 
-                for hook in list(self._event_hooks["request"]):
-                    await _invoke_async_event_hook(hook, request)
+                request_hooks = self._event_hooks["request"]
+                if request_hooks:
+                    for hook in list(request_hooks):
+                        await _invoke_async_event_hook(hook, request)
             except BaseException:
                 if isinstance(request.stream, AsyncByteStream):
                     await _aclose_request_stream_on_error(request.stream)
@@ -2652,9 +2705,14 @@ class AsyncClient(BaseClient):
             response = await self._send_single_request(request)
             next_request: Request | None = None
             try:
-                response.history = list(history)
-                for hook in list(self._event_hooks["response"]):
-                    await _invoke_async_event_hook(hook, response)
+                if history:
+                    response.history = list(history)
+                elif response.history:
+                    response.history = []
+                response_hooks = self._event_hooks["response"]
+                if response_hooks:
+                    for hook in list(response_hooks):
+                        await _invoke_async_event_hook(hook, response)
 
                 if not response.has_redirect_location:
                     return response

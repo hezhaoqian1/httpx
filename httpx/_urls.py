@@ -182,12 +182,38 @@ class URL:
                 # include an empty trailing "?".
                 params = kwargs.pop("params")
                 if params is None:
-                    query_params: QueryParams | None = None
+                    kwargs["query"] = None
                 elif type(params) is QueryParams:
-                    query_params = params
+                    kwargs["query"] = str(params) if params else None
+                elif type(params) is dict:
+                    fast_query = _encode_query_dict_fast(params)
+                    if fast_query is not None:
+                        if not kwargs and type(url) is URL:
+                            if len(fast_query) > MAX_URL_LENGTH:
+                                raise InvalidURL("URL component 'query' too long")
+                            ref = url._uri_reference
+                            self._uri_reference = _check_url_length(
+                                _tuple_new(
+                                    ParseResult,
+                                    (
+                                        ref.scheme,
+                                        ref.userinfo,
+                                        ref.host,
+                                        ref.port,
+                                        ref.path,
+                                        fast_query or None,
+                                        ref.fragment,
+                                    ),
+                                )
+                            )
+                            return
+                        kwargs["query"] = fast_query or None
+                    else:
+                        query_params = QueryParams(params)
+                        kwargs["query"] = str(query_params) if query_params else None
                 else:
                     query_params = QueryParams(params)
-                kwargs["query"] = str(query_params) if query_params else None
+                    kwargs["query"] = str(query_params) if query_params else None
 
             if isinstance(url, str):
                 self._uri_reference = urlparse(url, **kwargs)
@@ -405,6 +431,25 @@ class URL:
         """
         return not self.is_absolute_url
 
+    def _copy_with_query(self, query_str: str | None) -> URL:
+        ref = self._uri_reference
+        result = URL.__new__(URL)
+        result._uri_reference = _check_url_length(
+            _tuple_new(
+                ParseResult,
+                (
+                    ref.scheme,
+                    ref.userinfo,
+                    ref.host,
+                    ref.port,
+                    ref.path,
+                    query_str,
+                    ref.fragment,
+                ),
+            )
+        )
+        return result
+
     def copy_with(self, **kwargs: typing.Any) -> URL:
         """
         Copy this URL, returning a new URL with some components altered.
@@ -431,23 +476,13 @@ class URL:
                         query_str = str(params)
                         if len(query_str) > MAX_URL_LENGTH:
                             raise InvalidURL("URL component 'query' too long")
-                    ref = self._uri_reference
-                    result = URL.__new__(URL)
-                    result._uri_reference = _check_url_length(
-                        _tuple_new(
-                            ParseResult,
-                            (
-                                ref.scheme,
-                                ref.userinfo,
-                                ref.host,
-                                ref.port,
-                                ref.path,
-                                query_str,
-                                ref.fragment,
-                            ),
-                        )
-                    )
-                    return result
+                    return self._copy_with_query(query_str)
+                if type(params) is dict:
+                    fast_query = _encode_query_dict_fast(params)
+                    if fast_query is not None:
+                        if len(fast_query) > MAX_URL_LENGTH:
+                            raise InvalidURL("URL component 'query' too long")
+                        return self._copy_with_query(fast_query or None)
             elif "raw_path" in kwargs:
                 raw_path = kwargs["raw_path"]
                 if raw_path is None:

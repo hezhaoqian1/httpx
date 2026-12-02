@@ -71,6 +71,15 @@ if typing.TYPE_CHECKING:  # pragma: no cover
 __all__ = ["Cookies", "Headers", "Request", "Response"]
 
 SENSITIVE_HEADERS = {"authorization", "proxy-authorization"}
+_REDIRECT_STATUS_CODES: frozenset[int] = frozenset(
+    {
+        codes.MOVED_PERMANENTLY,
+        codes.FOUND,
+        codes.SEE_OTHER,
+        codes.TEMPORARY_REDIRECT,
+        codes.PERMANENT_REDIRECT,
+    }
+)
 _ASCII_COMPATIBLE_ENCODINGS = frozenset({"ascii", "utf-8", "iso-8859-1", "latin-1"})
 _FAST_TEXT_ENCODINGS = frozenset(
     {
@@ -761,6 +770,34 @@ class Headers(typing.MutableMapping[str, str]):
             split_values.extend([item.strip() for item in value.split(",")])
         return split_values
 
+    def _update_ascii_dict(self, headers: dict[typing.Any, typing.Any]) -> bool:
+        incoming: list[tuple[bytes, bytes, bytes]] = []
+        update_keys: set[bytes] = set()
+        try:
+            for k, v in headers.items():
+                if type(k) is not str or type(v) is not str:
+                    return False
+                raw_k = k.encode("ascii")
+                lower_k = raw_k.lower()
+                incoming.append((raw_k, lower_k, v.encode("ascii")))
+                update_keys.add(lower_k)
+        except UnicodeEncodeError:
+            return False
+        header_list = self._list
+        has_collision = False
+        for _, existing_key, _ in header_list:
+            if existing_key in update_keys:
+                has_collision = True
+                break
+        if has_collision:
+            self._list = [item for item in header_list if item[1] not in update_keys]
+            self._list.extend(incoming)
+            if not self._explicit_encoding:
+                self._encoding = None
+        else:
+            header_list.extend(incoming)
+        return True
+
     def update(self, headers: HeaderTypes | None = None) -> None:  # type: ignore[override]
         if headers is None:
             return
@@ -772,6 +809,16 @@ class Headers(typing.MutableMapping[str, str]):
                 f"(name, value) pairs, got {type(headers).__name__}."
             )
         if not headers:
+            return
+        if (
+            type(headers) is dict
+            and type(self) is Headers
+            and (
+                not self._explicit_encoding
+                or self._encoding in _ASCII_COMPATIBLE_ENCODINGS
+            )
+            and self._update_ascii_dict(headers)
+        ):
             return
         if not isinstance(headers, Headers):
             if self._explicit_encoding:
@@ -1743,22 +1790,7 @@ class Response:
         Returns True for 3xx responses with a properly formed URL redirection,
         `False` otherwise.
         """
-        return (
-            self.status_code
-            in (
-                # 301 (Cacheable redirect. Method may change to GET.)
-                codes.MOVED_PERMANENTLY,
-                # 302 (Uncacheable redirect. Method may change to GET.)
-                codes.FOUND,
-                # 303 (Client should make a GET or HEAD request.)
-                codes.SEE_OTHER,
-                # 307 (Equiv. 302, but retain method)
-                codes.TEMPORARY_REDIRECT,
-                # 308 (Equiv. 301, but retain method)
-                codes.PERMANENT_REDIRECT,
-            )
-            and "Location" in self.headers
-        )
+        return self.status_code in _REDIRECT_STATUS_CODES and "Location" in self.headers
 
     def raise_for_status(self) -> Response:
         """

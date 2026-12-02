@@ -576,15 +576,28 @@ class ZStandardDecoder(ContentDecoder):
 
 def _flatten_multi_children(
     children: typing.Sequence[ContentDecoder],
+    *,
+    root_id: int,
 ) -> list[ContentDecoder]:
+    if not any(type(child) is MultiDecoder for child in children):
+        return list(children)
     result: list[ContentDecoder] = []
-    pending: list[ContentDecoder] = list(reversed(children))
+    active: set[int] = {root_id}
+    pending: list[ContentDecoder | int] = list(reversed(children))
     while pending:
-        child = pending.pop()
-        if type(child) is MultiDecoder:
-            pending.extend(reversed(child.children))
+        item = pending.pop()
+        if isinstance(item, int):
+            active.remove(item)
+            continue
+        if type(item) is MultiDecoder:
+            item_id = id(item)
+            if item_id in active:
+                raise ValueError("Cyclic MultiDecoder detected.")
+            active.add(item_id)
+            pending.append(item_id)
+            pending.extend(reversed(item.children))
         else:
-            result.append(child)
+            result.append(item)
     return result
 
 
@@ -630,13 +643,13 @@ class MultiDecoder(ContentDecoder):
         self.children = list(reversed(children))
 
     def decode(self, data: bytes) -> bytes:
-        for child in self.children:
+        for child in _flatten_multi_children(self.children, root_id=id(self)):
             data = child.decode(data)
         return data
 
     def _iter_decode(self, data: bytes, max_length: int) -> typing.Iterator[bytes]:
         max_length = _bound_decode_limit(max_length)
-        children = _flatten_multi_children(self.children)
+        children = _flatten_multi_children(self.children, root_id=id(self))
         if not children:
             if data:
                 yield data
@@ -645,13 +658,13 @@ class MultiDecoder(ContentDecoder):
 
     def flush(self) -> bytes:
         data = b""
-        for child in self.children:
+        for child in _flatten_multi_children(self.children, root_id=id(self)):
             data = child.decode(data) + child.flush()
         return data
 
     def _iter_flush(self, max_length: int) -> typing.Iterator[bytes]:
         max_length = _bound_decode_limit(max_length)
-        children = _flatten_multi_children(self.children)
+        children = _flatten_multi_children(self.children, root_id=id(self))
         for flush_idx, flush_child in enumerate(children):
             if _is_streaming_decoder(flush_child):
                 flush_iter: typing.Iterator[bytes] = flush_child._iter_flush(max_length)

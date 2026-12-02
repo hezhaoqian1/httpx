@@ -482,13 +482,19 @@ class BaseClient:
         headers = self._redirect_headers(request, url, method)
         stream = self._redirect_stream(request, method)
         cookies = Cookies(self.cookies)
+        extensions = dict(request.extensions)
+        extensions.pop("target", None)
+        if not _same_origin(url, request.url) and not _is_https_redirect(
+            request.url, url
+        ):
+            extensions.pop("sni_hostname", None)
         return Request(
             method=method,
             url=url,
             headers=headers,
             cookies=cookies,
             stream=stream,
-            extensions=request.extensions,
+            extensions=extensions,
         )
 
     def _redirect_method(self, request: Request, response: Response) -> str:
@@ -518,7 +524,13 @@ class BaseClient:
         """
         Return the URL for the redirect to follow.
         """
-        location = response.headers["Location"]
+        locations = [loc.strip(" \t") for loc in response.headers.get_list("location")]
+        if len(locations) > 1 and len(set(locations)) > 1:
+            raise RemoteProtocolError(
+                "Multiple conflicting Location headers in redirect response.",
+                request=request,
+            )
+        location = locations[0]
 
         try:
             url = URL(location)
@@ -529,7 +541,7 @@ class BaseClient:
 
         # Handle malformed 'Location' headers that are "absolute" form, have no host.
         # See: https://github.com/encode/httpx/issues/771
-        if url.scheme and not url.host:
+        if url.scheme in ("http", "https") and not url.host:
             url = url.copy_with(host=request.url.host)
 
         # Facilitate relative 'Location' headers, as allowed by RFC 7231.

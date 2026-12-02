@@ -445,3 +445,229 @@ async def test_async_invalid_redirect():
             await client.get(
                 "http://example.org/invalid_redirect", follow_redirects=True
             )
+
+
+@pytest.mark.parametrize(
+    ("start_url", "location", "expect_sni"),
+    [
+        ("https://example.org/start", "/next", True),
+        ("http://example.org/start", "https://example.org/next", True),
+        ("https://example.org/start", "https://other.example/next", False),
+        ("https://example.org/start", "http://example.org/next", False),
+    ],
+)
+def test_redirect_sanitizes_extensions(
+    start_url: str, location: str, expect_sni: bool
+) -> None:
+    seen_extensions: list[dict[str, typing.Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_extensions.append(dict(request.extensions))
+        if request.url.path == "/start":
+            return httpx.Response(302, headers={"location": location})
+        return httpx.Response(200)
+
+    request = httpx.Request(
+        "GET",
+        start_url,
+        extensions={
+            "target": b"/custom-target",
+            "sni_hostname": b"pinned.example",
+            "custom": "keep",
+        },
+    )
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        response = client.send(request, follow_redirects=True)
+
+    assert response.status_code == 200
+    assert request.extensions["target"] == b"/custom-target"
+    assert request.extensions["sni_hostname"] == b"pinned.example"
+    redirect_ext = seen_extensions[1]
+    assert "target" not in redirect_ext
+    assert redirect_ext["custom"] == "keep"
+    if expect_sni:
+        assert redirect_ext["sni_hostname"] == b"pinned.example"
+    else:
+        assert "sni_hostname" not in redirect_ext
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("start_url", "location", "expect_sni"),
+    [
+        ("https://example.org/start", "/next", True),
+        ("http://example.org/start", "https://example.org/next", True),
+        ("https://example.org/start", "https://other.example/next", False),
+        ("https://example.org/start", "http://example.org/next", False),
+    ],
+)
+async def test_async_redirect_sanitizes_extensions(
+    start_url: str, location: str, expect_sni: bool
+) -> None:
+    seen_extensions: list[dict[str, typing.Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_extensions.append(dict(request.extensions))
+        if request.url.path == "/start":
+            return httpx.Response(302, headers={"location": location})
+        return httpx.Response(200)
+
+    request = httpx.Request(
+        "GET",
+        start_url,
+        extensions={
+            "target": b"/custom-target",
+            "sni_hostname": b"pinned.example",
+            "custom": "keep",
+        },
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        response = await client.send(request, follow_redirects=True)
+
+    assert response.status_code == 200
+    redirect_ext = seen_extensions[1]
+    assert "target" not in redirect_ext
+    assert redirect_ext["custom"] == "keep"
+    if expect_sni:
+        assert redirect_ext["sni_hostname"] == b"pinned.example"
+    else:
+        assert "sni_hostname" not in redirect_ext
+
+
+def test_redirect_non_http_hostless_scheme_preserves_uri() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(302, headers={"location": "mailto:user@example.com"})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        response = client.get("https://example.org/start", follow_redirects=False)
+
+    assert response.next_request is not None
+    assert str(response.next_request.url) == "mailto:user@example.com"
+    assert response.next_request.url.host == ""
+
+
+@pytest.mark.anyio
+async def test_async_redirect_non_http_hostless_scheme_preserves_uri() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(302, headers={"location": "mailto:user@example.com"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        response = await client.get("https://example.org/start", follow_redirects=False)
+
+    assert response.next_request is not None
+    assert str(response.next_request.url) == "mailto:user@example.com"
+    assert response.next_request.url.host == ""
+
+
+@pytest.mark.parametrize(
+    ("raw_headers", "expected_url", "expect_auth"),
+    [
+        (
+            [(b"location", b"  https://other.example/ok  ")],
+            "https://other.example/ok",
+            False,
+        ),
+        (
+            [(b"location", b"\thttps://other.example/ok\t")],
+            "https://other.example/ok",
+            False,
+        ),
+        (
+            [(b"location", b" \t/relative\t ")],
+            "https://example.org/relative",
+            True,
+        ),
+        (
+            [
+                (b"location", b" https://other.example/ok"),
+                (b"location", b"https://other.example/ok\t"),
+            ],
+            "https://other.example/ok",
+            False,
+        ),
+    ],
+)
+def test_redirect_location_ows_and_identical_duplicates(
+    raw_headers: list[tuple[bytes, bytes]], expected_url: str, expect_auth: bool
+) -> None:
+    seen_requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_requests.append(request)
+        if request.url.path == "/start":
+            return httpx.Response(302, headers=raw_headers)
+        return httpx.Response(200)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        response = client.get(
+            "https://example.org/start",
+            headers={"Authorization": "Bearer secret"},
+            follow_redirects=True,
+        )
+
+    assert response.status_code == 200
+    assert str(response.url) == expected_url
+    assert ("authorization" in seen_requests[1].headers) is expect_auth
+
+
+@pytest.mark.anyio
+async def test_async_redirect_location_ows() -> None:
+    seen_requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_requests.append(request)
+        if request.url.path == "/start":
+            return httpx.Response(
+                302, headers=[(b"location", b" \thttps://other.example/ok\t ")]
+            )
+        return httpx.Response(200)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        response = await client.get(
+            "https://example.org/start",
+            headers={"Authorization": "Bearer secret"},
+            follow_redirects=True,
+        )
+
+    assert response.status_code == 200
+    assert str(response.url) == "https://other.example/ok"
+    assert "authorization" not in seen_requests[1].headers
+
+
+@pytest.mark.parametrize(
+    "raw_headers",
+    [
+        [
+            (b"location", b"https://a.example/one"),
+            (b"location", b"https://b.example/two"),
+        ],
+        [(b"location", b"\x0bhttps://other.example/ok")],
+        [(b"location", b"\x0chttps://other.example/ok")],
+        [(b"location", b"https://other.example/\tok")],
+    ],
+)
+def test_redirect_conflicting_and_non_ows_control_location_rejected(
+    raw_headers: list[tuple[bytes, bytes]],
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(302, headers=raw_headers)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(httpx.RemoteProtocolError):
+            client.get("https://example.org/start", follow_redirects=True)
+
+
+@pytest.mark.anyio
+async def test_async_redirect_conflicting_location_rejected() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            302,
+            headers=[
+                (b"location", b"https://a.example/one"),
+                (b"location", b"https://b.example/two"),
+            ],
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(httpx.RemoteProtocolError):
+            await client.get("https://example.org/start", follow_redirects=True)

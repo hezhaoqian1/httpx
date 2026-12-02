@@ -136,9 +136,10 @@ AUTHORITY_REGEX = re.compile(
         host=r"(?:\[[^\[\]]*\]|[^:@\[\]]*)",  # Either an IPv6 address enclosed
         # within square brackets, or any character sequence excluding
         # ':', '@', '[', or ']'.
-        port=".*",  # Any character sequence.
+        port=r"[^@\[\]]*",  # Exclude '@'/'['/'']' to prevent userinfo backtracking.
     )
 )
+_HOSTPORT_REGEX = re.compile(r"(\[[^\[\]]*\]|[^:@\[\]]*)(?::([^@\[\]]*))?")
 
 
 # If we call urlparse with an individual component, then we need to regex
@@ -538,11 +539,23 @@ def _parse_url_parts(
     return scheme, rest[:slash], rest[slash:], query, frag
 
 
+def _mask_authority_credentials(authority: str) -> str:
+    userinfo, sep, hostport = authority.rpartition("@")
+    if not sep:
+        return authority
+    username, colon, _ = userinfo.partition(":")
+    if colon:
+        return f"{username}:[secure]@{hostport}"
+    return authority
+
+
 def _parse_authority(authority: str) -> tuple[str | None, str, str | None]:
     if not authority:
         return None, "", None
     if "\\" in authority:
-        raise InvalidURL(f"Invalid authority: {authority!r}")
+        raise InvalidURL(
+            f"Invalid authority: {_mask_authority_credentials(authority)!r}"
+        )
     if (
         "@" not in authority
         and ":" not in authority
@@ -550,13 +563,14 @@ def _parse_authority(authority: str) -> tuple[str | None, str, str | None]:
         and "]" not in authority
     ):
         return None, authority, None
-    authority_match = AUTHORITY_REGEX.fullmatch(authority)
-    if authority_match is None:
-        raise InvalidURL(f"Invalid authority: {authority!r}")
-    auth_userinfo: str | None = authority_match.group(1)
-    auth_host: str | None = authority_match.group(2)
-    auth_port: str | None = authority_match.group(3)
-    return auth_userinfo, auth_host or "", auth_port
+    raw_userinfo, has_at, hostport = authority.rpartition("@")
+    auth_userinfo: str | None = raw_userinfo if has_at else None
+    hostport_match = _HOSTPORT_REGEX.fullmatch(hostport)
+    if hostport_match is None:
+        raise InvalidURL(
+            f"Invalid authority: {_mask_authority_credentials(authority)!r}"
+        )
+    return auth_userinfo, hostport_match.group(1) or "", hostport_match.group(2)
 
 
 def urlparse(url: str = "", **kwargs: str | None) -> ParseResult:

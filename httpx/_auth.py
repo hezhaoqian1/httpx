@@ -645,9 +645,9 @@ class NetRCAuth(Auth):
 
         self._netrc_info = netrc.netrc(file)
         self._hosts: dict[str, tuple[str, str | None, str | None]] = {
-            _normalize_netrc_host(host): auth_tuple
+            normalized: auth_tuple
             for host, auth_tuple in self._netrc_info.hosts.items()
-            if host != "default"
+            if host != "default" and (normalized := _normalize_netrc_host(host))
         }
 
     def auth_flow(self, request: Request) -> typing.Generator[Request, Response, None]:
@@ -657,6 +657,9 @@ class NetRCAuth(Auth):
             .removesuffix(".")
             .lower()
         )
+        if not host:
+            yield request
+            return
         auth_info = self._hosts.get(host)
         if auth_info is None:
             auth_info = self._netrc_info.hosts.get("default")

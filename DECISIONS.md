@@ -266,6 +266,15 @@ User directives logged:
    - **Part B (`#55..#59`, 5/5 1st-Try `APPROVE`)**: Cut & verified `#55` (`cd20c36`), `#56` (`e96a2ba`), `#57` (`39dcacc`), `#58` (`acf87e9`), and `#59` (`120aeaf`) directly on `origin/master@e347fb5` (all passing `ruff`, `mypy httpx tests` 60 files, 100% modified-line stmt+branch coverage, targeted pytest, `0` CRLF across `benchmarks/lab/patches/*.patch`).
 5. **Wave 34 Direction (Auto-Started, Strictly Local Commits Only)**: Scout remaining `httpx`-owned perf hotspots on `ebe8aa5` via `30e37cb1` (`URL.__init__` / `Response.__init__` / `MultipartStream` / transport response wrapping) and cut next standalone local `upstream/*` PR batch `#60..#64`.
 
+## 2026-12-02 18:07 (+08:00) — Wave 34 Completion (`PR-59A..PR-59B` + `#60..#64` & Amended `#38`/`#53` = 64 Standalone Branches) & Wave 35 Direction
+1. **Strict Local-Only Push Pause Maintained**: Zero `git push` executed across `ai-lab/httpx-hardening`, `upstream/*`, or `origin`; all commits stay strictly local until the user explicitly confirms GitHub auth is fixed and requests pushing.
+2. **Wave 34 Complete (9/9 `7a97d618` `VERDICT: APPROVE`, `4,794 passed / 1 skipped / 0 failed` Offline, 64 Standalone `upstream/*` Branches)**:
+   - **Part A (`PR-59A..PR-59B` + Loopback Check)**: `a23c554` (`encode_urlencoded_data` `1.59–2.24×`, Sync/Async `POST(data=...)` `1.17–1.43×`, 5/5 rounds), `27706ca` (`Cookies` init/scope/set + lazy thread-safe `@property _extracting_host` `1.89–2.76×`, 3/3 isolated-worktree rounds, `294 passed` across 27 cookie/redirect suites, **`4,794 passed / 1 skipped / 0 failed`**); 3-round `bench_e2e_loopback.py` confirmed 0 regressions.
+   - **Part B (`#60..#64` + Amended `#38`/`#53`, 7/7 1st-Try `APPROVE`)**: Cut & verified `#60` (`591f1de`), `#61` (`bab571b`), `#62` (`6349927`), `#63` (`4f837af`), `#64` (`b0062d9`) directly on `origin/master@e347fb5`, and folded `PR-58X1` into `#38` (`753a96c`) and `PR-58X2` into `#53` (`b63a55c`), all passing `ruff`, `mypy httpx tests` (60 files, 0 issues), 100% modified-line branch coverage, targeted pytest, and `0` CRLF across `benchmarks/lab/patches/*.patch`.
+3. **Wave 35 Direction (Auto-Started from `30e37cb1` Live-Reproduced Audit, Strictly Local Commits Only)**:
+   - **Part A (`PR-60A..PR-60C`)**: Fix all 4 live-reproduced bugs on `27706ca` RED-first (`PR-60A`: same-response `Set-Cookie` set-then-revoke order reversal + empty nested dict leak in `_try_extract_strict_cookies`; `PR-60B`: mismatched `SyncByteStream` & suspended sync-generator leaks across `AsyncClient` / `ASGITransport` / `AsyncHTTPTransport`; `PR-60C`: non-`str` return from callable `Response.default_encoding`).
+   - **Part B (`#65..#69`)**: Cut 5 new disjoint standalone local `upstream/*` branches on `origin/master@e347fb5` (`fix-oneshot-and-nonseekable-stream-replay`, `fix-sni-hostname-validation-parity`, `fix-url-conflicting-kwargs-and-colon-smuggling`, `fix-asgi-upload-errors-and-chunk-validation`, `fix-cookies-and-headers-mapping-equality`).
+
 
 
 

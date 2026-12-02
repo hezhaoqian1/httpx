@@ -201,3 +201,69 @@ def test_wsgi_server_protocol():
     assert response.status_code == 200
     assert response.text == "success"
     assert server_protocol == "HTTP/1.1"
+
+
+def test_wsgi_snapshots_mutable_chunks_and_rejects_invalid_chunk_types():
+    # Mutable bytearray and memoryview chunks reused by app must be snapshotted.
+    def reused_buffer_app(environ, start_response):
+        start_response("200 OK", [("Content-Type", "text/plain")])
+        buf = bytearray(b"first")
+        yield buf
+        buf[:] = b"secon"
+        yield memoryview(buf)
+        buf[:] = b"XXXXX"
+
+    transport = httpx.WSGITransport(app=reused_buffer_app)
+    with httpx.Client(transport=transport, base_url="http://testserver") as client:
+        response = client.get("/")
+    assert response.content == b"firstsecon"
+
+    # Leading invalid chunk raises TypeError and closes WSGI result iterable.
+    closed = False
+
+    class BadLeadingResult:
+        def __iter__(self):
+            yield "not-bytes"
+
+        def close(self):
+            nonlocal closed
+            closed = True
+
+    def bad_leading_app(environ, start_response):
+        start_response("200 OK", [("Content-Type", "text/plain")])
+        return BadLeadingResult()
+
+    with httpx.Client(
+        transport=httpx.WSGITransport(app=bad_leading_app),
+        base_url="http://testserver",
+    ) as client:
+        with pytest.raises(TypeError, match="Expected bytes or bytes-like object"):
+            client.get("/")
+    assert closed is True
+
+    # Trailing invalid chunk also raises TypeError.
+    def bad_trailing_app(environ, start_response):
+        start_response("200 OK", [("Content-Type", "text/plain")])
+        yield b"ok"
+        yield "bad"
+
+    with httpx.Client(
+        transport=httpx.WSGITransport(app=bad_trailing_app),
+        base_url="http://testserver",
+    ) as client:
+        with pytest.raises(TypeError, match="Expected bytes or bytes-like object"):
+            client.get("/")
+
+
+def test_wsgi_rejects_async_request_stream_eagerly():
+    class AsyncOnlyStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b"async"  # pragma: no cover
+
+    transport = httpx.WSGITransport(app=application_factory([b"Hello, World!"]))
+    request = httpx.Request("POST", "http://testserver/", stream=AsyncOnlyStream())
+    with pytest.raises(
+        RuntimeError,
+        match="Attempted to send an async request with a WSGITransport instance.",
+    ):
+        transport.handle_request(request)

@@ -13,15 +13,22 @@ if typing.TYPE_CHECKING:
     from _typeshed import OptExcInfo  # pragma: no cover
     from _typeshed.wsgi import WSGIApplication  # pragma: no cover
 
-_T = typing.TypeVar("_T")
-
-
 __all__ = ["WSGITransport"]
 
 
-def _skip_leading_empty_chunks(body: typing.Iterable[_T]) -> typing.Iterable[_T]:
+def _snapshot_bytes(chunk: object) -> bytes:
+    if isinstance(chunk, (bytes, bytearray, memoryview)):
+        return bytes(chunk)
+    raise TypeError(f"Expected bytes or bytes-like object, got {type(chunk).__name__}.")
+
+
+def _skip_leading_empty_chunks(
+    body: typing.Iterable[bytes],
+) -> typing.Iterable[bytes]:
     body = iter(body)
     for chunk in body:
+        if type(chunk) is not bytes:
+            chunk = _snapshot_bytes(chunk)
         if chunk:
             return itertools.chain([chunk], body)
     return []
@@ -30,10 +37,16 @@ def _skip_leading_empty_chunks(body: typing.Iterable[_T]) -> typing.Iterable[_T]
 class WSGIByteStream(SyncByteStream):
     def __init__(self, result: typing.Iterable[bytes]) -> None:
         self._close = getattr(result, "close", None)
-        self._result = _skip_leading_empty_chunks(result)
+        try:
+            self._result = _skip_leading_empty_chunks(result)
+        except BaseException:
+            self.close()
+            raise
 
     def __iter__(self) -> typing.Iterator[bytes]:
         for part in self._result:
+            if type(part) is not bytes:
+                part = _snapshot_bytes(part)
             yield part
 
     def close(self) -> None:
@@ -89,6 +102,11 @@ class WSGITransport(BaseTransport):
         self.wsgi_errors = wsgi_errors
 
     def handle_request(self, request: Request) -> Response:
+        if not isinstance(request.stream, SyncByteStream):
+            raise RuntimeError(
+                "Attempted to send an async request with a WSGITransport instance."
+            )
+
         request.read()
         wsgi_input = io.BytesIO(request.content)
 

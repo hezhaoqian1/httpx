@@ -3334,6 +3334,26 @@ class _StrictCookieJar(CookieJar):
         extracting_host.host = raw_host
         extracting_host.is_secure = is_secure
         try:
+            if (
+                type(self).make_cookies is _STDLIB_MAKE_COOKIES
+                and "make_cookies" not in self.__dict__
+                and not getattr(self.__dict__.get("_policy"), "rfc2965", False)
+            ):
+                headers = response.info()
+                ns_hdrs = headers.get_all("Set-Cookie", []) or []
+                if len(ns_hdrs) > 1 and not headers.get_all("Set-Cookie2", []):
+                    with _cookie_jar_lock(self):
+                        for hdr in ns_hdrs:
+                            super().extract_cookies(
+                                typing.cast(
+                                    "HTTPResponse",
+                                    _FastCookieCompatResponse(
+                                        _CookieHeadersInfo([hdr], [])
+                                    ),
+                                ),
+                                request,
+                            )
+                    return
             super().extract_cookies(response, request)
         finally:
             extracting_host.host = prev_host
@@ -3406,6 +3426,11 @@ class _StrictCookieJar(CookieJar):
                             next_expiry = exp
             for domain, path, name in expired:
                 super().clear(domain, path, name)
+                by_path = cookies_by_domain[domain]
+                if not by_path[path]:
+                    del by_path[path]
+                    if not by_path:
+                        del cookies_by_domain[domain]
             self._next_expiry = next_expiry
 
     def clear(
@@ -3451,7 +3476,16 @@ class _StrictCookieJar(CookieJar):
                     if existing is not None and existing.secure:
                         return
             super().clear(domain, path, name)
-            if domain is None and path is None and name is None:
+            cookies_by_domain_after: dict[str, dict[str, dict[str, Cookie]]] = (
+                self.__dict__["_cookies"]
+            )
+            if domain is not None and path is not None:
+                by_path = cookies_by_domain_after[domain]
+                if name is not None and not by_path[path]:
+                    del by_path[path]
+                if not by_path:
+                    del cookies_by_domain_after[domain]
+            if not cookies_by_domain_after:
                 self._next_expiry = None
 
 
@@ -3986,8 +4020,7 @@ class Cookies(typing.MutableMapping[str, str]):
         default_path: str | None = None
         now = int(time.time())
 
-        to_clear: list[tuple[str, str, str]] = []
-        to_set: list[Cookie] = []
+        ops: list[tuple[str, str, str] | Cookie] = []
 
         for raw_header in raw_set_cookie:
             try:
@@ -4131,7 +4164,7 @@ class Cookies(typing.MutableMapping[str, str]):
                     )
                 else:
                     clear_domain = raw_host
-                to_clear.append((clear_domain, path, name))
+                ops.append((clear_domain, path, name))
                 continue
 
             if domain_attr is not None:
@@ -4171,7 +4204,7 @@ class Cookies(typing.MutableMapping[str, str]):
             if not domain_specified:
                 rest["_httpx_host"] = raw_host
 
-            to_set.append(
+            ops.append(
                 Cookie(
                     0,
                     name,
@@ -4197,40 +4230,44 @@ class Cookies(typing.MutableMapping[str, str]):
             cookies_by_domain: dict[str, dict[str, dict[str, Cookie]]] = jar.__dict__[
                 "_cookies"
             ]
-            for clear_domain, clear_path, clear_name in to_clear:
-                by_path = cookies_by_domain.get(clear_domain)
-                if by_path is None:
-                    continue
-                by_name = by_path.get(clear_path)
-                if by_name is None:
-                    continue
-                if not is_https:
-                    existing = by_name.get(clear_name)
-                    if existing is not None and existing.secure:
+            for op in ops:
+                if isinstance(op, Cookie):
+                    if not is_https and _is_blocked_by_secure_cookie(
+                        cookies_by_domain, op
+                    ):
                         continue
-                by_name.pop(clear_name, None)
-
-            for cookie in to_set:
-                if not is_https and _is_blocked_by_secure_cookie(
-                    cookies_by_domain, cookie
-                ):
-                    continue
-                by_path = cookies_by_domain.get(cookie.domain)
-                if by_path is None:
-                    cookies_by_domain[cookie.domain] = {
-                        cookie.path: {cookie.name: cookie}
-                    }
-                else:
-                    by_name = by_path.get(cookie.path)
-                    if by_name is None:
-                        by_path[cookie.path] = {cookie.name: cookie}
+                    by_path = cookies_by_domain.get(op.domain)
+                    if by_path is None:
+                        cookies_by_domain[op.domain] = {op.path: {op.name: op}}
                     else:
-                        by_name[cookie.name] = cookie
-                exp = cookie.expires
-                if exp is not None and (
-                    jar._next_expiry is None or exp < jar._next_expiry
-                ):
-                    jar._next_expiry = exp
+                        by_name = by_path.get(op.path)
+                        if by_name is None:
+                            by_path[op.path] = {op.name: op}
+                        else:
+                            by_name[op.name] = op
+                    exp = op.expires
+                    if exp is not None and (
+                        jar._next_expiry is None or exp < jar._next_expiry
+                    ):
+                        jar._next_expiry = exp
+                else:
+                    clear_domain, clear_path, clear_name = op
+                    by_path = cookies_by_domain.get(clear_domain)
+                    if by_path is None:
+                        continue
+                    by_name = by_path.get(clear_path)
+                    if by_name is None:
+                        continue
+                    if not is_https:
+                        existing = by_name.get(clear_name)
+                        if existing is not None and existing.secure:
+                            continue
+                    if by_name.pop(clear_name, None) is not None and not by_name:
+                        del by_path[clear_path]
+                        if not by_path:
+                            del cookies_by_domain[clear_domain]
+            if not cookies_by_domain:
+                jar._next_expiry = None
 
         return True
 

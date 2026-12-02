@@ -3656,6 +3656,7 @@ _COOKIE_NAME_MATCH = re.compile(
     re.ASCII,
 ).match
 _COOKIE_VALUE_FORBIDDEN_SEARCH = re.compile(r"[\x00-\x1f\x7f;]").search
+_COOKIE_DOMAIN_FORBIDDEN_SEARCH = re.compile(r"[\x00-\x20\x7f;]").search
 
 
 def _validate_cookie_name_value(name: str, value: str) -> None:
@@ -4609,10 +4610,15 @@ class Cookies(typing.MutableMapping[str, str]):
         Set a cookie value by name. May optionally include domain and path.
         """
         _validate_cookie_name_value(name, value)
-        if domain or type(domain) is not str:
+        if type(domain) is not str or domain:
             domain = _normalize_cookie_domain(domain)
-        if type(path) is not str and not isinstance(path, str):
-            raise TypeError(f"Cookie path must be str, got {type(path).__name__}.")
+            if _COOKIE_DOMAIN_FORBIDDEN_SEARCH(domain) is not None:
+                raise ValueError(f"Invalid cookie domain: {domain!r}.")
+        if type(path) is not str or path != "/":
+            if not isinstance(path, str):
+                raise TypeError(f"Cookie path must be str, got {type(path).__name__}.")
+            if _COOKIE_VALUE_FORBIDDEN_SEARCH(path) is not None:
+                raise ValueError(f"Invalid cookie path: {path!r}.")
         cookie = _make_fast_cookie(
             name,
             value,

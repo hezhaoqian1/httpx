@@ -966,7 +966,7 @@ class HTTPTransport(BaseTransport):
                 raise ConnectError(f"Invalid proxy port: {self._proxy_port}")
             extensions = _normalize_request_extensions(
                 request.extensions,
-                clamp_negative=False,
+                clamp_negative=True,
                 strip_sni_hostname=self._proxy_scheme == "https",
             )
             raw_headers = request.headers.raw

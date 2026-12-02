@@ -189,10 +189,12 @@ async def _aclose_stream_iter(
                 await aclose()
 
 
-def _is_known_encoding(encoding: str) -> bool:
+def _is_known_encoding(encoding: object) -> bool:
     """
     Return `True` if `encoding` is a known text codec usable with `TextDecoder`.
     """
+    if not isinstance(encoding, str):
+        return False
     try:
         codec_info = codecs.lookup(encoding)
     except (LookupError, ValueError):
@@ -1644,7 +1646,8 @@ class Response:
                     detected = self.default_encoding(self._content)
                     encoding = (
                         detected
-                        if detected
+                        if isinstance(detected, str)
+                        and detected
                         and (
                             detected in _FAST_TEXT_ENCODINGS
                             or _is_known_encoding(detected)

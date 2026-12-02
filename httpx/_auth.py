@@ -19,6 +19,28 @@ if typing.TYPE_CHECKING:  # pragma: no cover
 __all__ = ["Auth", "BasicAuth", "DigestAuth", "FunctionAuth", "NetRCAuth"]
 
 
+def _resolve_digest_target(request: Request) -> bytes:
+    target = request.extensions.get("target")
+    if target is None:
+        return request.url.raw_path
+    if isinstance(target, bytes):
+        path = target
+    elif isinstance(target, str):
+        try:
+            path = target.encode("ascii")
+        except UnicodeEncodeError as exc:
+            raise ProtocolError(
+                "Invalid character in Digest auth field", request=request
+            ) from exc
+    else:
+        raise ProtocolError("Invalid character in Digest auth field", request=request)
+    if not path or any(
+        byte <= 0x20 or byte >= 0x7F or byte in (0x22, 0x5C) for byte in path
+    ):
+        raise ProtocolError("Invalid character in Digest auth field", request=request)
+    return path
+
+
 class Auth:
     """
     Base class for all authentication schemes.
@@ -262,7 +284,7 @@ class DigestAuth(Auth):
 
         A1 = b":".join((self._username, challenge.realm, self._password))
 
-        path = request.url.raw_path
+        path = _resolve_digest_target(request)
         A2 = b":".join((request.method.encode(), path))
         # TODO: implement auth-int
         HA2 = digest(A2)

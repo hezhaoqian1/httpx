@@ -770,3 +770,63 @@ def test_sync_auth() -> None:
 
     assert response.status_code == 200
     assert response.json() == {"auth": "sync-auth"}
+
+
+@pytest.mark.parametrize("target", [b"/raw/path?a=1", "/str/target?b=2"])
+@pytest.mark.anyio
+async def test_digest_auth_honors_target_extension_sync_and_async(
+    target: bytes | str,
+) -> None:
+    expected_uri = target.decode("ascii") if isinstance(target, bytes) else target
+    seen_auths: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "Authorization" not in request.headers:
+            return httpx.Response(
+                401,
+                headers={
+                    "WWW-Authenticate": (
+                        'Digest realm="example", nonce="n1", qop="auth", '
+                        "algorithm=SHA-256"
+                    )
+                },
+            )
+        seen_auths.append(request.headers["Authorization"])
+        return httpx.Response(200)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as aclient:
+        req = aclient.build_request(
+            "GET", "https://example.org/ignored", extensions={"target": target}
+        )
+        resp = await aclient.send(req, auth=httpx.DigestAuth("user", "pass"))
+    assert resp.status_code == 200
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as sclient:
+        sreq = sclient.build_request(
+            "GET", "https://example.org/ignored", extensions={"target": target}
+        )
+        sresp = sclient.send(sreq, auth=httpx.DigestAuth("user", "pass"))
+    assert sresp.status_code == 200
+
+    assert len(seen_auths) == 2
+    for header in seen_auths:
+        assert f'uri="{expected_uri}"' in header
+
+
+@pytest.mark.parametrize(
+    "bad_target",
+    [b"", "", b"/bad path", b'/bad"quote', b"/bad\\slash", "/café", 123],
+)
+def test_digest_auth_rejects_invalid_target_extension(bad_target: typing.Any) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            401,
+            headers={"WWW-Authenticate": 'Digest realm="example", nonce="n1"'},
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        req = client.build_request(
+            "GET", "https://example.org/", extensions={"target": bad_target}
+        )
+        with pytest.raises(httpx.ProtocolError):
+            client.send(req, auth=httpx.DigestAuth("user", "pass"))

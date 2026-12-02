@@ -1,4 +1,5 @@
 import http
+from http.cookiejar import CookieJar
 
 import pytest
 
@@ -96,3 +97,36 @@ def test_cookies_repr():
         "<Cookies[<Cookie foo=bar for http://blah.com />,"
         " <Cookie fizz=buzz for http://hello.com />]>"
     )
+
+
+def test_cookies_contains_and_equality_with_conflicts_and_lockless_jar() -> None:
+    c1 = httpx.Cookies()
+    c1.set("sid", "v1", domain="a.example.com", path="/")
+    c1.set("sid", "v2", domain="b.example.com", path="/")
+
+    c2 = httpx.Cookies()
+    c2.set("sid", "v2", domain="b.example.com", path="/")
+    c2.set("sid", "v1", domain="a.example.com", path="/")
+
+    c3 = httpx.Cookies()
+    c3.set("sid", "v1", domain="a.example.com", path="/")
+
+    assert "sid" in c1
+    assert "missing" not in c1
+    assert (123 in c1) is False  # type: ignore[comparison-overlap]
+
+    assert c1 == c1
+    assert c1 == c2
+    assert c1 != c3
+    assert c1 != {"sid": "v1"}
+    assert c1 != {"sid": "v1", "other": "v2"}
+    assert c3 == {"sid": "v1"}
+    assert (c3 == 123) is False
+
+    # Lockless CookieJar subclass exercises nullcontext fallback
+    jar = CookieJar()
+    lockless = httpx.Cookies(jar)
+    lockless.set("k", "v")
+    delattr(jar, "_cookies_lock")
+    assert "k" in lockless
+    assert lockless == {"k": "v"}

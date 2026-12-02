@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import codecs
+import contextlib
 import datetime
 import email.message
 import json as jsonlib
@@ -354,10 +355,22 @@ class Headers(typing.MutableMapping[str, str]):
         return len(self._list)
 
     def __eq__(self, other: typing.Any) -> bool:
-        try:
-            other_headers = Headers(other)
-        except ValueError:
+        if other is None or isinstance(other, (str, bytes, bytearray, memoryview)):
             return False
+        self_encoding = self.encoding
+        if isinstance(other, Headers):
+            other_headers = other
+        else:
+            try:
+                other_headers = Headers(other, encoding=self_encoding)
+            except (ValueError, TypeError):
+                return False
+
+        if self_encoding != other_headers.encoding:
+            try:
+                return sorted(self.multi_items()) == sorted(other_headers.multi_items())
+            except UnicodeDecodeError:
+                return False
 
         self_list = [(key, value) for _, key, value in self._list]
         other_list = [(key, value) for _, key, value in other_headers._list]
@@ -509,7 +522,11 @@ class Request:
         for name, value in state.items():
             setattr(self, name, value)
         self.extensions = {}
-        self.stream = UnattachedStream()
+        self.stream = (
+            ByteStream(self._content)
+            if hasattr(self, "_content")
+            else UnattachedStream()
+        )
 
 
 class Response:
@@ -1076,6 +1093,13 @@ class Response:
                 await self.stream.aclose()
 
 
+def _cookie_jar_lock(jar: CookieJar) -> typing.ContextManager[typing.Any]:
+    lock: typing.ContextManager[typing.Any] | None = getattr(jar, "_cookies_lock", None)
+    if lock is not None:
+        return lock
+    return contextlib.nullcontext()
+
+
 class Cookies(typing.MutableMapping[str, str]):
     """
     HTTP Cookies, as a mutable mapping.
@@ -1219,6 +1243,12 @@ class Cookies(typing.MutableMapping[str, str]):
     def __delitem__(self, name: str) -> None:
         return self.delete(name)
 
+    def __contains__(self, name: object) -> bool:
+        if not isinstance(name, str):
+            return False
+        with _cookie_jar_lock(self.jar):
+            return any(cookie.name == name for cookie in self.jar)
+
     def __len__(self) -> int:
         return len(self.jar)
 
@@ -1229,6 +1259,30 @@ class Cookies(typing.MutableMapping[str, str]):
         for _ in self.jar:
             return True
         return False
+
+    def __eq__(self, other: object) -> bool:
+        if self is other:
+            return True
+        if isinstance(other, Cookies):
+            with _cookie_jar_lock(self.jar):
+                self_items = [(c.domain, c.path, c.name, c.value) for c in self.jar]
+            with _cookie_jar_lock(other.jar):
+                other_items = [(c.domain, c.path, c.name, c.value) for c in other.jar]
+            return len(self_items) == len(other_items) and set(self_items) == set(
+                other_items
+            )
+        if isinstance(other, Mapping):
+            with _cookie_jar_lock(self.jar):
+                self_cookies = list(self.jar)
+            if len(self_cookies) != len(other):
+                return False
+            self_map: dict[str, str] = {}
+            for cookie in self_cookies:
+                if cookie.name in self_map:
+                    return False
+                self_map[cookie.name] = "" if cookie.value is None else cookie.value
+            return self_map == dict(other)
+        return NotImplemented
 
     def __repr__(self) -> str:
         cookies_repr = ", ".join(

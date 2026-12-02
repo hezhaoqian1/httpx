@@ -239,3 +239,19 @@ def test_request_params():
 
     request = httpx.Request("GET", "http://example.com?a=1", params={})
     assert str(request.url) == "http://example.com"
+
+
+@pytest.mark.anyio
+async def test_pickled_buffered_request_restores_replayable_bytestream() -> None:
+    request = httpx.Request("POST", "http://example.org", content=b"hello pickle")
+    unpickled = pickle.loads(pickle.dumps(request))
+    assert isinstance(unpickled.stream, httpx.ByteStream)
+    assert b"".join(unpickled.stream) == b"hello pickle"
+    assert b"".join([c async for c in unpickled.stream]) == b"hello pickle"
+
+    def _echo(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=req.read())
+
+    with httpx.Client(transport=httpx.MockTransport(_echo)) as client:
+        resp = client.send(unpickled)
+        assert resp.content == b"hello pickle"

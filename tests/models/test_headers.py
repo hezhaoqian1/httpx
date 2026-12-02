@@ -217,3 +217,23 @@ def test_parse_header_links(value, expected):
 def test_parse_header_links_no_link():
     all_links = httpx.Response(200).links
     assert all_links == {}
+
+
+def test_headers_equality_non_ascii_and_cross_encoding() -> None:
+    h_utf8 = httpx.Headers({"x-msg": "café"}, encoding="utf-8")
+    h_latin1 = httpx.Headers({"x-msg": "café"}, encoding="latin-1")
+
+    assert h_utf8 == {"x-msg": "café"}
+    assert h_utf8 == [("x-msg", "café")]
+    assert h_utf8 == h_latin1
+    assert (h_utf8 == None) is False  # noqa: E711
+    assert (h_utf8 == "x-msg: café") is False
+    assert (h_utf8 == b"x-msg: cafe") is False
+    assert (httpx.Headers() == bytearray()) is False
+    assert (httpx.Headers() == memoryview(b"")) is False
+    assert (h_utf8 == 123) is False
+
+    # Invalid raw UTF-8 bytes compared against a different-encoding Headers -> False
+    h_bad_utf8 = httpx.Headers([(b"x-bin", b"\xff")], encoding="utf-8")
+    h_ascii = httpx.Headers({"x-bin": "x"}, encoding="ascii")
+    assert (h_bad_utf8 == h_ascii) is False

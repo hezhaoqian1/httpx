@@ -38,8 +38,8 @@ def get_environment_proxies() -> dict[str, str | None]:
     mounts: dict[str, str | None] = {}
 
     for scheme in ("http", "https", "all"):
-        if proxy_info.get(scheme):
-            hostname = proxy_info[scheme]
+        hostname = proxy_info.get(scheme, "").strip()
+        if hostname:
             mounts[f"{scheme}://"] = (
                 hostname if "://" in hostname else f"http://{hostname}"
             )

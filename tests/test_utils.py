@@ -148,3 +148,18 @@ def test_pattern_priority():
         URLPattern("http://"),
         URLPattern("all://"),
     ]
+
+
+def test_get_environment_proxies_trims_and_skips_whitespace(monkeypatch):
+    monkeypatch.setattr(
+        "httpx._utils.getproxies",
+        lambda: {
+            "http": "  http://127.0.0.1:8080  ",
+            "https": "   ",
+            "all": "  proxy.local:3128\t",
+        },
+    )
+    assert get_environment_proxies() == {
+        "http://": "http://127.0.0.1:8080",
+        "all://": "http://proxy.local:3128",
+    }

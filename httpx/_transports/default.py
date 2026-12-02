@@ -166,6 +166,9 @@ class HTTPTransport(BaseTransport):
                 socket_options=socket_options,
             )
         elif proxy.url.scheme in ("http", "https"):
+            proxy_auth = (
+                None if "proxy-authorization" in proxy.headers else proxy.raw_auth
+            )
             self._pool = httpcore.HTTPProxy(
                 proxy_url=httpcore.URL(
                     scheme=proxy.url.raw_scheme,
@@ -173,7 +176,7 @@ class HTTPTransport(BaseTransport):
                     port=proxy.url.port,
                     target=proxy.url.raw_path,
                 ),
-                proxy_auth=proxy.raw_auth,
+                proxy_auth=proxy_auth,
                 proxy_headers=proxy.headers.raw,
                 ssl_context=ssl_context,
                 proxy_ssl_context=proxy.ssl_context,
@@ -310,6 +313,9 @@ class AsyncHTTPTransport(AsyncBaseTransport):
                 socket_options=socket_options,
             )
         elif proxy.url.scheme in ("http", "https"):
+            proxy_auth = (
+                None if "proxy-authorization" in proxy.headers else proxy.raw_auth
+            )
             self._pool = httpcore.AsyncHTTPProxy(
                 proxy_url=httpcore.URL(
                     scheme=proxy.url.raw_scheme,
@@ -317,7 +323,7 @@ class AsyncHTTPTransport(AsyncBaseTransport):
                     port=proxy.url.port,
                     target=proxy.url.raw_path,
                 ),
-                proxy_auth=proxy.raw_auth,
+                proxy_auth=proxy_auth,
                 proxy_headers=proxy.headers.raw,
                 proxy_ssl_context=proxy.ssl_context,
                 ssl_context=ssl_context,

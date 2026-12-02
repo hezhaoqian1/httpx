@@ -263,3 +263,54 @@ def test_proxy_with_mounts():
 
     transport = client._transport_for_url(httpx.URL("http://example.com"))
     assert transport == proxy_transport
+
+
+def test_proxy_hostless_ssl_context_and_auth_header_dedup():
+    import ssl
+
+    # Hostless proxy URL raises ValueError without leaking credentials.
+    with pytest.raises(ValueError, match="Missing host") as exc_info:
+        httpx.Proxy("http://alice:supersecret@:8080/")
+    assert "supersecret" not in str(exc_info.value)
+
+    # ssl_context must be an ssl.SSLContext and only used with https proxies.
+    with pytest.raises(TypeError, match="ssl_context"):
+        httpx.Proxy("https://proxy.example:8443", ssl_context="not-a-ctx")  # type: ignore[arg-type]
+
+    ctx = ssl.create_default_context()
+    with pytest.raises(ValueError, match="only supported for 'https' proxies"):
+        httpx.Proxy("http://proxy.example:8080", ssl_context=ctx)
+
+    ok_https = httpx.Proxy("https://proxy.example:8443", ssl_context=ctx)
+    assert ok_https.ssl_context is ctx
+
+    # Conflicting explicit auth and Proxy-Authorization header raises ValueError.
+    with pytest.raises(ValueError, match="Cannot specify both proxy 'auth'"):
+        httpx.Proxy(
+            "http://proxy.example:8080",
+            auth=("u", "p"),
+            headers={"Proxy-Authorization": "Basic dTpw"},
+        )
+
+    # URL credentials are suppressed when Proxy-Authorization header is provided,
+    # and empty userinfo is stripped.
+    header_wins = httpx.Proxy(
+        "http://urluser:urlpass@proxy.example:8080",
+        headers={"Proxy-Authorization": "Bearer tok"},
+    )
+    assert header_wins.auth is None
+    assert str(header_wins.url) == "http://proxy.example:8080"
+
+    empty_userinfo = httpx.Proxy("http://:@proxy.example:8080")
+    assert empty_userinfo.auth is None
+    assert str(empty_userinfo.url) == "http://proxy.example:8080"
+
+    # Defense-in-depth when proxy.headers is mutated after construction (Sync & Async).
+    mutated = httpx.Proxy("http://proxy.example:8080", auth=("u", "p"))
+    mutated.headers["Proxy-Authorization"] = "Bearer override"
+    sync_t = httpx.HTTPTransport(proxy=mutated)
+    async_t = httpx.AsyncHTTPTransport(proxy=mutated)
+    assert sync_t._pool._proxy_headers == [(b"Proxy-Authorization", b"Bearer override")]  # type: ignore[attr-defined]
+    assert async_t._pool._proxy_headers == [  # type: ignore[attr-defined]
+        (b"Proxy-Authorization", b"Bearer override")
+    ]

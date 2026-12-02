@@ -213,10 +213,43 @@ class Proxy:
         if url.scheme not in ("http", "https", "socks5", "socks5h"):
             raise ValueError(f"Unknown scheme for proxy URL {url!r}")
 
-        if url.username or url.password:
+        if not url.raw_host:
+            raise ValueError(
+                f"Missing host for proxy URL {url.copy_with(userinfo=None)!r}"
+            )
+
+        if ssl_context is not None:
+            import ssl
+
+            if not isinstance(ssl_context, ssl.SSLContext):
+                raise TypeError(
+                    "Proxy 'ssl_context' must be an ssl.SSLContext instance or None, "
+                    f"got {type(ssl_context).__name__}."
+                )
+            if url.scheme != "https":
+                raise ValueError(
+                    "Proxy 'ssl_context' is only supported for 'https' proxies, "
+                    f"not '{url.scheme}'."
+                )
+
+        has_proxy_auth_header = (
+            url.scheme in ("http", "https") and "proxy-authorization" in headers
+        )
+
+        if auth is not None and has_proxy_auth_header:
+            raise ValueError(
+                "Cannot specify both proxy 'auth' and a 'Proxy-Authorization' header."
+            )
+
+        if url._uri_reference.userinfo:
             # Remove any auth credentials from the URL.
-            auth = (url.username, url.password)
-            url = url.copy_with(username=None, password=None)
+            if (
+                auth is None
+                and not has_proxy_auth_header
+                and (url.username or url.password)
+            ):
+                auth = (url.username, url.password)
+            url = url.copy_with(userinfo=None)
 
         self.url = url
         self.auth = auth

@@ -27,13 +27,22 @@ client = httpx.Client(transport=transport)
 from __future__ import annotations
 
 import contextlib
+import math
 import typing
 from types import TracebackType
 
 if typing.TYPE_CHECKING:
     import ssl  # pragma: no cover
 
+    import httpcore  # pragma: no cover
+
     import httpx  # pragma: no cover
+
+    _SyncStreamBase = httpcore.NetworkStream  # pragma: no cover
+    _SyncBackendBase = httpcore.NetworkBackend  # pragma: no cover
+else:
+    _SyncStreamBase = object
+    _SyncBackendBase = object
 
 from .._config import DEFAULT_LIMITS, Limits, Proxy, create_ssl_context
 from .._exceptions import (
@@ -67,6 +76,10 @@ SOCKET_OPTION = typing.Union[
 ]
 
 __all__ = ["AsyncHTTPTransport", "HTTPTransport"]
+
+# Signed 32-bit millisecond ceiling of poll(2) / Winsock timeval (2**31 - 1 ms);
+# strictly below threading.TIMEOUT_MAX on all supported platforms.
+_MAX_FINITE_TIMEOUT = 2_147_483.0
 
 HTTPCORE_EXC_MAP: dict[type[Exception], type[httpx.HTTPError]] = {}
 
@@ -118,6 +131,135 @@ def map_httpcore_exceptions() -> typing.Iterator[None]:
         raise mapped_exc(message) from exc
 
 
+def _normalize_timeout_extension(
+    extensions: typing.MutableMapping[str, typing.Any],
+) -> typing.MutableMapping[str, typing.Any]:
+    if not extensions:
+        return extensions
+    timeout = extensions.get("timeout")
+    if not isinstance(timeout, typing.Mapping):
+        return extensions
+
+    updated: dict[str, typing.Any] | None = None
+    for key, value in timeout.items():
+        if value is None:
+            continue
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise TypeError(f"Invalid timeout value for {key!r}: {value!r}")
+        if isinstance(value, float) and math.isnan(value):
+            raise ValueError(f"Timeout value for {key!r} must not be NaN.")
+        if value > _MAX_FINITE_TIMEOUT:
+            if updated is None:
+                updated = dict(timeout)
+            updated[key] = None
+        elif value < 0:
+            if updated is None:
+                updated = dict(timeout)
+            updated[key] = 0.0
+
+    if updated is None:
+        return extensions
+
+    normalized = dict(extensions)
+    normalized["timeout"] = updated
+    return normalized
+
+
+class _TimeoutGuardedSyncStream(_SyncStreamBase):
+    __slots__ = ("_stream",)
+
+    def __init__(self, stream: httpcore.NetworkStream) -> None:
+        self._stream = stream
+
+    def read(self, max_bytes: int, timeout: float | None = None) -> bytes:
+        if timeout is not None and timeout <= 0:
+            import httpcore
+
+            raise httpcore.ReadTimeout()
+        return self._stream.read(max_bytes, timeout=timeout)
+
+    def write(self, buffer: bytes, timeout: float | None = None) -> None:
+        if not buffer:
+            return
+        if timeout is not None and timeout <= 0:
+            import httpcore
+
+            raise httpcore.WriteTimeout()
+        self._stream.write(buffer, timeout=timeout)
+
+    def close(self) -> None:
+        self._stream.close()
+
+    def start_tls(
+        self,
+        ssl_context: ssl.SSLContext,
+        server_hostname: str | None = None,
+        timeout: float | None = None,
+    ) -> httpcore.NetworkStream:
+        if timeout is not None and timeout <= 0:
+            import httpcore
+
+            self.close()
+            raise httpcore.ConnectTimeout()
+        tls_stream = self._stream.start_tls(
+            ssl_context=ssl_context,
+            server_hostname=server_hostname,
+            timeout=timeout,
+        )
+        return _TimeoutGuardedSyncStream(tls_stream)
+
+    def get_extra_info(self, info: str) -> typing.Any:
+        return self._stream.get_extra_info(info)
+
+
+class _TimeoutGuardedSyncBackend(_SyncBackendBase):
+    __slots__ = ("_backend",)
+
+    def __init__(self, backend: httpcore.NetworkBackend) -> None:
+        self._backend = backend
+
+    def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options: typing.Iterable[SOCKET_OPTION] | None = None,
+    ) -> httpcore.NetworkStream:
+        if timeout is not None and timeout <= 0:
+            import httpcore
+
+            raise httpcore.ConnectTimeout()
+        stream = self._backend.connect_tcp(
+            host=host,
+            port=port,
+            timeout=timeout,
+            local_address=local_address,
+            socket_options=socket_options,
+        )
+        return _TimeoutGuardedSyncStream(stream)
+
+    def connect_unix_socket(
+        self,
+        path: str,
+        timeout: float | None = None,
+        socket_options: typing.Iterable[SOCKET_OPTION] | None = None,
+    ) -> httpcore.NetworkStream:
+        if timeout is not None and timeout <= 0:
+            import httpcore
+
+            raise httpcore.ConnectTimeout()
+        stream = self._backend.connect_unix_socket(
+            path=path,
+            timeout=timeout,
+            socket_options=socket_options,
+        )
+        return _TimeoutGuardedSyncStream(stream)
+
+    def sleep(self, seconds: float) -> None:
+        self._backend.sleep(seconds)
+
+
 class ResponseStream(SyncByteStream):
     def __init__(self, httpcore_stream: typing.Iterable[bytes]) -> None:
         self._httpcore_stream = httpcore_stream
@@ -151,6 +293,7 @@ class HTTPTransport(BaseTransport):
 
         proxy = Proxy(url=proxy) if isinstance(proxy, (str, URL)) else proxy
         ssl_context = create_ssl_context(verify=verify, cert=cert, trust_env=trust_env)
+        sync_network_backend = _TimeoutGuardedSyncBackend(httpcore.SyncBackend())
 
         if proxy is None:
             self._pool = httpcore.ConnectionPool(
@@ -164,6 +307,7 @@ class HTTPTransport(BaseTransport):
                 local_address=local_address,
                 retries=retries,
                 socket_options=socket_options,
+                network_backend=sync_network_backend,
             )
         elif proxy.url.scheme in ("http", "https"):
             self._pool = httpcore.HTTPProxy(
@@ -183,6 +327,7 @@ class HTTPTransport(BaseTransport):
                 http1=http1,
                 http2=http2,
                 socket_options=socket_options,
+                network_backend=sync_network_backend,
             )
         elif proxy.url.scheme in ("socks5", "socks5h"):
             try:
@@ -207,6 +352,7 @@ class HTTPTransport(BaseTransport):
                 keepalive_expiry=limits.keepalive_expiry,
                 http1=http1,
                 http2=http2,
+                network_backend=sync_network_backend,
             )
         else:  # pragma: no cover
             raise ValueError(
@@ -234,6 +380,7 @@ class HTTPTransport(BaseTransport):
         assert isinstance(request.stream, SyncByteStream)
         import httpcore
 
+        extensions = _normalize_timeout_extension(request.extensions)
         req = httpcore.Request(
             method=request.method,
             url=httpcore.URL(
@@ -244,7 +391,7 @@ class HTTPTransport(BaseTransport):
             ),
             headers=request.headers.raw,
             content=request.stream,
-            extensions=request.extensions,
+            extensions=extensions,
         )
         with map_httpcore_exceptions():
             resp = self._pool.handle_request(req)
@@ -378,6 +525,7 @@ class AsyncHTTPTransport(AsyncBaseTransport):
         assert isinstance(request.stream, AsyncByteStream)
         import httpcore
 
+        extensions = _normalize_timeout_extension(request.extensions)
         req = httpcore.Request(
             method=request.method,
             url=httpcore.URL(
@@ -388,7 +536,7 @@ class AsyncHTTPTransport(AsyncBaseTransport):
             ),
             headers=request.headers.raw,
             content=request.stream,
-            extensions=request.extensions,
+            extensions=extensions,
         )
         with map_httpcore_exceptions():
             resp = await self._pool.handle_async_request(req)

@@ -185,6 +185,25 @@ class BoundAsyncStream(AsyncByteStream):
 EventHook = typing.Callable[..., typing.Any]
 
 
+def _iter_unshadowed_proxies(
+    proxy_map: dict[str, Proxy | None],
+    user_mounts: typing.Mapping[URLPattern, typing.Any],
+) -> list[tuple[URLPattern, Proxy | None]]:
+    if any(not p.scheme and not p.host and p.port is None for p in user_mounts):
+        return []
+    user_scheme_catchalls = {
+        p.scheme for p in user_mounts if p.scheme and not p.host and p.port is None
+    }
+    return [
+        (pattern, proxy_obj)
+        for pattern, proxy_obj in sorted(
+            (URLPattern(key), proxy_obj) for key, proxy_obj in proxy_map.items()
+        )
+        if pattern not in user_mounts
+        and not (pattern.scheme and pattern.scheme in user_scheme_catchalls)
+    ]
+
+
 class BaseClient:
     def __init__(
         self,
@@ -694,11 +713,21 @@ class Client(BaseClient):
             limits=limits,
             transport=transport,
         )
-        self._mounts: dict[URLPattern, BaseTransport | None] = {
-            URLPattern(key): None
-            if proxy is None
+        user_mounts: dict[URLPattern, BaseTransport | None] = (
+            dict(
+                sorted(
+                    (URLPattern(key), mount_transport)
+                    for key, mount_transport in mounts.items()
+                )
+            )
+            if mounts is not None
+            else {}
+        )
+        proxy_mounts: dict[URLPattern, BaseTransport | None] = {
+            pattern: None
+            if proxy_obj is None
             else self._init_proxy_transport(
-                proxy,
+                proxy_obj,
                 verify=verify,
                 cert=cert,
                 trust_env=trust_env,
@@ -706,14 +735,12 @@ class Client(BaseClient):
                 http2=http2,
                 limits=limits,
             )
-            for key, proxy in proxy_map.items()
+            for pattern, proxy_obj in _iter_unshadowed_proxies(proxy_map, user_mounts)
         }
-        if mounts is not None:
-            self._mounts.update(
-                {URLPattern(key): transport for key, transport in mounts.items()}
-            )
-
-        self._mounts = dict(sorted(self._mounts.items()))
+        self._mounts: dict[URLPattern, BaseTransport | None] = {
+            **user_mounts,
+            **proxy_mounts,
+        }
 
     def _init_transport(
         self,
@@ -1409,11 +1436,21 @@ class AsyncClient(BaseClient):
             transport=transport,
         )
 
-        self._mounts: dict[URLPattern, AsyncBaseTransport | None] = {
-            URLPattern(key): None
-            if proxy is None
+        user_mounts: dict[URLPattern, AsyncBaseTransport | None] = (
+            dict(
+                sorted(
+                    (URLPattern(key), mount_transport)
+                    for key, mount_transport in mounts.items()
+                )
+            )
+            if mounts is not None
+            else {}
+        )
+        proxy_mounts: dict[URLPattern, AsyncBaseTransport | None] = {
+            pattern: None
+            if proxy_obj is None
             else self._init_proxy_transport(
-                proxy,
+                proxy_obj,
                 verify=verify,
                 cert=cert,
                 trust_env=trust_env,
@@ -1421,13 +1458,12 @@ class AsyncClient(BaseClient):
                 http2=http2,
                 limits=limits,
             )
-            for key, proxy in proxy_map.items()
+            for pattern, proxy_obj in _iter_unshadowed_proxies(proxy_map, user_mounts)
         }
-        if mounts is not None:
-            self._mounts.update(
-                {URLPattern(key): transport for key, transport in mounts.items()}
-            )
-        self._mounts = dict(sorted(self._mounts.items()))
+        self._mounts: dict[URLPattern, AsyncBaseTransport | None] = {
+            **user_mounts,
+            **proxy_mounts,
+        }
 
     def _init_transport(
         self,

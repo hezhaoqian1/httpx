@@ -1,3 +1,6 @@
+import ssl
+from pathlib import Path
+
 import httpcore
 import pytest
 
@@ -263,3 +266,139 @@ def test_proxy_with_mounts():
 
     transport = client._transport_for_url(httpx.URL("http://example.com"))
     assert transport == proxy_transport
+
+
+@pytest.mark.parametrize(
+    "transport_cls, pool_cls",
+    [
+        (httpx.HTTPTransport, httpcore.HTTPProxy),
+        (httpx.AsyncHTTPTransport, httpcore.AsyncHTTPProxy),
+    ],
+)
+def test_https_proxy_default_ssl_context_honors_trust_env(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    transport_cls: type[httpx.HTTPTransport] | type[httpx.AsyncHTTPTransport],
+    pool_cls: type[httpcore.HTTPProxy] | type[httpcore.AsyncHTTPProxy],
+) -> None:
+    keylog_path = tmp_path / "proxy_keylog.txt"
+    monkeypatch.setenv("SSLKEYLOGFILE", str(keylog_path))
+
+    transport_no_env = transport_cls(
+        proxy="https://proxy.example.com:8443", trust_env=False
+    )
+    assert isinstance(
+        transport_no_env._pool, (httpcore.HTTPProxy, httpcore.AsyncHTTPProxy)
+    )
+    assert isinstance(transport_no_env._pool, pool_cls)
+    proxy_ssl_no_env = transport_no_env._pool._proxy_ssl_context
+    assert proxy_ssl_no_env is not None
+    assert proxy_ssl_no_env.keylog_filename is None
+    assert not keylog_path.exists()
+
+    transport_env = transport_cls(
+        proxy="https://proxy.example.com:8443", trust_env=True
+    )
+    assert isinstance(
+        transport_env._pool, (httpcore.HTTPProxy, httpcore.AsyncHTTPProxy)
+    )
+    assert isinstance(transport_env._pool, pool_cls)
+    proxy_ssl_env = transport_env._pool._proxy_ssl_context
+    assert proxy_ssl_env is not None
+    assert proxy_ssl_env.keylog_filename == str(keylog_path)
+
+    custom_ctx = ssl.create_default_context()
+    transport_custom = transport_cls(
+        proxy=httpx.Proxy("https://proxy.example.com:8443", ssl_context=custom_ctx),
+        trust_env=False,
+    )
+    assert isinstance(
+        transport_custom._pool, (httpcore.HTTPProxy, httpcore.AsyncHTTPProxy)
+    )
+    assert isinstance(transport_custom._pool, pool_cls)
+    assert transport_custom._pool._proxy_ssl_context is custom_ctx
+
+    transport_http = transport_cls(
+        proxy="http://proxy.example.com:8080", trust_env=False
+    )
+    assert isinstance(
+        transport_http._pool, (httpcore.HTTPProxy, httpcore.AsyncHTTPProxy)
+    )
+    assert isinstance(transport_http._pool, pool_cls)
+    assert transport_http._pool._proxy_ssl_context is None
+
+
+@pytest.mark.parametrize("client_class", [httpx.Client, httpx.AsyncClient])
+def test_explicit_mounts_take_precedence_over_env_proxies(
+    monkeypatch: pytest.MonkeyPatch,
+    client_class: type[httpx.Client] | type[httpx.AsyncClient],
+) -> None:
+    monkeypatch.setenv("HTTP_PROXY", "http://env-http-proxy:8080")
+    monkeypatch.setenv("HTTPS_PROXY", "http://env-https-proxy:8443")
+    monkeypatch.setenv("NO_PROXY", "internal.corp")
+
+    mock_all = httpx.MockTransport(lambda _r: httpx.Response(200, text="mock_all"))
+    mock_api = httpx.MockTransport(lambda _r: httpx.Response(200, text="mock_api"))
+
+    # Catch-all mounts override env proxies and NO_PROXY without shadowed proxies.
+    for catchall in ("all://", "", "ALL://", "all://*"):
+        client = client_class(mounts={catchall: mock_all})
+        for url in (
+            "http://example.com/",
+            "https://example.com/",
+            "http://internal.corp/",
+            "https://internal.corp/",
+        ):
+            assert client._transport_for_url(httpx.URL(url)) is mock_all
+        assert len(client._mounts) == 1
+
+    # Scheme catch-all mounts win over NO_PROXY and drop shadowed scheme proxy.
+    for scheme_key in ("http://", "HTTP://"):
+        client = client_class(mounts={scheme_key: mock_all})
+        assert client._transport_for_url(httpx.URL("http://internal.corp/")) is mock_all
+        assert len(client._mounts) == 3
+        https_other = client._transport_for_url(httpx.URL("https://other.example/"))
+        assert https_other is not mock_all
+        assert https_other is not client._transport
+        assert (
+            client._transport_for_url(httpx.URL("https://internal.corp/"))
+            is client._transport
+        )
+
+    # Narrow mount preserves env proxy for unrelated hosts.
+    client = client_class(mounts={"https://specific.corp": mock_api})
+    assert client._transport_for_url(httpx.URL("https://specific.corp/a")) is mock_api
+    other_tr = client._transport_for_url(httpx.URL("https://other.example/a"))
+    assert other_tr is not mock_api
+    assert other_tr is not client._transport
+
+    # Explicit mounts={"all://": None} cleanly bypasses env proxies.
+    client = client_class(mounts={"all://": None})
+    assert (
+        client._transport_for_url(httpx.URL("http://example.com/")) is client._transport
+    )
+
+    # Explicit proxy= with narrow and catch-all mounts preserves specificity.
+    client = client_class(
+        proxy="http://explicit-proxy:8080",
+        mounts={"https://specific.corp": mock_api},
+    )
+    assert client._transport_for_url(httpx.URL("https://specific.corp/")) is mock_api
+    other_tr = client._transport_for_url(httpx.URL("https://other.example/"))
+    assert other_tr is not mock_api
+    assert other_tr is not client._transport
+
+    client = client_class(
+        proxy="http://explicit-proxy:8080",
+        mounts={"all://": mock_all},
+    )
+    assert client._transport_for_url(httpx.URL("https://other.example/")) is mock_all
+    assert len(client._mounts) == 1
+
+    client = client_class(
+        mounts={"all://": mock_all, "https://api.example.com": mock_api}
+    )
+    assert (
+        client._transport_for_url(httpx.URL("https://api.example.com/v1")) is mock_api
+    )
+    assert client._transport_for_url(httpx.URL("http://internal.corp/")) is mock_all

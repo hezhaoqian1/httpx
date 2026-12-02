@@ -182,3 +182,46 @@ def test_proxy_with_auth_from_url():
 def test_invalid_proxy_scheme():
     with pytest.raises(ValueError):
         httpx.Proxy("invalid://example.com")
+
+
+def test_create_ssl_context_ignores_sslkeylogfile_when_trust_env_false(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    keylog_path = tmp_path / "missing_dir" / "env_keylog.txt"
+    monkeypatch.setenv("SSLKEYLOGFILE", str(keylog_path))
+
+    ctx = httpx.create_ssl_context(verify=True, trust_env=False)
+    assert ctx.verify_mode == ssl.VerifyMode.CERT_REQUIRED
+    assert ctx.check_hostname is True
+    assert ctx.keylog_filename is None
+    assert not keylog_path.exists()
+
+    ctx_no_verify = httpx.create_ssl_context(verify=False, trust_env=False)
+    assert ctx_no_verify.keylog_filename is None
+
+    with pytest.warns(DeprecationWarning):
+        ctx_cafile = httpx.create_ssl_context(verify=certifi.where(), trust_env=False)
+    assert ctx_cafile.keylog_filename is None
+
+    ca_dir = tmp_path / "cadir"
+    ca_dir.mkdir()
+    with pytest.warns(DeprecationWarning):
+        ctx_capath = httpx.create_ssl_context(verify=str(ca_dir), trust_env=False)
+    assert ctx_capath.keylog_filename is None
+
+    with pytest.warns(DeprecationWarning):
+        ctx_empty = httpx.create_ssl_context(verify="", trust_env=False)
+    assert ctx_empty.keylog_filename is None
+
+    # User-supplied SSLContext is never modified when trust_env=False.
+    user_keylog = str(tmp_path / "user_keylog.txt")
+    custom_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    custom_ctx.keylog_filename = user_keylog
+    assert httpx.create_ssl_context(verify=custom_ctx, trust_env=False) is custom_ctx
+    assert custom_ctx.keylog_filename == user_keylog
+
+    # trust_env=True still honors SSLKEYLOGFILE.
+    valid_keylog = tmp_path / "valid_keylog.txt"
+    monkeypatch.setenv("SSLKEYLOGFILE", str(valid_keylog))
+    ctx_env = httpx.create_ssl_context(verify=True, trust_env=True)
+    assert ctx_env.keylog_filename == str(valid_keylog)

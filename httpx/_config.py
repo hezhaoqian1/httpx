@@ -30,6 +30,20 @@ def create_ssl_context(
 
     import certifi
 
+    def _create_client_ssl_context(
+        *, cafile: str | None = None, capath: str | None = None
+    ) -> ssl.SSLContext:
+        if not trust_env and os.environ.get("SSLKEYLOGFILE"):
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            context.verify_mode = ssl.CERT_REQUIRED
+            context.check_hostname = True
+            if cafile or capath:
+                context.load_verify_locations(cafile=cafile, capath=capath)
+            else:
+                context.load_default_certs(ssl.Purpose.SERVER_AUTH)
+            return context
+        return ssl.create_default_context(cafile=cafile, capath=capath)
+
     if verify is True:
         if trust_env and os.environ.get("SSL_CERT_FILE"):  # pragma: nocover
             ctx = ssl.create_default_context(cafile=os.environ["SSL_CERT_FILE"])
@@ -37,7 +51,7 @@ def create_ssl_context(
             ctx = ssl.create_default_context(capath=os.environ["SSL_CERT_DIR"])
         else:
             # Default case...
-            ctx = ssl.create_default_context(cafile=certifi.where())
+            ctx = _create_client_ssl_context(cafile=certifi.where())
     elif verify is False:
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         ctx.check_hostname = False
@@ -50,8 +64,8 @@ def create_ssl_context(
         )
         warnings.warn(message, DeprecationWarning)
         if os.path.isdir(verify):
-            return ssl.create_default_context(capath=verify)
-        return ssl.create_default_context(cafile=verify)
+            return _create_client_ssl_context(capath=verify)
+        return _create_client_ssl_context(cafile=verify)
     else:
         ctx = verify
 

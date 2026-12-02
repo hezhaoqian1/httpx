@@ -1076,6 +1076,33 @@ class Response:
                 await self.stream.aclose()
 
 
+def _normalize_set_cookie_relative_path(raw_value: str) -> str | None:
+    if ";" not in raw_value or "path" not in raw_value.lower():
+        return raw_value
+    parts = raw_value.split(";")
+    path_indexes: list[int] = []
+    last_path_val = ""
+    for idx in range(1, len(parts)):
+        attr_name, sep, attr_val = parts[idx].partition("=")
+        if sep and attr_name.strip(" \t").lower() == "path":
+            path_indexes.append(idx)
+            last_path_val = attr_val.strip(" \t")
+    if not path_indexes:
+        return raw_value
+    if last_path_val.startswith("/"):
+        if len(path_indexes) == 1:
+            return raw_value
+        drop_indexes = set(path_indexes[:-1])
+        return ";".join(
+            part for idx, part in enumerate(parts) if idx not in drop_indexes
+        )
+    cookie_name = parts[0].partition("=")[0].strip(" \t")
+    if cookie_name.lower().startswith("__host-"):
+        return None
+    drop_indexes = set(path_indexes)
+    return ";".join(part for idx, part in enumerate(parts) if idx not in drop_indexes)
+
+
 class Cookies(typing.MutableMapping[str, str]):
     """
     HTTP Cookies, as a mutable mapping.
@@ -1270,6 +1297,11 @@ class Cookies(typing.MutableMapping[str, str]):
         def info(self) -> email.message.Message:
             info = email.message.Message()
             for key, value in self.response.headers.multi_items():
+                if key.lower() == "set-cookie":
+                    normalized = _normalize_set_cookie_relative_path(value)
+                    if normalized is None:
+                        continue
+                    value = normalized
                 # Note that setting `info[key]` here is an "append" operation,
                 # not a "replace" operation.
                 # https://docs.python.org/3/library/email.compat32-message.html#email.message.Message.__setitem__

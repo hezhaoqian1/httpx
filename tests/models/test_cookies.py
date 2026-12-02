@@ -96,3 +96,120 @@ def test_cookies_repr():
         "<Cookies[<Cookie foo=bar for http://blah.com />,"
         " <Cookie fizz=buzz for http://hello.com />]>"
     )
+
+
+@pytest.mark.parametrize(
+    "request_url,set_cookie,expected_path,expected_specified",
+    [
+        (
+            "https://example.org/app/sub/page",
+            "a=1; Path=relative/dir",
+            "/app/sub",
+            False,
+        ),
+        (
+            "https://example.org/app/sub/",
+            "a=1; Path=relative",
+            "/app/sub",
+            False,
+        ),
+        (
+            "https://example.org/page",
+            "a=1; Path=relative",
+            "/",
+            False,
+        ),
+        (
+            "https://example.org/app/sub/page",
+            'a=1; Path="/quoted"',
+            "/app/sub",
+            False,
+        ),
+        (
+            "https://example.org/app/sub/page",
+            "a=1; Path=/good; Path=relative",
+            "/app/sub",
+            False,
+        ),
+        (
+            "https://example.org/app/sub/page",
+            "a=1; Path=relative; Path=/good",
+            "/good",
+            True,
+        ),
+        (
+            "https://example.org/app/sub/page",
+            "a=1; Path=/explicit",
+            "/explicit",
+            True,
+        ),
+        (
+            "https://example.org/app/sub/page",
+            "a=1; HttpOnly",
+            "/app/sub",
+            False,
+        ),
+        (
+            "https://example.org/app/sub/page",
+            "a=1; Note=pathless",
+            "/app/sub",
+            False,
+        ),
+    ],
+)
+def test_cookies_relative_path_uses_rfc6265_default_path(
+    request_url: str,
+    set_cookie: str,
+    expected_path: str,
+    expected_specified: bool,
+) -> None:
+    request = httpx.Request("GET", request_url)
+    response = httpx.Response(200, request=request, headers={"Set-Cookie": set_cookie})
+    cookies = httpx.Cookies()
+    cookies.extract_cookies(response)
+
+    stored = list(cookies.jar)
+    assert len(stored) == 1
+    assert stored[0].name == "a"
+    assert stored[0].value == "1"
+    assert stored[0].path == expected_path
+    assert stored[0].path_specified is expected_specified
+
+
+def test_cookies_host_prefix_rejects_relative_path() -> None:
+    request = httpx.Request("GET", "https://example.org/")
+    response = httpx.Response(
+        200,
+        request=request,
+        headers={"Set-Cookie": "__Host-token=secret; Secure; Path=relative"},
+    )
+    cookies = httpx.Cookies()
+    cookies.extract_cookies(response)
+    assert len(cookies) == 0
+
+
+@pytest.mark.anyio
+async def test_cookies_relative_path_replayed_on_followup_sync_and_async() -> None:
+    seen_cookies: list[str | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_cookies.append(request.headers.get("cookie"))
+        if request.url.path == "/app/sub/login":
+            return httpx.Response(
+                200, headers={"Set-Cookie": "sid=abc; Path=relative/path"}
+            )
+        return httpx.Response(200)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as sync_client:
+        sync_client.get("https://example.org/app/sub/login")
+        sync_client.get("https://example.org/app/sub/profile")
+        sync_client.get("https://example.org/other/page")
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler)
+    ) as async_client:
+        await async_client.get("https://example.org/app/sub/login")
+        await async_client.get("https://example.org/app/sub/profile")
+        await async_client.get("https://example.org/other/page")
+
+    assert seen_cookies == [None, "sid=abc", None, None, "sid=abc", None]

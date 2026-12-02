@@ -4644,6 +4644,8 @@ class Cookies(typing.MutableMapping[str, str]):
         in order to specify exactly which cookie to retrieve.
         """
         normalized_domain = None if domain is None else _normalize_cookie_domain(domain)
+        if path is not None and not isinstance(path, str):
+            raise TypeError(f"Cookie path must be str, got {type(path).__name__}.")
         value: str | None = None
         with _cookie_jar_lock(self.jar):
             for cookie in self.jar:
@@ -4670,6 +4672,8 @@ class Cookies(typing.MutableMapping[str, str]):
         in order to specify exactly which cookie to delete.
         """
         normalized_domain = None if domain is None else _normalize_cookie_domain(domain)
+        if path is not None and not isinstance(path, str):
+            raise TypeError(f"Cookie path must be str, got {type(path).__name__}.")
         with _cookie_jar_lock(self.jar):
             if normalized_domain is not None and path is not None:
                 try:
@@ -4701,6 +4705,8 @@ class Cookies(typing.MutableMapping[str, str]):
         if domain is not None:
             args.append(_normalize_cookie_domain(domain))
         if path is not None:
+            if not isinstance(path, str):
+                raise TypeError(f"Cookie path must be str, got {type(path).__name__}.")
             if domain is None:
                 raise ValueError("Cannot specify 'path' without 'domain'.")
             args.append(path)

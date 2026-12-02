@@ -460,3 +460,184 @@ def test_client_decode_text_using_explicit_encoding():
         assert response.reason_phrase == "OK"
         assert response.encoding == "ISO-8859-1"
         assert response.text == text
+
+
+def test_sync_transport_closes_pool_response_and_req_stream_on_post_pool_error():
+    class _TrackedSyncReqStream(httpx.SyncByteStream):
+        def __init__(self, *, fail_close: bool = False) -> None:
+            self.closed = 0
+            self.fail_close = fail_close
+
+        def __iter__(self) -> typing.Iterator[bytes]:
+            yield b"body"  # pragma: no cover
+
+        def close(self) -> None:
+            self.closed += 1
+            if self.fail_close:
+                raise RuntimeError("req close boom")
+
+    class _FakePoolResp:
+        def __init__(
+            self,
+            stream: typing.Any,
+            *,
+            headers: typing.Any = None,
+            has_close: bool = True,
+            fail_close: bool = False,
+        ) -> None:
+            self.status = 200
+            self.headers = headers if headers is not None else []
+            self.stream = stream
+            self.extensions: dict[str, typing.Any] = {}
+            self.closed = 0
+            self._fail_close = fail_close
+            if has_close:
+                self.close = self._do_close
+
+        def _do_close(self) -> None:
+            self.closed += 1
+            if self._fail_close:
+                raise RuntimeError("resp close boom")
+
+    class _CloseableStream:
+        def __init__(self) -> None:
+            self.closed = 0
+
+        def __iter__(self) -> typing.Iterator[bytes]:
+            yield b"ok"  # pragma: no cover
+
+        def close(self) -> None:
+            self.closed += 1
+
+    class _FakePool:
+        def __init__(self, resp: typing.Any) -> None:
+            self._resp = resp
+
+        def handle_request(self, req: typing.Any) -> typing.Any:
+            return self._resp
+
+    t = httpx.HTTPTransport()
+    t.close()
+    fake_resp = _FakePoolResp(stream=object(), has_close=True, fail_close=True)
+    t._pool = _FakePool(fake_resp)  # type: ignore[assignment]
+    req_stream = _TrackedSyncReqStream(fail_close=True)
+    req = httpx.Request("POST", "https://example.com/", stream=req_stream)
+    with pytest.raises(RuntimeError, match="sync iterable response stream"):
+        t.handle_request(req)
+    assert fake_resp.closed == 1
+    assert req_stream.closed == 1
+
+    fake_resp_ok_close = _FakePoolResp(stream=object(), has_close=True)
+    t._pool = _FakePool(fake_resp_ok_close)  # type: ignore[assignment]
+    req_stream_ok = _TrackedSyncReqStream()
+    req_ok = httpx.Request("POST", "https://example.com/", stream=req_stream_ok)
+    with pytest.raises(RuntimeError, match="sync iterable response stream"):
+        t.handle_request(req_ok)
+    assert fake_resp_ok_close.closed == 1
+    assert req_stream_ok.closed == 1
+
+    inner_stream = _CloseableStream()
+    fake_resp2 = _FakePoolResp(
+        stream=inner_stream, headers=[(123, b"bad")], has_close=False
+    )
+    t._pool = _FakePool(fake_resp2)  # type: ignore[assignment]
+    req_bs = httpx.Request("POST", "https://example.com/", content=b"hi")
+    with pytest.raises(AttributeError):
+        t.handle_request(req_bs)
+    assert inner_stream.closed == 1
+
+    fake_resp3 = _FakePoolResp(stream=object(), has_close=False)
+    t._pool = _FakePool(fake_resp3)  # type: ignore[assignment]
+    with pytest.raises(RuntimeError, match="sync iterable response stream"):
+        t.handle_request(req_bs)
+
+
+@pytest.mark.anyio
+async def test_async_transport_closes_pool_response_and_req_stream_on_error():
+    class _TrackedAsyncReqStream(httpx.AsyncByteStream):
+        def __init__(self, *, fail_close: bool = False) -> None:
+            self.aclosed = 0
+            self.fail_close = fail_close
+
+        async def __aiter__(self) -> typing.AsyncIterator[bytes]:
+            yield b"body"  # pragma: no cover
+
+        async def aclose(self) -> None:
+            self.aclosed += 1
+            if self.fail_close:
+                raise RuntimeError("req aclose boom")
+
+    class _FakeAsyncPoolResp:
+        def __init__(
+            self,
+            stream: typing.Any,
+            *,
+            headers: typing.Any = None,
+            has_aclose: bool = True,
+            fail_close: bool = False,
+        ) -> None:
+            self.status = 200
+            self.headers = headers if headers is not None else []
+            self.stream = stream
+            self.extensions: dict[str, typing.Any] = {}
+            self.aclosed = 0
+            self._fail_close = fail_close
+            if has_aclose:
+                self.aclose = self._do_aclose
+
+        async def _do_aclose(self) -> None:
+            self.aclosed += 1
+            if self._fail_close:
+                raise RuntimeError("resp aclose boom")
+
+    class _ACloseableStream:
+        def __init__(self) -> None:
+            self.aclosed = 0
+
+        async def __aiter__(self) -> typing.AsyncIterator[bytes]:
+            yield b"ok"  # pragma: no cover
+
+        async def aclose(self) -> None:
+            self.aclosed += 1
+
+    class _FakeAsyncPool:
+        def __init__(self, resp: typing.Any) -> None:
+            self._resp = resp
+
+        async def handle_async_request(self, req: typing.Any) -> typing.Any:
+            return self._resp
+
+    t = httpx.AsyncHTTPTransport()
+    await t.aclose()
+    fake_resp = _FakeAsyncPoolResp(stream=object(), has_aclose=True, fail_close=True)
+    t._pool = _FakeAsyncPool(fake_resp)  # type: ignore[assignment]
+    req_stream = _TrackedAsyncReqStream(fail_close=True)
+    req = httpx.Request("POST", "https://example.com/", stream=req_stream)
+    with pytest.raises(RuntimeError, match="async iterable response stream"):
+        await t.handle_async_request(req)
+    assert fake_resp.aclosed == 1
+    assert req_stream.aclosed == 1
+
+    fake_resp_ok_close = _FakeAsyncPoolResp(stream=object(), has_aclose=True)
+    t._pool = _FakeAsyncPool(fake_resp_ok_close)  # type: ignore[assignment]
+    req_stream_ok = _TrackedAsyncReqStream()
+    req_ok = httpx.Request("POST", "https://example.com/", stream=req_stream_ok)
+    with pytest.raises(RuntimeError, match="async iterable response stream"):
+        await t.handle_async_request(req_ok)
+    assert fake_resp_ok_close.aclosed == 1
+    assert req_stream_ok.aclosed == 1
+
+    inner_stream = _ACloseableStream()
+    fake_resp2 = _FakeAsyncPoolResp(
+        stream=inner_stream, headers=[(123, b"bad")], has_aclose=False
+    )
+    t._pool = _FakeAsyncPool(fake_resp2)  # type: ignore[assignment]
+    req_bs = httpx.Request("POST", "https://example.com/", content=b"hi")
+    with pytest.raises(AttributeError):
+        await t.handle_async_request(req_bs)
+    assert inner_stream.aclosed == 1
+
+    fake_resp3 = _FakeAsyncPoolResp(stream=object(), has_aclose=False)
+    t._pool = _FakeAsyncPool(fake_resp3)  # type: ignore[assignment]
+    with pytest.raises(RuntimeError, match="async iterable response stream"):
+        await t.handle_async_request(req_bs)

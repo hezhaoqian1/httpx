@@ -26,6 +26,7 @@ client = httpx.Client(transport=transport)
 
 from __future__ import annotations
 
+import collections.abc
 import contextlib
 import typing
 from types import TracebackType
@@ -33,9 +34,12 @@ from types import TracebackType
 if typing.TYPE_CHECKING:
     import ssl  # pragma: no cover
 
+    import anyio  # pragma: no cover
+
     import httpx  # pragma: no cover
 
 from .._config import DEFAULT_LIMITS, Limits, Proxy, create_ssl_context
+from .._content import ByteStream
 from .._exceptions import (
     ConnectError,
     ConnectTimeout,
@@ -69,6 +73,60 @@ SOCKET_OPTION = typing.Union[
 __all__ = ["AsyncHTTPTransport", "HTTPTransport"]
 
 HTTPCORE_EXC_MAP: dict[type[Exception], type[httpx.HTTPError]] = {}
+_SHIELDED_CLOSE_TIMEOUT = 1.0
+_anyio: typing.Any = None
+
+
+def _shield_cancellation() -> anyio.CancelScope:
+    global _anyio
+    if _anyio is None:
+        import anyio as anyio_mod
+
+        _anyio = anyio_mod
+    scope: anyio.CancelScope = _anyio.move_on_after(
+        _SHIELDED_CLOSE_TIMEOUT, shield=True
+    )
+    return scope
+
+
+def _close_request_stream_on_error(stream: SyncByteStream) -> None:
+    if type(stream) is not ByteStream:
+        try:
+            stream.close()
+        except Exception:
+            pass
+
+
+async def _aclose_request_stream_on_error(stream: AsyncByteStream) -> None:
+    if type(stream) is not ByteStream:
+        try:
+            with _shield_cancellation():
+                await stream.aclose()
+        except Exception:
+            pass
+
+
+def _close_httpcore_response_on_error(resp: typing.Any) -> None:
+    close = getattr(resp, "close", None)
+    if not callable(close):
+        close = getattr(getattr(resp, "stream", None), "close", None)
+    if callable(close):
+        try:
+            close()
+        except Exception:
+            pass
+
+
+async def _aclose_httpcore_response_on_error(resp: typing.Any) -> None:
+    aclose = getattr(resp, "aclose", None)
+    if not callable(aclose):
+        aclose = getattr(getattr(resp, "stream", None), "aclose", None)
+    if callable(aclose):
+        try:
+            with _shield_cancellation():
+                await aclose()
+        except Exception:
+            pass
 
 
 def _load_httpcore_exceptions() -> dict[type[Exception], type[httpx.HTTPError]]:
@@ -249,14 +307,23 @@ class HTTPTransport(BaseTransport):
         with map_httpcore_exceptions():
             resp = self._pool.handle_request(req)
 
-        assert isinstance(resp.stream, typing.Iterable)
-
-        return Response(
-            status_code=resp.status,
-            headers=resp.headers,
-            stream=ResponseStream(resp.stream),
-            extensions=resp.extensions,
-        )
+        try:
+            if not isinstance(resp.stream, collections.abc.Iterable):
+                raise RuntimeError(
+                    "Expected a sync iterable response stream from pool."
+                )
+            return Response(
+                status_code=resp.status,
+                headers=resp.headers,
+                stream=ResponseStream(resp.stream),
+                extensions=resp.extensions,
+            )
+        except BaseException:
+            try:
+                _close_httpcore_response_on_error(resp)
+            finally:
+                _close_request_stream_on_error(request.stream)
+            raise
 
     def close(self) -> None:
         self._pool.close()
@@ -393,14 +460,23 @@ class AsyncHTTPTransport(AsyncBaseTransport):
         with map_httpcore_exceptions():
             resp = await self._pool.handle_async_request(req)
 
-        assert isinstance(resp.stream, typing.AsyncIterable)
-
-        return Response(
-            status_code=resp.status,
-            headers=resp.headers,
-            stream=AsyncResponseStream(resp.stream),
-            extensions=resp.extensions,
-        )
+        try:
+            if not isinstance(resp.stream, collections.abc.AsyncIterable):
+                raise RuntimeError(
+                    "Expected an async iterable response stream from pool."
+                )
+            return Response(
+                status_code=resp.status,
+                headers=resp.headers,
+                stream=AsyncResponseStream(resp.stream),
+                extensions=resp.extensions,
+            )
+        except BaseException:
+            try:
+                await _aclose_httpcore_response_on_error(resp)
+            finally:
+                await _aclose_request_stream_on_error(request.stream)
+            raise
 
     async def aclose(self) -> None:
         await self._pool.aclose()

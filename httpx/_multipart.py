@@ -4,9 +4,11 @@ import io
 import mimetypes
 import os
 import re
+import stat
 import typing
 from pathlib import Path
 
+from ._exceptions import StreamConsumed
 from ._types import (
     AsyncByteStream,
     FileContent,
@@ -167,6 +169,7 @@ class FileField:
         self.filename = filename
         self.file = fileobj
         self.headers = headers
+        self._is_consumed: bool = False
 
     def get_length(self) -> int | None:
         headers = self.render_headers()
@@ -200,16 +203,38 @@ class FileField:
 
         return self._headers
 
+    def _rewind_for_read(self, file_obj: typing.IO[bytes]) -> None:
+        if type(file_obj) is io.BytesIO:
+            file_obj.seek(0)
+            return
+        is_non_regular_fd = False
+        fileno = getattr(file_obj, "fileno", None)
+        if callable(fileno):
+            try:
+                fd = fileno()
+                if isinstance(fd, int) and not isinstance(fd, bool):
+                    is_non_regular_fd = not stat.S_ISREG(os.fstat(fd).st_mode)
+            except (AttributeError, OSError, ValueError):
+                pass
+        seekable = False
+        if not is_non_regular_fd and hasattr(file_obj, "seek"):
+            seekable_fn = getattr(file_obj, "seekable", None)
+            try:
+                if not callable(seekable_fn) or seekable_fn():
+                    file_obj.seek(0)
+                    seekable = True
+            except (OSError, ValueError):
+                pass
+        if not seekable and self._is_consumed:
+            raise StreamConsumed()
+        self._is_consumed = True
+
     def render_data(self) -> typing.Iterator[bytes]:
         if isinstance(self.file, (str, bytes)):
             yield to_bytes(self.file)
             return
 
-        if hasattr(self.file, "seek"):
-            try:
-                self.file.seek(0)
-            except io.UnsupportedOperation:
-                pass
+        self._rewind_for_read(self.file)
 
         chunk = self.file.read(self.CHUNK_SIZE)
         while chunk:

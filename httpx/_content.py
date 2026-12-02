@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import collections.abc
 import inspect
+import os
+import stat
 import warnings
 from json import dumps as json_dumps
 from typing import (
@@ -46,10 +49,39 @@ class IteratorByteStream(SyncByteStream):
         self._stream = stream
         self._is_stream_consumed = False
         self._is_generator = inspect.isgenerator(stream)
+        self._rewind: tuple[Any, int] | None = None
+        if hasattr(stream, "read"):
+            is_non_regular_fd = False
+            fileno = getattr(stream, "fileno", None)
+            if callable(fileno):
+                try:
+                    fd = fileno()
+                    if isinstance(fd, int) and not isinstance(fd, bool):
+                        is_non_regular_fd = not stat.S_ISREG(os.fstat(fd).st_mode)
+                except (AttributeError, OSError, ValueError):
+                    pass
+            seek = getattr(stream, "seek", None)
+            tell = getattr(stream, "tell", None)
+            seekable = getattr(stream, "seekable", None)
+            if not is_non_regular_fd and callable(seek) and callable(tell):
+                try:
+                    if not callable(seekable) or seekable():
+                        self._rewind = (seek, tell())
+                except (OSError, ValueError):
+                    pass
+        self._is_one_shot = (
+            self._rewind is None
+            if hasattr(stream, "read")
+            else isinstance(stream, collections.abc.Iterator)
+        )
 
     def __iter__(self) -> Iterator[bytes]:
-        if self._is_stream_consumed and self._is_generator:
-            raise StreamConsumed()
+        if self._is_stream_consumed:
+            if self._is_one_shot:
+                raise StreamConsumed()
+            if self._rewind is not None:
+                seek, offset = self._rewind
+                seek(offset)
 
         self._is_stream_consumed = True
         if hasattr(self._stream, "read"):
@@ -71,9 +103,12 @@ class AsyncIteratorByteStream(AsyncByteStream):
         self._stream = stream
         self._is_stream_consumed = False
         self._is_generator = inspect.isasyncgen(stream)
+        self._is_one_shot = hasattr(stream, "aread") or isinstance(
+            stream, collections.abc.AsyncIterator
+        )
 
     async def __aiter__(self) -> AsyncIterator[bytes]:
-        if self._is_stream_consumed and self._is_generator:
+        if self._is_stream_consumed and self._is_one_shot:
             raise StreamConsumed()
 
         self._is_stream_consumed = True

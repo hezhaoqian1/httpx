@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import os
 import tempfile
 import typing
 
@@ -467,3 +468,78 @@ class TestHeaderParamHTML5Formatting:
         files = {"upload": (filename, b"<file content>")}
         request = httpx.Request("GET", "https://www.example.com", files=files)
         assert expected in request.read()
+
+
+@pytest.mark.anyio
+async def test_multipart_nonseekable_file_raises_stream_consumed_on_replay() -> None:
+    # 1. OS pipe fd (non-regular S_ISFIFO) raises StreamConsumed on 2nd render
+    r_fd, w_fd = os.pipe()
+    os.write(w_fd, b"pipe-body")
+    os.close(w_fd)
+    with os.fdopen(r_fd, "rb") as pipe_reader:
+        req = httpx.Request(
+            "POST", "https://example.com", files={"f": ("pipe.bin", pipe_reader)}
+        )
+        assert isinstance(req.stream, httpx.SyncByteStream)
+        assert isinstance(req.stream, httpx.AsyncByteStream)
+        first = b"".join(req.stream)
+        assert b"pipe-body" in first
+        with pytest.raises(httpx.StreamConsumed):
+            list(req.stream)
+        with pytest.raises(httpx.StreamConsumed):
+            [c async for c in req.stream]
+
+    # 2. Custom file-like with seekable()==False / raising seek() / no seek()
+    class _UnseekableFile:
+        def __init__(self, mode: str) -> None:
+            self._buf = [b"body"]
+            self._mode = mode
+            if mode != "no-seek":
+                self.seek = self._seek
+            if mode == "seekable-false":
+                self.seekable = lambda: False
+
+        def read(self, n: int = -1) -> bytes:
+            return self._buf.pop(0) if self._buf else b""
+
+        def _seek(self, offset: int) -> int:
+            raise io.UnsupportedOperation("cannot seek")
+
+    for mode in ("no-seek", "seekable-false", "seek-raises"):
+        req_u = httpx.Request(
+            "POST",
+            "https://example.com",
+            files={"f": ("u.bin", _UnseekableFile(mode))},  # type: ignore[dict-item]
+        )
+        assert isinstance(req_u.stream, httpx.SyncByteStream)
+        assert b"body" in b"".join(req_u.stream)
+        with pytest.raises(httpx.StreamConsumed):
+            list(req_u.stream)
+
+    # 3. Regular seekable file & custom fileno() file-like replay cleanly
+    with tempfile.TemporaryFile() as tmp:
+        tmp.write(b"regular-file")
+        tmp.seek(0)
+        req_reg = httpx.Request(
+            "POST", "https://example.com", files={"f": ("reg.bin", tmp)}
+        )
+        assert isinstance(req_reg.stream, httpx.SyncByteStream)
+        assert isinstance(req_reg.stream, httpx.AsyncByteStream)
+        assert b"regular-file" in b"".join(req_reg.stream)
+        assert b"regular-file" in b"".join([c async for c in req_reg.stream])
+
+    class _WeirdFilenoFile(io.BytesIO):
+        def fileno(self) -> typing.Any:
+            return True
+
+    class _RaisingFilenoFile(io.BytesIO):
+        def fileno(self) -> int:
+            raise io.UnsupportedOperation("no fd")
+
+    for obj in (_WeirdFilenoFile(b"ok"), _RaisingFilenoFile(b"ok")):
+        req_f = httpx.Request(
+            "POST", "https://example.com", files={"f": ("f.bin", obj)}
+        )
+        assert isinstance(req_f.stream, httpx.SyncByteStream)
+        assert b"ok" in b"".join(req_f.stream)
+        assert b"ok" in b"".join(req_f.stream)

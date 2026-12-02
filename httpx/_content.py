@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import collections.abc
 import inspect
+import re
 import warnings
 from json import dumps as json_dumps
 from typing import (
@@ -17,7 +18,7 @@ from typing import (
     Mapping,
     cast,
 )
-from urllib.parse import urlencode
+from urllib.parse import quote_plus, urlencode
 
 from ._exceptions import StreamClosed, StreamConsumed
 from ._multipart import MultipartStream
@@ -309,9 +310,91 @@ def encode_content(
     raise TypeError(f"Unexpected type for 'content', {type(content)!r}")
 
 
+_URLENCODED_SAFE_FULLMATCH = re.compile(r"[A-Za-z0-9._~-]*").fullmatch
+
+
+def _encode_urlencoded_value(value: Any) -> str:
+    value_type = type(value)
+    if value_type is str:
+        return (
+            value
+            if _URLENCODED_SAFE_FULLMATCH(value) is not None
+            else quote_plus(value)
+        )
+    if value is True:
+        return "true"
+    if value is False:
+        return "false"
+    if value is None:
+        return ""
+    if value_type is int:
+        return str(value)
+    str_value = str(value)
+    return (
+        str_value
+        if _URLENCODED_SAFE_FULLMATCH(str_value) is not None
+        else quote_plus(str_value)
+    )
+
+
 def encode_urlencoded_data(
     data: RequestData,
 ) -> tuple[dict[str, str], ByteStream]:
+    if type(data) is dict:
+        parts: list[str] = []
+        safe_fullmatch = _URLENCODED_SAFE_FULLMATCH
+        for key, value in data.items():
+            value_type = type(value)
+            if value_type is str:
+                encoded_key = (
+                    (key if safe_fullmatch(key) is not None else quote_plus(key))
+                    if type(key) is str
+                    else urlencode(((key, ""),))[:-1]
+                )
+                encoded_value = (
+                    value if safe_fullmatch(value) is not None else quote_plus(value)
+                )
+                parts.append(f"{encoded_key}={encoded_value}")
+            elif (
+                value_type is list
+                or value_type is tuple
+                or isinstance(value, (list, tuple))
+            ):
+                seq_key: str | None = None
+                for item in value:
+                    if seq_key is None:
+                        seq_key = (
+                            (
+                                key
+                                if safe_fullmatch(key) is not None
+                                else quote_plus(key)
+                            )
+                            if type(key) is str
+                            else urlencode(((key, ""),))[:-1]
+                        )
+                    parts.append(f"{seq_key}={_encode_urlencoded_value(item)}")
+            else:
+                encoded_key = (
+                    (key if safe_fullmatch(key) is not None else quote_plus(key))
+                    if type(key) is str
+                    else urlencode(((key, ""),))[:-1]
+                )
+                if value_type is int:
+                    parts.append(f"{encoded_key}={value}")
+                elif value is True:
+                    parts.append(f"{encoded_key}=true")
+                elif value is False:
+                    parts.append(f"{encoded_key}=false")
+                elif value is None:
+                    parts.append(f"{encoded_key}=")
+                else:
+                    parts.append(f"{encoded_key}={_encode_urlencoded_value(value)}")
+        body = "&".join(parts).encode("ascii")
+        return {
+            "Content-Length": str(len(body)),
+            "Content-Type": "application/x-www-form-urlencoded",
+        }, ByteStream(body)
+
     plain_data = []
     for key, value in data.items():
         if isinstance(value, (list, tuple)):

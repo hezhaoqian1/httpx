@@ -885,6 +885,58 @@ def test_link_headers(headers, expected):
     assert response.links == expected
 
 
+def test_link_headers_rfc8288_hardening():
+    from httpx._models import _parse_header_links
+
+    assert _parse_header_links("") == []
+    assert _parse_header_links(" , , ") == []
+    assert _parse_header_links("; rel=ignored") == []
+    assert _parse_header_links("<https://example.com/unclosed") == [
+        {"url": "https://example.com/unclosed"}
+    ]
+    assert _parse_header_links("https://example.com/plain; ; REL=next; flag") == [
+        {"url": "https://example.com/plain", "rel": "next", "flag": ""}
+    ]
+    assert _parse_header_links(
+        '<https://example.com/a;v=1>; rel="next"; rel="override"; '
+        r'title="a, <b; c=\"d\">"; title="ignored"; url="https://evil.test"; '
+        'x-note="unclosed'
+    ) == [
+        {
+            "url": "https://example.com/a;v=1",
+            "rel": "next",
+            "title": 'a, <b; c="d">',
+            "x-note": "unclosed",
+        }
+    ]
+    assert _parse_header_links("<https://example.com/s>; rel='unclosed") == [
+        {"url": "https://example.com/s", "rel": "unclosed"}
+    ]
+
+    resp = httpx.Response(
+        200,
+        headers=[
+            (
+                "Link",
+                '<https://example.com/p2?a=1;b=2>; REL="next"; title="a, <x>"; '
+                'url="https://evil.test", '
+                '<https://example.com/p1>; rel="prev"; rel="second"',
+            )
+        ],
+    )
+    assert resp.links == {
+        "next": {
+            "url": "https://example.com/p2?a=1;b=2",
+            "rel": "next",
+            "title": "a, <x>",
+        },
+        "prev": {
+            "url": "https://example.com/p1",
+            "rel": "prev",
+        },
+    }
+
+
 @pytest.mark.parametrize("header_value", (b"deflate", b"gzip", b"br"))
 def test_decode_error_with_request(header_value):
     headers = [(b"Content-Encoding", header_value)]

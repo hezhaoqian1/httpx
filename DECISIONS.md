@@ -317,6 +317,16 @@ User directives logged:
    - Cut & verified `#85` (`2f368d4` cookies set domain/path injection), `#86` (`6e0c19a` transport `local_address` validation), `#87` (`d995f22` `Content-Type` charset RFC 2231), `#88` (`e22a6c0` async mismatched sync response cleanup), and folded `PR-40D` into `#73` (`f270e5b`) and `PR-64C` into `#78` (`254a351`). Dropped temporary `fix-content-reject-mapping-subclasses` after `7a97d618` flagged overlap with `#74` (`f47bc9e`) to preserve 100% disjointness (`PATCH_CRLF_COUNT=0`).
 4. **Wave 40 Auto-Started (`PR-65A..C` + `#89..#93`)**: Starting RED-first with `PR-65A` (`Location` HTTP OWS stripping in `BaseClient._redirect_url()`), `PR-65B` (`_AsyncIONetworkBackend` `host`/`local_address`/`path` `str` guards), and `PR-65C` (`Cookies.get`/`delete`/`clear` `path` `TypeError` symmetry).
 
+## 2026-12-03 03:54 (+08:00) — Wave 40 100% Complete (`PR-65A..C`, `5,081` Offline Tests + `#89..#91` & Amended `#85` = 91/91 Strictly Disjoint Approved Standalone Branches)
+1. **Strict Local-Only Push Pause Maintained**: Zero `git push` executed across `ai-lab/httpx-hardening`, `upstream/*`, or `origin`.
+2. **Wave 40 Part A Complete (`5,081 passed / 1 skipped / 0 failed` Offline)**:
+   - `2927f84` (`PR-65A`): Stripped strict RFC 9110 HTTP OWS (`" \t"`) from `Location` headers in `BaseClient._redirect_url()`, preventing OWS-padded absolute URLs from resolving as same-origin relative paths with leaked `Authorization` (`7a97d618` 1st-try `APPROVE`, `5,063 passed`).
+   - `e59d038` (`PR-65B`): Added upfront `isinstance(..., str)` guards for `host`/`local_address`/`path` (and NUL-byte `httpcore.ConnectError`) in `_AsyncIONetworkBackend` (`7a97d618` 1st-try `APPROVE`, `5,074 passed`).
+   - `0e8dc3d` (`PR-65C`): Added `path` `str` `TypeError` symmetry across `Cookies.get`/`delete`/`clear` while preserving `Mapping.get(non_str_key) is None` (`7a97d618` 1st-try `APPROVE`, **`5,081 passed / 1 skipped / 0 failed`**).
+3. **Wave 40 Part B Complete (`4/4` 1st-Try `VERDICT: APPROVE`, 91/91 Strictly Disjoint Approved Standalone Local Branches)**:
+   - Cut & verified `#89` (`ea574d6` redirect extensions/hostless HTTP(S)/Location OWS), `#90` (`aa53449` transport request stream polarity without `assert`), `#91` (`6109a9c` auth flow yielded `Request` validation & coroutine close), and folded `PR-65C` (`domain` + `path` symmetry) into `#85` (`6cb3329`). All 4 passed `ruff`, `mypy httpx tests` (60/60), 100% modified-line branch coverage, `7a97d618` 1st-try `APPROVE`, and `PATCH_CRLF_COUNT=0`.
+4. **Wave 41 Auto-Started (`PR-66A..C` + `#92..#95`)**: Starting RED-first with `PR-66A` (`NetRCAuth(file=...)` OS FD hijack rejection), `PR-66B` (`WSGITransport._parse_wsgi_status` strict RFC 9112/PEP 3333 validation), and `PR-66C` (`ASGITransport`/`WSGITransport` eager init validation).
+
 
 
 

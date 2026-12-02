@@ -597,14 +597,21 @@ class _AsyncIONetworkBackend(httpcore.AsyncNetworkBackend):
     ) -> httpcore.AsyncNetworkStream:
         loop = asyncio.get_running_loop()
 
+        if not isinstance(host, str):
+            raise TypeError(f"host must be str, got {type(host).__name__}.")
         if isinstance(port, bool) or not isinstance(port, int):
             raise TypeError(f"port must be int, got {type(port).__name__}.")
         if not (0 <= port <= 65535):
             raise httpcore.ConnectError(f"Invalid port: {port!r}")
         if "\x00" in host:
             raise httpcore.ConnectError(f"Invalid host: {host!r}")
-        if local_address is not None and "\x00" in local_address:
-            raise httpcore.ConnectError(f"Invalid local_address: {local_address!r}")
+        if local_address is not None:
+            if not isinstance(local_address, str):
+                raise TypeError(
+                    f"local_address must be str, got {type(local_address).__name__}."
+                )
+            if "\x00" in local_address:
+                raise httpcore.ConnectError(f"Invalid local_address: {local_address!r}")
 
         family = 0
         local_addr: tuple[str, int] | None = None
@@ -673,6 +680,10 @@ class _AsyncIONetworkBackend(httpcore.AsyncNetworkBackend):
         timeout: float | None = None,
         socket_options: typing.Iterable[SOCKET_OPTION] | None = None,
     ) -> httpcore.AsyncNetworkStream:
+        if not isinstance(path, str):
+            raise TypeError(f"path must be str, got {type(path).__name__}.")
+        if "\x00" in path:
+            raise httpcore.ConnectError(f"Invalid unix socket path: {path!r}")
         if sys.platform == "win32":
             raise RuntimeError(
                 "Attempted to connect to a UNIX socket on a Windows system."

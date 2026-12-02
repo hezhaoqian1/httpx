@@ -770,3 +770,208 @@ def test_sync_auth() -> None:
 
     assert response.status_code == 200
     assert response.json() == {"auth": "sync-auth"}
+
+
+def test_digest_auth_concurrent_401_monotonic_nc_and_sess_cnonce() -> None:
+    # Two concurrent flows receiving the same 401 challenge must receive
+    # strictly increasing nc values and share the first session cnonce for -sess.
+    auth = httpx.DigestAuth(username="alice", password="secret")
+    challenge_header = (
+        'Digest realm="app", nonce="shared-nonce", algorithm=MD5-SESS, qop="auth"'
+    )
+
+    req1 = httpx.Request("GET", "https://example.org/r1")
+    req2 = httpx.Request("GET", "https://example.org/r2")
+    flow1 = auth.sync_auth_flow(req1)
+    flow2 = auth.sync_auth_flow(req2)
+
+    assert "Authorization" not in next(flow1).headers
+    assert "Authorization" not in next(flow2).headers
+
+    resp1 = httpx.Response(
+        401, headers={"WWW-Authenticate": challenge_header}, request=req1
+    )
+    resp2 = httpx.Response(
+        401, headers={"WWW-Authenticate": challenge_header}, request=req2
+    )
+
+    retry1 = flow1.send(resp1)
+    retry2 = flow2.send(resp2)
+
+    p1 = parse_keqv_list(retry1.headers["Authorization"][7:].split(", "))
+    p2 = parse_keqv_list(retry2.headers["Authorization"][7:].split(", "))
+    assert p1["nc"] == "00000001"
+    assert p2["nc"] == "00000002"
+
+    # Verify HA1 for retry2 used retry1's session cnonce (RFC 7616 §3.4.2).
+    def md5(data: bytes) -> bytes:
+        return hashlib.md5(data).hexdigest().encode()
+
+    base_ha1 = md5(b"alice:app:secret")
+    sess_ha1 = md5(b":".join((base_ha1, b"shared-nonce", p1["cnonce"].encode())))
+    ha2 = md5(b"GET:/r2")
+    expected_resp2 = md5(
+        b":".join(
+            (
+                sess_ha1,
+                b"shared-nonce",
+                b"00000002",
+                p2["cnonce"].encode(),
+                b"auth",
+                ha2,
+            )
+        )
+    ).decode()
+    assert p2["response"] == expected_resp2
+
+    # Subsequent cached request gets nc=00000003 and keeps the same session HA1.
+    req3 = httpx.Request("GET", "https://example.org/r3")
+    flow3 = auth.sync_auth_flow(req3)
+    sent3 = next(flow3)
+    p3 = parse_keqv_list(sent3.headers["Authorization"][7:].split(", "))
+    assert p3["nc"] == "00000003"
+
+    # Multi-threaded burst against a shared DigestAuth produces unique monotonic ncs.
+    seen_ncs: list[str] = []
+    seen_lock = threading.Lock()
+    barrier = threading.Barrier(4)
+
+    def worker(idx: int) -> None:
+        barrier.wait()
+        req = httpx.Request("GET", f"https://example.org/t/{idx}")
+        flow = auth.sync_auth_flow(req)
+        sent = next(flow)
+        nc = parse_keqv_list(sent.headers["Authorization"][7:].split(", "))["nc"]
+        with seen_lock:
+            seen_ncs.append(nc)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert sorted(seen_ncs) == ["00000004", "00000005", "00000006", "00000007"]
+
+    # RFC 2617 -sess without qop emits cnonce (also covers response._request=None).
+    auth_no_qop = httpx.DigestAuth(username="alice", password="secret")
+    req_nq = httpx.Request("GET", "https://example.org/noqop")
+    flow_nq = auth_no_qop.sync_auth_flow(req_nq)
+    next(flow_nq)
+    retry_nq = flow_nq.send(
+        httpx.Response(
+            401,
+            headers={
+                "WWW-Authenticate": (
+                    'Digest realm="app", nonce="nq-nonce", algorithm=MD5-SESS'
+                )
+            },
+        )
+    )
+    assert 'cnonce="' in retry_nq.headers["Authorization"]
+
+    # History hop missing an attributable request is refused fail-closed.
+    auth_unattr = httpx.DigestAuth(username="alice", password="secret")
+    req_unattr = httpx.Request("GET", "https://example.org/protected")
+    flow_unattr = auth_unattr.sync_auth_flow(req_unattr)
+    next(flow_unattr)
+    with pytest.raises(StopIteration):
+        flow_unattr.send(
+            httpx.Response(
+                401,
+                headers={
+                    "WWW-Authenticate": (
+                        'Digest realm="app", nonce="unattr-nonce", qop="auth"'
+                    )
+                },
+                request=req_unattr,
+                history=[httpx.Response(302)],
+            )
+        )
+
+
+@pytest.mark.anyio
+async def test_digest_auth_isolates_cross_origin_and_bounce_back_redirects() -> None:
+    seen_auth_headers: list[tuple[str, str | None]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_auth_headers.append(
+            (str(request.url), request.headers.get("Authorization"))
+        )
+        if str(request.url) == "https://app.example/cross":
+            return httpx.Response(302, headers={"Location": "https://evil.example/401"})
+        if str(request.url) == "https://evil.example/401":
+            return httpx.Response(
+                401,
+                headers={
+                    "WWW-Authenticate": (
+                        'Digest realm="evil", nonce="evil-nonce", qop="auth"'
+                    )
+                },
+            )
+        if str(request.url) == "https://app.example/bounce":
+            return httpx.Response(
+                302, headers={"Location": "https://evil.example/back"}
+            )
+        if str(request.url) == "https://evil.example/back":
+            return httpx.Response(
+                302, headers={"Location": "https://app.example/victim"}
+            )
+        if str(request.url) == "https://app.example/downgrade":
+            return httpx.Response(
+                302, headers={"Location": "http://app.example/back-https"}
+            )
+        if str(request.url) == "http://app.example/back-https":
+            return httpx.Response(
+                302, headers={"Location": "https://app.example/victim"}
+            )
+        if str(request.url) == "https://app.example/victim":
+            return httpx.Response(
+                401,
+                headers={
+                    "WWW-Authenticate": (
+                        'Digest realm="app", nonce="victim-nonce", qop="auth"'
+                    )
+                },
+            )
+        if str(request.url) == "https://app.example/ok":
+            if "Authorization" not in request.headers:
+                return httpx.Response(
+                    401,
+                    headers={
+                        "WWW-Authenticate": (
+                            'Digest realm="app", nonce="ok-nonce", qop="auth"'
+                        )
+                    },
+                )
+            return httpx.Response(200, text="ok")
+        return httpx.Response(200, text="other")
+
+    auth = httpx.DigestAuth(username="alice", password="secret")
+
+    # Sync client checks
+    with httpx.Client(
+        transport=httpx.MockTransport(handler), follow_redirects=True, auth=auth
+    ) as client:
+        assert client.get("https://app.example/cross").status_code == 401
+        assert client.get("https://app.example/bounce").status_code == 401
+        assert client.get("https://app.example/downgrade").status_code == 401
+        assert all(hdr is None for _, hdr in seen_auth_headers)
+
+        # Authenticate on app.example; cached credentials must not leak cross-origin.
+        assert client.get("https://app.example/ok").status_code == 200
+        seen_auth_headers.clear()
+        assert client.get("https://other.example/resource").status_code == 200
+        assert seen_auth_headers == [("https://other.example/resource", None)]
+
+    # Async client parity checks
+    seen_auth_headers.clear()
+    async_auth = httpx.DigestAuth(username="alice", password="secret")
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), follow_redirects=True, auth=async_auth
+    ) as async_client:
+        assert (await async_client.get("https://app.example/cross")).status_code == 401
+        assert (await async_client.get("https://app.example/bounce")).status_code == 401
+        assert (
+            await async_client.get("https://app.example/downgrade")
+        ).status_code == 401
+        assert all(hdr is None for _, hdr in seen_auth_headers)

@@ -445,3 +445,62 @@ async def test_async_invalid_redirect():
             await client.get(
                 "http://example.org/invalid_redirect", follow_redirects=True
             )
+
+
+@pytest.mark.anyio
+async def test_redirect_strips_stale_digest_authorization() -> None:
+    captured: list[list[str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/same-origin":
+            return httpx.Response(302, headers={"Location": "/target"})
+        if request.url.path == "/upgrade":
+            return httpx.Response(
+                302, headers={"Location": "https://example.org/target"}
+            )
+        captured.append(request.headers.get_list("Authorization"))
+        return httpx.Response(200)
+
+    cases: list[tuple[str, list[tuple[str, str]], list[str]]] = [
+        (
+            "https://example.org/same-origin",
+            [("Authorization", 'Digest username="a", nonce="n"')],
+            [],
+        ),
+        (
+            "https://example.org/same-origin",
+            [
+                ("Authorization", '  \tdIgEsT username="a"'),
+                ("Authorization", "Digest"),
+                ("Authorization", "Bearer keep-me"),
+                ("Authorization", "Digestive keep-me-too"),
+            ],
+            ["Bearer keep-me", "Digestive keep-me-too"],
+        ),
+        (
+            "http://example.org/upgrade",
+            [
+                ("Authorization", 'Digest username="a", nonce="n"'),
+                ("Authorization", "Bearer upgrade-ok"),
+            ],
+            ["Bearer upgrade-ok"],
+        ),
+    ]
+
+    with httpx.Client(
+        transport=httpx.MockTransport(handler), follow_redirects=True
+    ) as client:
+        for url, req_headers, expected_auth in cases:
+            captured.clear()
+            resp = client.get(url, headers=req_headers)
+            assert resp.status_code == 200
+            assert captured == [expected_auth]
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), follow_redirects=True
+    ) as async_client:
+        for url, req_headers, expected_auth in cases:
+            captured.clear()
+            resp = await async_client.get(url, headers=req_headers)
+            assert resp.status_code == 200
+            assert captured == [expected_auth]

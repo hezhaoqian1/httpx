@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import threading
 import time
 import typing
 from base64 import b64encode
@@ -15,8 +16,17 @@ from ._utils import to_bytes, to_str, unquote
 if typing.TYPE_CHECKING:  # pragma: no cover
     from hashlib import _Hash
 
+    from ._urls import URL
+
 
 __all__ = ["Auth", "BasicAuth", "DigestAuth", "FunctionAuth", "NetRCAuth"]
+
+_DEFAULT_PORTS = {"ftp": 21, "http": 80, "https": 443, "ws": 80, "wss": 443}
+
+
+def _url_origin(url: URL) -> tuple[str, bytes, int | None]:
+    port = url.port if url.port is not None else _DEFAULT_PORTS.get(url.scheme)
+    return (url.scheme, url.raw_host, port)
 
 
 class Auth:
@@ -188,12 +198,27 @@ class DigestAuth(Auth):
         self._username = to_bytes(username)
         self._password = to_bytes(password)
         self._last_challenge: _DigestAuthChallenge | None = None
+        self._last_challenge_origin: tuple[str, bytes, int | None] | None = None
         self._nonce_count = 1
+        self._lock = threading.Lock()
 
     def auth_flow(self, request: Request) -> typing.Generator[Request, Response, None]:
-        if self._last_challenge:
+        request_origin = _url_origin(request.url)
+        cached_challenge: _DigestAuthChallenge | None = None
+        nonce_count = 1
+        with self._lock:
+            if (
+                self._last_challenge is not None
+                and request.url.raw_host
+                and request_origin == self._last_challenge_origin
+            ):
+                cached_challenge = self._last_challenge
+                nonce_count = self._nonce_count
+                self._nonce_count += 1
+
+        if cached_challenge is not None:
             request.headers["Authorization"] = self._build_auth_header(
-                request, self._last_challenge
+                request, cached_challenge, nonce_count
             )
 
         response = yield request
@@ -201,6 +226,23 @@ class DigestAuth(Auth):
         if response.status_code != 401 or "www-authenticate" not in response.headers:
             # If the response is not a 401 then we don't
             # need to build an authenticated request.
+            return
+
+        target_request = request
+        target_origin = request_origin
+        if response._request is not None:
+            response_origin = _url_origin(response._request.url)
+            if response_origin != request_origin:
+                return
+            target_request = response._request
+            target_origin = response_origin
+
+        if any(
+            hist._request is None or _url_origin(hist._request.url) != request_origin
+            for hist in response.history
+        ):
+            # Never answer or cache Digest challenges if any intermediate
+            # redirect hop crossed origins or lacks an attributable request.
             return
 
         for auth_header in response.headers.get_list("www-authenticate"):
@@ -211,15 +253,36 @@ class DigestAuth(Auth):
             # header, then we don't need to build an authenticated request.
             return
 
-        self._last_challenge = self._parse_challenge(request, response, auth_header)
-        self._nonce_count = 1
-
-        request.headers["Authorization"] = self._build_auth_header(
-            request, self._last_challenge
+        challenge = self._parse_challenge(target_request, response, auth_header)
+        authorization, cnonce = self._build_auth_header_with_cnonce(
+            target_request, challenge, nonce_count=1
         )
-        if response.cookies:
-            Cookies(response.cookies).set_cookie_header(request=request)
-        yield request
+
+        reused_challenge: _DigestAuthChallenge | None = None
+        allocated_nc = 1
+        with self._lock:
+            if (
+                self._last_challenge is not None
+                and self._last_challenge_origin == target_origin
+                and self._last_challenge._replace(session_cnonce=None) == challenge
+            ):
+                reused_challenge = self._last_challenge
+                allocated_nc = self._nonce_count
+                self._nonce_count += 1
+            else:
+                self._last_challenge = challenge._replace(session_cnonce=cnonce)
+                self._last_challenge_origin = target_origin
+                self._nonce_count = 2
+
+        if reused_challenge is not None:
+            authorization = self._build_auth_header(
+                target_request, reused_challenge, allocated_nc
+            )
+
+        target_request.headers["Authorization"] = authorization
+        if response._request is not None and response.cookies:
+            Cookies(response.cookies).set_cookie_header(request=target_request)
+        yield target_request
 
     def _parse_challenge(
         self, request: Request, response: Response, auth_header: str
@@ -253,8 +316,16 @@ class DigestAuth(Auth):
             raise ProtocolError(message, request=request) from exc
 
     def _build_auth_header(
-        self, request: Request, challenge: _DigestAuthChallenge
+        self, request: Request, challenge: _DigestAuthChallenge, nonce_count: int
     ) -> str:
+        authorization, _ = self._build_auth_header_with_cnonce(
+            request, challenge, nonce_count
+        )
+        return authorization
+
+    def _build_auth_header_with_cnonce(
+        self, request: Request, challenge: _DigestAuthChallenge, nonce_count: int
+    ) -> tuple[str, bytes]:
         hash_func = self._ALGORITHM_TO_HASH_FUNCTION[challenge.algorithm.upper()]
 
         def digest(data: bytes) -> bytes:
@@ -267,13 +338,16 @@ class DigestAuth(Auth):
         # TODO: implement auth-int
         HA2 = digest(A2)
 
-        nc_value = b"%08x" % self._nonce_count
-        cnonce = self._get_client_nonce(self._nonce_count, challenge.nonce)
-        self._nonce_count += 1
+        nc_value = b"%08x" % nonce_count
+        cnonce = self._get_client_nonce(nonce_count, challenge.nonce)
+        is_sess = challenge.algorithm.lower().endswith("-sess")
 
         HA1 = digest(A1)
-        if challenge.algorithm.lower().endswith("-sess"):
-            HA1 = digest(b":".join((HA1, challenge.nonce, cnonce)))
+        ha1_cnonce = cnonce
+        if is_sess:
+            if challenge.session_cnonce is not None:
+                ha1_cnonce = challenge.session_cnonce
+            HA1 = digest(b":".join((HA1, challenge.nonce, ha1_cnonce)))
 
         qop = self._resolve_qop(challenge.qop, request=request)
         if qop is None:
@@ -297,8 +371,10 @@ class DigestAuth(Auth):
             format_args["qop"] = b"auth"
             format_args["nc"] = nc_value
             format_args["cnonce"] = cnonce
+        elif is_sess:
+            format_args["cnonce"] = ha1_cnonce
 
-        return "Digest " + self._get_header_value(format_args)
+        return "Digest " + self._get_header_value(format_args), cnonce
 
     def _get_client_nonce(self, nonce_count: int, nonce: bytes) -> bytes:
         s = str(nonce_count).encode()
@@ -346,3 +422,4 @@ class _DigestAuthChallenge(typing.NamedTuple):
     algorithm: str
     opaque: bytes | None
     qop: bytes | None
+    session_cnonce: bytes | None = None

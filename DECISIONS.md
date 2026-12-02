@@ -284,6 +284,11 @@ User directives logged:
    - **Part A (`PR-61A..PR-61C`)**: Fix all 3 live-reproduced bugs on `032f0be` RED-first (`PR-61A`: close all 3 remaining same-response `Set-Cookie` wire-order bypasses incl. ignored `Set-Cookie2`, `rfc2965=True`, and plain `CookieJar()`; `PR-61B`: iterative `_flatten_multi_children` in `MultiDecoder.decode()`/`flush()`; `PR-61C`: `NetRCAuth` skip `.netrc` `default` credentials on hostless/relative URLs).
    - **Part B (`#70..#74` + Folds)**: Cut `#70..#74` (`fix-set-cookie-wire-order-and-bucket-pruning`, `fix-client-init-rollback-and-invalid-redirect-location`, `fix-transport-timeout-diagnostics-and-init-validation`, `fix-headers-encoding-update-and-multibyte-keys`, `fix-text-stream-and-content-type-rejection`) and fold `PR-60B`/`PR-60C`/`PR-61B` cleanly into `#38`/`#46`/`#53`/`#54`.
 
+## 2026-12-02 22:08 (+08:00) — Wave 36 Checkpoint (Part A 3/3 Complete, Part B 7/10 Approved, Heartbeat Rebuilt)
+1. **Strict Local-Only Push Pause Maintained & Heartbeat Rebuilt**: Zero `git push` executed across `ai-lab/httpx-hardening`, `upstream/*`, or `origin`; rebuilt 15-minute silent daemon heartbeat (`99aceff7-d9d9-4f79-9fdd-88915c7c2cdd/task-5757`, `*/15 * * * *`, `IsDaemon: true`) after server restart.
+2. **Wave 36 Part A Complete (`4,840 passed / 1 skipped / 0 failed` Offline)**: Landed `f9ea9ee` (`PR-61A`), `e689f02` (`PR-61B` with DFS cycle guard), and `3d07013` (`PR-61C` `NetRCAuth` hostless/dot-only URL guard) locally on `ai-lab/httpx-hardening`, all 3 `VERDICT: APPROVE` from `7a97d618`.
+3. **Wave 36 Part B (7/10 Approved, 3 Minor Fixes Queued)**: `7a97d618` approved `#71` (`5180e6d`), `#72` (`9263954`), `#73` (`4848ad7`), `#74` (`f47bc9e`), and amended `#8` (`93b28ed`, `PR-44H`), `#38` (`ae9a132`, `PR-60B`), `#46` (`3767862`, `PR-61B`); queued 3 surgical v2 fixes (`#70` lockless/custom `CookieJar` guard, `#54` unread streaming `return "utf-8"`, `#53` `requires_request_body` double-`aclose` guard) to execute immediately once read-only Wave 37 scout `30e37cb1` finishes so no `git checkout` runs concurrently with an active reader.
+
 
 
 

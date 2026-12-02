@@ -2941,7 +2941,18 @@ class Response:
                         await _aclose_stream_iter(self.stream, active_iter)
                 finally:
                     with _shield_cancellation():
-                        await self.stream.aclose()
+                        stream = self.stream
+                        stream_cls = type(stream)
+                        unshielded = getattr(stream_cls, "_aclose_unshielded", None)
+                        if (
+                            unshielded is not None
+                            and "aclose" not in stream.__dict__
+                            and getattr(stream_cls, "_httpx_builtin_aclose", None)
+                            is stream_cls.aclose
+                        ):
+                            await unshielded(stream)
+                        else:
+                            await stream.aclose()
 
 
 def _normalize_cookie_host(host: str) -> str:

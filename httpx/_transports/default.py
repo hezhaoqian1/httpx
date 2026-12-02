@@ -420,7 +420,7 @@ def _validate_outbound_http_request(
     method: str,
     target: typing.Any,
     raw_headers: list[tuple[bytes, bytes]],
-) -> None:
+) -> bool:
     if method not in _COMMON_HTTP_METHODS and _HTTP_TOKEN_STR_MATCH(method) is None:
         raise LocalProtocolError(f"Invalid HTTP method: {method!r}")
     if isinstance(target, bytes):
@@ -440,6 +440,7 @@ def _validate_outbound_http_request(
     host_count = 0
     content_length: bytes | None = None
     has_transfer_encoding = False
+    has_proxy_auth = False
     values: list[bytes] = []
     extra_names: list[bytes] = []
     append_value = values.append
@@ -472,7 +473,7 @@ def _validate_outbound_http_request(
                 )
             append_value(value)
         name_len = len(name)
-        if name_len == 4 or name_len == 14 or name_len == 17:
+        if name_len == 4 or name_len == 14 or name_len == 17 or name_len == 19:
             lower_name = name.lower()
             if lower_name == b"host":
                 host_count += 1
@@ -490,6 +491,8 @@ def _validate_outbound_http_request(
                 content_length = value
             elif lower_name == b"transfer-encoding":
                 has_transfer_encoding = True
+            elif lower_name == b"proxy-authorization":
+                has_proxy_auth = True
     if extra_names and b"".join(extra_names).translate(None, _HTTP_TOKEN_BYTES):
         bad_names = [n for n in extra_names if n.translate(None, _HTTP_TOKEN_BYTES)]
         raise LocalProtocolError(f"Invalid HTTP header name: {bad_names[0]!r}")
@@ -509,19 +512,17 @@ def _validate_outbound_http_request(
         raise LocalProtocolError(
             "Cannot send both Content-Length and Transfer-Encoding headers."
         )
+    return has_proxy_auth
 
 
 def _strip_proxy_authorization(
     raw_headers: list[tuple[bytes, bytes]],
 ) -> list[tuple[bytes, bytes]]:
-    for name, _ in raw_headers:
-        if len(name) == 19 and name.lower() == b"proxy-authorization":
-            return [
-                (k, v)
-                for k, v in raw_headers
-                if not (len(k) == 19 and k.lower() == b"proxy-authorization")
-            ]
-    return raw_headers
+    return [
+        (k, v)
+        for k, v in raw_headers
+        if not (len(k) == 19 and k.lower() == b"proxy-authorization")
+    ]
 
 
 def _normalize_request_extensions(
@@ -956,13 +957,14 @@ class HTTPTransport(BaseTransport):
         req: typing.Any = None
         tracked_stream: _TrackedSyncRequestStream | None = None
         try:
-            if (
-                request.url.raw_scheme in (b"http", b"https", b"ws", b"wss")
-                and not request.url.raw_host
-            ):
+            url = request.url
+            raw_scheme = url.raw_scheme
+            raw_host = url.raw_host
+            if raw_scheme in (b"http", b"https", b"ws", b"wss") and not raw_host:
                 raise LocalProtocolError("Request URL is missing a host.")
-            if request.url.port is not None and not (0 <= request.url.port <= 65535):
-                raise ConnectError(f"Invalid port: {request.url.port}")
+            port = url.port
+            if port is not None and not (0 <= port <= 65535):
+                raise ConnectError(f"Invalid port: {port}")
             if self._proxy_port is not None and not (0 <= self._proxy_port <= 65535):
                 raise ConnectError(f"Invalid proxy port: {self._proxy_port}")
             extensions = _normalize_request_extensions(
@@ -971,13 +973,13 @@ class HTTPTransport(BaseTransport):
                 strip_sni_hostname=self._proxy_scheme == "https",
             )
             raw_headers = request.headers.raw
-            target = (
-                extensions["target"] if "target" in extensions else request.url.raw_path
+            raw_path = url.raw_path
+            target = extensions["target"] if "target" in extensions else raw_path
+            has_proxy_auth = _validate_outbound_http_request(
+                request.method, target, raw_headers
             )
-            _validate_outbound_http_request(request.method, target, raw_headers)
-            if not (
-                self._proxy_scheme in ("http", "https")
-                and request.url.raw_scheme == b"http"
+            if has_proxy_auth and not (
+                self._proxy_scheme in ("http", "https") and raw_scheme == b"http"
             ):
                 raw_headers = _strip_proxy_authorization(raw_headers)
             req_content: typing.Iterable[bytes]
@@ -989,10 +991,10 @@ class HTTPTransport(BaseTransport):
             req = self._httpcore_request(
                 method=request.method,
                 url=self._httpcore_url(
-                    scheme=request.url.raw_scheme,
-                    host=request.url.raw_host,
-                    port=request.url.port,
-                    target=request.url.raw_path,
+                    scheme=raw_scheme,
+                    host=raw_host,
+                    port=port,
+                    target=raw_path,
                 ),
                 headers=raw_headers,
                 content=req_content,
@@ -1084,6 +1086,20 @@ class AsyncResponseStream(AsyncByteStream):
                 self._aiter_gen = None
                 await _aclose_stream_iter(self._httpcore_stream, stream_iter)
 
+    async def _aclose_unshielded(self) -> None:
+        aiter_gen = self._aiter_gen
+        if aiter_gen is not None and not getattr(aiter_gen, "ag_running", False):
+            self._aiter_gen = None
+        else:
+            aiter_gen = None
+        try:
+            if aiter_gen is not None:
+                await aiter_gen.aclose()
+        finally:
+            if hasattr(self._httpcore_stream, "aclose"):
+                with _MAP_HTTPCORE_EXCEPTIONS:
+                    await self._httpcore_stream.aclose()
+
     async def aclose(self) -> None:
         aiter_gen = self._aiter_gen
         if aiter_gen is not None and not getattr(aiter_gen, "ag_running", False):
@@ -1099,6 +1115,8 @@ class AsyncResponseStream(AsyncByteStream):
                 with _MAP_HTTPCORE_EXCEPTIONS:
                     with _shield_cancellation():
                         await self._httpcore_stream.aclose()
+
+    _httpx_builtin_aclose = aclose
 
 
 class AsyncHTTPTransport(AsyncBaseTransport):
@@ -1250,13 +1268,14 @@ class AsyncHTTPTransport(AsyncBaseTransport):
         req: typing.Any = None
         tracked_stream: _TrackedAsyncRequestStream | None = None
         try:
-            if (
-                request.url.raw_scheme in (b"http", b"https", b"ws", b"wss")
-                and not request.url.raw_host
-            ):
+            url = request.url
+            raw_scheme = url.raw_scheme
+            raw_host = url.raw_host
+            if raw_scheme in (b"http", b"https", b"ws", b"wss") and not raw_host:
                 raise LocalProtocolError("Request URL is missing a host.")
-            if request.url.port is not None and not (0 <= request.url.port <= 65535):
-                raise ConnectError(f"Invalid port: {request.url.port}")
+            port = url.port
+            if port is not None and not (0 <= port <= 65535):
+                raise ConnectError(f"Invalid port: {port}")
             if self._proxy_port is not None and not (0 <= self._proxy_port <= 65535):
                 raise ConnectError(f"Invalid proxy port: {self._proxy_port}")
             extensions = _normalize_request_extensions(
@@ -1265,13 +1284,13 @@ class AsyncHTTPTransport(AsyncBaseTransport):
                 strip_sni_hostname=self._proxy_scheme == "https",
             )
             raw_headers = request.headers.raw
-            target = (
-                extensions["target"] if "target" in extensions else request.url.raw_path
+            raw_path = url.raw_path
+            target = extensions["target"] if "target" in extensions else raw_path
+            has_proxy_auth = _validate_outbound_http_request(
+                request.method, target, raw_headers
             )
-            _validate_outbound_http_request(request.method, target, raw_headers)
-            if not (
-                self._proxy_scheme in ("http", "https")
-                and request.url.raw_scheme == b"http"
+            if has_proxy_auth and not (
+                self._proxy_scheme in ("http", "https") and raw_scheme == b"http"
             ):
                 raw_headers = _strip_proxy_authorization(raw_headers)
             req_content: typing.AsyncIterable[bytes]
@@ -1283,10 +1302,10 @@ class AsyncHTTPTransport(AsyncBaseTransport):
             req = self._httpcore_request(
                 method=request.method,
                 url=self._httpcore_url(
-                    scheme=request.url.raw_scheme,
-                    host=request.url.raw_host,
-                    port=request.url.port,
-                    target=request.url.raw_path,
+                    scheme=raw_scheme,
+                    host=raw_host,
+                    port=port,
+                    target=raw_path,
                 ),
                 headers=raw_headers,
                 content=req_content,

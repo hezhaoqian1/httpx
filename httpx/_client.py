@@ -61,6 +61,7 @@ from ._transports.asgi import ASGITransport
 from ._transports.base import AsyncBaseTransport, BaseTransport
 from ._transports.default import (
     AsyncHTTPTransport,
+    AsyncResponseStream,
     HTTPTransport,
     _aclose_request_stream_on_error,
     _close_request_stream_on_error,
@@ -467,10 +468,25 @@ class BoundAsyncStream(AsyncByteStream):
     def __aiter__(self) -> typing.AsyncIterator[bytes]:
         return self._stream.__aiter__()
 
+    async def _aclose_unshielded(self) -> None:
+        elapsed = time.perf_counter() - self._start
+        self._response.elapsed = datetime.timedelta(seconds=elapsed)
+        stream = self._stream
+        if (
+            type(stream) is AsyncResponseStream
+            and "aclose" not in stream.__dict__
+            and AsyncResponseStream.aclose is AsyncResponseStream._httpx_builtin_aclose
+        ):
+            await stream._aclose_unshielded()
+        else:
+            await stream.aclose()
+
     async def aclose(self) -> None:
         elapsed = time.perf_counter() - self._start
         self._response.elapsed = datetime.timedelta(seconds=elapsed)
         await self._stream.aclose()
+
+    _httpx_builtin_aclose = aclose
 
 
 EventHook = typing.Callable[..., typing.Any]

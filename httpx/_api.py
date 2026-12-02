@@ -123,7 +123,7 @@ def request(
             )
     except BaseException:
         if not client_entered:
-            _close_sync_content_on_error(content)
+            _close_sync_content_on_error(content, data)
         raise
 
 
@@ -181,7 +181,7 @@ def stream(
                 yield response
     except BaseException:
         if not client_entered:
-            _close_sync_content_on_error(content)
+            _close_sync_content_on_error(content, data)
         raise
 
 

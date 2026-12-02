@@ -273,29 +273,41 @@ async def _aclose_async_request_streams_on_error(
         await _aclose_async_request_stream(next_request.stream, suppress_errors=True)
 
 
-def _close_sync_content_on_error(content: object) -> None:
-    if isinstance(content, SyncByteStream):
-        _close_sync_request_stream(content, suppress_errors=True)
+def _close_sync_content_on_error(content: object, data: object = None) -> None:
+    target = (
+        content
+        if content is not None
+        else (data if not isinstance(data, typing.Mapping) else None)
+    )
+    if isinstance(target, SyncByteStream):
+        _close_sync_request_stream(target, suppress_errors=True)
     elif (
-        inspect.isgenerator(content)
-        and inspect.getgeneratorstate(content) == inspect.GEN_SUSPENDED
+        inspect.isgenerator(target)
+        and inspect.getgeneratorstate(target) == inspect.GEN_SUSPENDED
     ):
         try:
-            content.close()
+            target.close()
         except Exception:
             pass
 
 
-async def _aclose_async_content_on_error(content: object) -> None:
-    if isinstance(content, AsyncByteStream):
-        await _aclose_async_request_stream(content, suppress_errors=True)
+async def _aclose_async_content_on_error(content: object, data: object = None) -> None:
+    target = (
+        content
+        if content is not None
+        else (data if not isinstance(data, typing.Mapping) else None)
+    )
+    if isinstance(target, AsyncByteStream):
+        await _aclose_async_request_stream(target, suppress_errors=True)
+    elif isinstance(target, SyncByteStream):
+        _close_sync_request_stream(target, suppress_errors=True)
     elif (
-        inspect.isasyncgen(content)
-        and inspect.getasyncgenstate(content) == inspect.AGEN_SUSPENDED
+        inspect.isasyncgen(target)
+        and inspect.getasyncgenstate(target) == inspect.AGEN_SUSPENDED
     ):
         with _shield_cancellation():
             try:
-                await content.aclose()
+                await target.aclose()
             except Exception:
                 pass
 
@@ -1471,7 +1483,7 @@ class Client(BaseClient):
                 extensions=extensions,
             )
         except BaseException:
-            _close_sync_content_on_error(content)
+            _close_sync_content_on_error(content, data)
             raise
         return self.send(request, auth=auth, follow_redirects=follow_redirects)
 
@@ -1526,7 +1538,7 @@ class Client(BaseClient):
                 extensions=extensions,
             )
         except BaseException:
-            _close_sync_content_on_error(content)
+            _close_sync_content_on_error(content, data)
             raise
         response = self.send(
             request=request,
@@ -2416,7 +2428,7 @@ class AsyncClient(BaseClient):
                 extensions=extensions,
             )
         except BaseException:
-            await _aclose_async_content_on_error(content)
+            await _aclose_async_content_on_error(content, data)
             raise
         return await self.send(request, auth=auth, follow_redirects=follow_redirects)
 
@@ -2471,7 +2483,7 @@ class AsyncClient(BaseClient):
                 extensions=extensions,
             )
         except BaseException:
-            await _aclose_async_content_on_error(content)
+            await _aclose_async_content_on_error(content, data)
             raise
         response = await self.send(
             request=request,

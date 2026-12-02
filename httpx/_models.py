@@ -1453,6 +1453,7 @@ class Response:
         self.default_encoding = _validate_default_encoding(default_encoding)
         self._active_stream_iter: typing.Iterator[bytes] | None = None
         self._active_stream_aiter: typing.AsyncIterator[bytes] | None = None
+        self._stream_eof = False
 
         if stream is None:
             has_input_headers = headers is not None
@@ -1891,6 +1892,7 @@ class Response:
                 "_decoder",
                 "_active_stream_iter",
                 "_active_stream_aiter",
+                "_stream_eof",
             ]
         }
 
@@ -1902,6 +1904,7 @@ class Response:
         self.stream = UnattachedStream()
         self._active_stream_iter = None
         self._active_stream_aiter = None
+        self._stream_eof = False
 
     def _content_length_exceeds(self, max_bytes: int) -> bool:
         request = self._request
@@ -2122,11 +2125,19 @@ class Response:
         return self._content
 
     def _raise_if_closed_during_sync_iter(self) -> None:
-        if self._active_stream_iter is None and not hasattr(self, "_content"):
+        if (
+            self._active_stream_iter is None
+            and not self._stream_eof
+            and not hasattr(self, "_content")
+        ):
             raise StreamClosed()
 
     def _raise_if_closed_during_async_iter(self) -> None:
-        if self._active_stream_aiter is None and not hasattr(self, "_content"):
+        if (
+            self._active_stream_aiter is None
+            and not self._stream_eof
+            and not hasattr(self, "_content")
+        ):
             raise StreamClosed()
 
     def iter_bytes(self, chunk_size: int | None = None) -> typing.Iterator[bytes]:
@@ -2172,6 +2183,7 @@ class Response:
                             if self._active_stream_iter is stream_iter:
                                 self._active_stream_iter = None
                                 _close_stream_iter(self.stream, stream_iter)
+                    self._stream_eof = True
                 finally:
                     self.close()
                 return
@@ -2191,6 +2203,7 @@ class Response:
                                     )
                                     if self.is_closed:
                                         self._raise_if_closed_during_sync_iter()
+                        self._stream_eof = True
                         for decoded in decoder._iter_flush(_DEFAULT_DECODE_CHUNK_SIZE):
                             yield (
                                 decoded
@@ -2210,6 +2223,7 @@ class Response:
                                     yield decoded_chunk
                                     if self.is_closed:
                                         self._raise_if_closed_during_sync_iter()
+                        self._stream_eof = True
                         decoded = decoder.flush()
                         flushed_chunk = (
                             decoded
@@ -2239,6 +2253,7 @@ class Response:
                                         yield chunk
                                         if self.is_closed:
                                             self._raise_if_closed_during_sync_iter()
+                        self._stream_eof = True
                         for decoded in decoder._iter_flush(decode_limit):
                             flushed_chunk = (
                                 decoded
@@ -2259,6 +2274,7 @@ class Response:
                                     yield chunk
                                     if self.is_closed:
                                         self._raise_if_closed_during_sync_iter()
+                        self._stream_eof = True
                         decoded = decoder.flush()
                         flushed_chunk = (
                             decoded
@@ -2410,6 +2426,9 @@ class Response:
             if chunker is not None:
                 for chunk in chunker.flush():
                     yield chunk
+                    if self.is_closed:
+                        self._raise_if_closed_during_sync_iter()
+            self._stream_eof = True
         finally:
             self.close()
 
@@ -2680,6 +2699,7 @@ class Response:
                             if self._active_stream_aiter is stream_iter:
                                 self._active_stream_aiter = None
                                 await _aclose_stream_iter(self.stream, stream_iter)
+                    self._stream_eof = True
                 finally:
                     await self.aclose()
                 return
@@ -2699,6 +2719,7 @@ class Response:
                                     )
                                     if self.is_closed:
                                         self._raise_if_closed_during_async_iter()
+                        self._stream_eof = True
                         for decoded in decoder._iter_flush(_DEFAULT_DECODE_CHUNK_SIZE):
                             yield (
                                 decoded
@@ -2718,6 +2739,7 @@ class Response:
                                     yield decoded_chunk
                                     if self.is_closed:
                                         self._raise_if_closed_during_async_iter()
+                        self._stream_eof = True
                         decoded = decoder.flush()
                         flushed_chunk = (
                             decoded
@@ -2747,6 +2769,7 @@ class Response:
                                         yield chunk
                                         if self.is_closed:
                                             self._raise_if_closed_during_async_iter()
+                        self._stream_eof = True
                         for decoded in decoder._iter_flush(decode_limit):
                             flushed_chunk = (
                                 decoded
@@ -2768,6 +2791,7 @@ class Response:
                                     yield chunk
                                     if self.is_closed:
                                         self._raise_if_closed_during_async_iter()
+                        self._stream_eof = True
                         decoded = decoder.flush()
                         flushed_chunk = (
                             decoded
@@ -2915,6 +2939,9 @@ class Response:
             if chunker is not None:
                 for chunk in chunker.flush():
                     yield chunk
+                    if self.is_closed:
+                        self._raise_if_closed_during_async_iter()
+            self._stream_eof = True
         finally:
             await self.aclose()
 

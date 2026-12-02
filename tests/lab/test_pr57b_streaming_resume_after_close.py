@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import gzip
+import pickle
 import typing
 
 import pytest
@@ -231,3 +232,145 @@ async def test_pr57b_async_streaming_iterators_raise_stream_closed() -> None:
     r_ok = httpx.Response(200, content=_aiter_chunks([b"line1\n", b"line2\n"]))
     assert [line async for line in r_ok.aiter_lines()] == ["line1", "line2"]
     assert r_ok.is_closed is True
+
+
+def test_pr58d_sync_eof_flush_and_chunker_flush_close_parity() -> None:
+    class _BufferingDecoder(httpx._decoders.ContentDecoder):
+        def __init__(self) -> None:
+            self._buf = bytearray()
+
+        def decode(self, data: bytes) -> bytes:
+            self._buf.extend(data)
+            return b""
+
+        def flush(self) -> bytes:
+            return bytes(self._buf)
+
+    class _BufResp(httpx.Response):
+        def _get_content_decoder(self) -> httpx._decoders.ContentDecoder:
+            return _BufferingDecoder()
+
+    # Normal EOF followed by multi-line/multi-chunk flush() must not raise StreamClosed.
+    assert list(_BufResp(200, content=iter([b"alpha\nbeta\n"])).iter_lines()) == [
+        "alpha",
+        "beta",
+    ]
+    assert list(_BufResp(200, content=iter([b"abcd"])).iter_text(chunk_size=2)) == [
+        "ab",
+        "cd",
+    ]
+    assert list(_BufResp(200, content=iter([b"abcd"])).iter_bytes(chunk_size=2)) == [
+        b"ab",
+        b"cd",
+    ]
+
+    # Built-in streaming decoder full completion (chunk_size=None and chunk_size=2).
+    gz_lines = gzip.compress(b"alpha\nbeta\n")
+    assert list(
+        httpx.Response(
+            200, headers={"Content-Encoding": "gzip"}, content=iter([gz_lines])
+        ).iter_lines()
+    ) == ["alpha", "beta"]
+    assert (
+        b"".join(
+            httpx.Response(
+                200, headers={"Content-Encoding": "gzip"}, content=iter([gz_lines])
+            ).iter_bytes(chunk_size=2)
+        )
+        == b"alpha\nbeta\n"
+    )
+
+    # Closing during iter_raw(chunk_size=...) flush yield must raise StreamClosed.
+    r_flush = httpx.Response(200, content=iter([b"abc"]))
+    it_flush = r_flush.iter_raw(chunk_size=20)
+    assert next(it_flush) == b"abc"
+    r_flush.close()
+    with pytest.raises(httpx.StreamClosed):
+        next(it_flush)
+
+    # Normal completion of iter_raw(chunk_size=...) chunker.flush() still succeeds.
+    assert list(
+        httpx.Response(200, content=iter([b"abc"])).iter_raw(chunk_size=20)
+    ) == [b"abc"]
+
+    # Pickle excludes _stream_eof and resets it to False.
+    r_done = httpx.Response(200, content=iter([b"abc"]))
+    assert list(r_done.iter_raw()) == [b"abc"]
+    assert r_done._stream_eof is True
+    unpickled = pickle.loads(pickle.dumps(r_done))
+    assert unpickled._stream_eof is False
+
+
+@pytest.mark.anyio
+async def test_pr58d_async_eof_flush_and_chunker_flush_close_parity() -> None:
+    class _BufferingDecoder(httpx._decoders.ContentDecoder):
+        def __init__(self) -> None:
+            self._buf = bytearray()
+
+        def decode(self, data: bytes) -> bytes:
+            self._buf.extend(data)
+            return b""
+
+        def flush(self) -> bytes:
+            return bytes(self._buf)
+
+    class _BufResp(httpx.Response):
+        def _get_content_decoder(self) -> httpx._decoders.ContentDecoder:
+            return _BufferingDecoder()
+
+    assert [
+        line
+        async for line in _BufResp(
+            200, content=_aiter_chunks([b"alpha\nbeta\n"])
+        ).aiter_lines()
+    ] == ["alpha", "beta"]
+    assert [
+        chunk
+        async for chunk in _BufResp(200, content=_aiter_chunks([b"abcd"])).aiter_text(
+            chunk_size=2
+        )
+    ] == ["ab", "cd"]
+    assert [
+        chunk
+        async for chunk in _BufResp(200, content=_aiter_chunks([b"abcd"])).aiter_bytes(
+            chunk_size=2
+        )
+    ] == [b"ab", b"cd"]
+
+    gz_lines = gzip.compress(b"alpha\nbeta\n")
+    assert [
+        line
+        async for line in httpx.Response(
+            200,
+            headers={"Content-Encoding": "gzip"},
+            content=_aiter_chunks([gz_lines]),
+        ).aiter_lines()
+    ] == ["alpha", "beta"]
+    assert (
+        b"".join(
+            [
+                c
+                async for c in httpx.Response(
+                    200,
+                    headers={"Content-Encoding": "gzip"},
+                    content=_aiter_chunks([gz_lines]),
+                ).aiter_bytes(chunk_size=2)
+            ]
+        )
+        == b"alpha\nbeta\n"
+    )
+
+    # Closing during aiter_raw(chunk_size=...) flush yield raises StreamClosed.
+    r_flush = httpx.Response(200, content=_aiter_chunks([b"abc"]))
+    it_flush = r_flush.aiter_raw(chunk_size=20)
+    assert await anext(it_flush) == b"abc"
+    await r_flush.aclose()
+    with pytest.raises(httpx.StreamClosed):
+        await anext(it_flush)
+
+    assert [
+        c
+        async for c in httpx.Response(200, content=_aiter_chunks([b"abc"])).aiter_raw(
+            chunk_size=20
+        )
+    ] == [b"abc"]

@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import os
 import re
 import time
 import typing
 from base64 import b64encode
 from urllib.request import parse_http_list
+
+import idna
 
 from ._exceptions import ProtocolError
 from ._models import Cookies, Request, Response
@@ -142,20 +145,57 @@ class BasicAuth(Auth):
         return f"Basic {token}"
 
 
+def _normalize_netrc_host(host: str) -> str:
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
+    normalized = host.removesuffix(".").lower()
+    if ":" in normalized:
+        try:
+            return ipaddress.IPv6Address(normalized).compressed
+        except ValueError:
+            return normalized
+    if not normalized.isascii():
+        try:
+            return idna.encode(normalized).decode("ascii").lower()
+        except idna.IDNAError:
+            return normalized
+    return normalized
+
+
 class NetRCAuth(Auth):
     """
     Use a 'netrc' file to lookup basic auth credentials based on the url host.
     """
 
-    def __init__(self, file: str | None = None) -> None:
+    def __init__(self, file: str | os.PathLike[str] | None = None) -> None:
+        if file is not None and type(file) is not str:
+            if isinstance(file, os.PathLike):
+                file = os.fspath(file)
+            if not isinstance(file, str):
+                raise TypeError(
+                    "Invalid type for 'file'. Expected str, os.PathLike[str], or None,"
+                    f" got {type(file).__name__}."
+                )
         # Lazily import 'netrc'.
         # There's no need for us to load this module unless 'NetRCAuth' is being used.
         import netrc
 
         self._netrc_info = netrc.netrc(file)
+        self._hosts: dict[str, tuple[str, str | None, str | None]] = {
+            normalized: auth_tuple
+            for host, auth_tuple in self._netrc_info.hosts.items()
+            if host != "default" and (normalized := _normalize_netrc_host(host))
+        }
 
     def auth_flow(self, request: Request) -> typing.Generator[Request, Response, None]:
-        auth_info = self._netrc_info.authenticators(request.url.host)
+        raw_host = request.url.raw_host.decode("ascii")
+        host = _normalize_netrc_host(raw_host) if raw_host else ""
+        if not host:
+            yield request
+            return
+        auth_info = self._hosts.get(host)
+        if auth_info is None:
+            auth_info = self._netrc_info.hosts.get("default")
         if auth_info is None or not auth_info[2]:
             # The netrc file did not have authentication credentials for this host.
             yield request

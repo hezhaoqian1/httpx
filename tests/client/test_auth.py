@@ -770,3 +770,103 @@ def test_sync_auth() -> None:
 
     assert response.status_code == 200
     assert response.json() == {"auth": "sync-auth"}
+
+
+@pytest.mark.anyio
+async def test_netrc_auth_host_normalization_and_hostless_guard(
+    tmp_path: typing.Any,
+) -> None:
+    from base64 import b64encode
+
+    def _basic(user: str, password: str) -> str:
+        return "Basic " + b64encode(f"{user}:{password}".encode()).decode("ascii")
+
+    netrc_file = tmp_path / ".netrc"
+    netrc_file.write_text(
+        "machine API.EXAMPLE.COM. login apiuser password apipass\n"
+        "machine [0:0:0:0:0:0:0:1] login v6user password v6pass\n"
+        "machine bücher.example login idnauser password idnapass\n"
+        "machine bad:ipv6:host login badv6 password badv6pass\n"
+        "machine ..ü login badidna password badidnapass\n"
+        "machine . login dotuser password dotpass\n"
+        "default login defuser password defpass\n",
+        encoding="utf-8",
+    )
+    auth = httpx.NetRCAuth(str(netrc_file))
+    assert "" not in auth._hosts
+
+    app = App()
+    with httpx.Client(transport=httpx.MockTransport(app), auth=auth) as client:
+        assert client.get("https://api.example.com/").json() == {
+            "auth": _basic("apiuser", "apipass")
+        }
+        assert client.get("https://api.example.com./").json() == {
+            "auth": _basic("apiuser", "apipass")
+        }
+        assert client.get("https://[::1]/").json() == {
+            "auth": _basic("v6user", "v6pass")
+        }
+        assert client.get("https://bücher.example/").json() == {
+            "auth": _basic("idnauser", "idnapass")
+        }
+        assert client.get("https://other.example/").json() == {
+            "auth": _basic("defuser", "defpass")
+        }
+        for url in ("https:///nohost", "https://./dot-only"):
+            resp = client.send(httpx.Request("GET", url))
+            assert resp.json() == {"auth": None}
+
+    rel_sync = next(auth.sync_auth_flow(httpx.Request("GET", "/relative")))
+    assert "authorization" not in rel_sync.headers
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(app), auth=auth
+    ) as async_client:
+        assert (await async_client.get("https://[::1]/")).json() == {
+            "auth": _basic("v6user", "v6pass")
+        }
+        for url in ("https:///nohost", "https://./dot-only"):
+            resp = await async_client.send(httpx.Request("GET", url))
+            assert resp.json() == {"auth": None}
+
+    rel_async = await auth.async_auth_flow(
+        httpx.Request("GET", "/relative")
+    ).__anext__()
+    assert "authorization" not in rel_async.headers
+
+
+def test_netrc_auth_validates_file_type_and_accepts_pathlike(
+    tmp_path: typing.Any,
+) -> None:
+    class _StrSub(str):
+        pass
+
+    class _BytesPath(os.PathLike[bytes]):
+        def __fspath__(self) -> bytes:
+            return b"/tmp/netrc"
+
+    r_fd, w_fd = os.pipe()
+    try:
+        os.write(w_fd, b"machine example.com login alice password secret\n")
+        os.close(w_fd)
+        w_fd = -1
+        with pytest.raises(TypeError, match="Invalid type for 'file'"):
+            httpx.NetRCAuth(file=r_fd)  # type: ignore[arg-type]
+        assert os.fstat(r_fd).st_size >= 0
+    finally:
+        if w_fd != -1:  # pragma: no cover
+            os.close(w_fd)
+        os.close(r_fd)
+
+    for bad_file in (False, True, 0, 1, b"/tmp/netrc", _BytesPath()):
+        with pytest.raises(TypeError, match="Invalid type for 'file'"):
+            httpx.NetRCAuth(file=bad_file)  # type: ignore[arg-type]
+
+    netrc_file = tmp_path / "netrc"
+    netrc_file.write_text(
+        "machine example.com login alice password secret\n", encoding="utf-8"
+    )
+    for valid_file in (netrc_file, _StrSub(str(netrc_file))):
+        auth = httpx.NetRCAuth(file=valid_file)
+        req = next(auth.sync_auth_flow(httpx.Request("GET", "https://example.com/")))
+        assert req.headers["Authorization"] == "Basic YWxpY2U6c2VjcmV0"

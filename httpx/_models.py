@@ -3186,6 +3186,40 @@ _STDLIB_COOKIE_ATTRS: typing.Callable[
 ] = CookieJar.__dict__["_cookie_attrs"]
 
 
+def _is_blocked_by_secure_cookie(
+    cookies_by_domain: dict[str, dict[str, dict[str, Cookie]]], cookie: Cookie
+) -> bool:
+    if not cookies_by_domain:
+        return False
+    new_host = _normalize_cookie_host(cookie.domain)
+    for existing_domain, paths in cookies_by_domain.items():
+        existing_host = _normalize_cookie_host(existing_domain)
+        new_matches_existing = _cookie_domain_matches(new_host, existing_domain)
+        existing_matches_new = cookie.domain_specified and _cookie_domain_matches(
+            existing_host, cookie.domain
+        )
+        if not (new_matches_existing or existing_matches_new):
+            continue
+        for existing_path, by_name in paths.items():
+            existing = by_name.get(cookie.name)
+            if (
+                existing is not None
+                and existing.secure
+                and not existing.is_expired()
+                and (
+                    new_host == existing_host
+                    or (existing.domain_specified and new_matches_existing)
+                    or existing_matches_new
+                )
+                and (
+                    _cookie_path_matches(cookie.path, existing_path)
+                    or _cookie_path_matches(existing_path, cookie.path)
+                )
+            ):
+                return True
+    return False
+
+
 class _StrictCookieJar(CookieJar):
     def __init__(self, policy: CookiePolicy | None = None) -> None:
         super().__init__(policy=policy)
@@ -3256,39 +3290,12 @@ class _StrictCookieJar(CookieJar):
 
     def set_cookie(self, cookie: Cookie) -> None:
         with _cookie_jar_lock(self):
-            if getattr(self._extracting_host, "is_secure", None) is False:
-                cookies_by_domain: dict[str, dict[str, dict[str, Cookie]]] = (
-                    self.__dict__["_cookies"]
-                )
-                new_host = _normalize_cookie_host(cookie.domain)
-                for existing_domain, paths in cookies_by_domain.items():
-                    existing_host = _normalize_cookie_host(existing_domain)
-                    new_matches_existing = _cookie_domain_matches(
-                        new_host, existing_domain
-                    )
-                    existing_matches_new = (
-                        cookie.domain_specified
-                        and _cookie_domain_matches(existing_host, cookie.domain)
-                    )
-                    if not (new_matches_existing or existing_matches_new):
-                        continue
-                    for existing_path, by_name in paths.items():
-                        existing = by_name.get(cookie.name)
-                        if (
-                            existing is not None
-                            and existing.secure
-                            and not existing.is_expired()
-                            and (
-                                new_host == existing_host
-                                or (existing.domain_specified and new_matches_existing)
-                                or existing_matches_new
-                            )
-                            and (
-                                _cookie_path_matches(cookie.path, existing_path)
-                                or _cookie_path_matches(existing_path, cookie.path)
-                            )
-                        ):
-                            return
+            if getattr(
+                self._extracting_host, "is_secure", None
+            ) is False and _is_blocked_by_secure_cookie(
+                self.__dict__["_cookies"], cookie
+            ):
+                return
             super().set_cookie(cookie)
             if type(cookie) is not Cookie or "is_expired" in cookie.__dict__:
                 self._next_expiry = float("-inf")
@@ -3375,8 +3382,15 @@ class _StrictCookieJar(CookieJar):
 
 _STRICT_POLICY_RETURN_OK = _StrictCookiePolicy.return_ok
 _STRICT_POLICY_RETURN_OK_DOMAIN = _StrictCookiePolicy.return_ok_domain
+_STRICT_POLICY_SET_OK = _StrictCookiePolicy.set_ok
+_STRICT_POLICY_SET_OK_DOMAIN = _StrictCookiePolicy.set_ok_domain
 _STRICT_JAR_ADD_COOKIE_HEADER = _StrictCookieJar.add_cookie_header
 _STRICT_JAR_CLEAR_EXPIRED = _StrictCookieJar.clear_expired_cookies
+_STRICT_JAR_EXTRACT_COOKIES = _StrictCookieJar.extract_cookies
+_STRICT_JAR_COOKIE_FROM_TUPLE = _StrictCookieJar._cookie_from_cookie_tuple
+_STRICT_JAR_SET_COOKIE = _StrictCookieJar.set_cookie
+_STRICT_JAR_CLEAR = _StrictCookieJar.clear
+_STDLIB_MAKE_COOKIES = CookieJar.make_cookies
 _JAR_METHOD_OVERRIDES = frozenset(
     {
         "add_cookie_header",
@@ -3384,6 +3398,17 @@ _JAR_METHOD_OVERRIDES = frozenset(
         "_cookies_for_domain",
         "_cookie_attrs",
         "clear_expired_cookies",
+    }
+)
+_JAR_EXTRACT_OVERRIDES = frozenset(
+    {
+        "extract_cookies",
+        "make_cookies",
+        "_cookies_from_attrs_set",
+        "_normalized_cookie_tuples",
+        "_cookie_from_cookie_tuple",
+        "set_cookie",
+        "clear",
     }
 )
 _DEFAULT_POLICY_ATTRS = frozenset(
@@ -3407,6 +3432,9 @@ _DEFAULT_POLICY_ATTRS = frozenset(
 _COOKIE_PATH_UNSAFE_SEARCH = re.compile(r"[^A-Za-z0-9._\-/;:@&=+$,!~*'()]").search
 _STDLIB_ESCAPE_PATH: typing.Callable[[str], str] = http.cookiejar.__dict__[
     "escape_path"
+]
+_STDLIB_HTTP2TIME: typing.Callable[[str], int | None] = http.cookiejar.__dict__[
+    "http2time"
 ]
 
 
@@ -3665,6 +3693,8 @@ class Cookies(typing.MutableMapping[str, str]):
             type(self.jar) in (CookieJar, _StrictCookieJar)
             and "extract_cookies" not in self.jar.__dict__
             and "make_cookies" not in self.jar.__dict__
+            and type(self)._CookieCompatResponse is _COOKIES_COMPAT_RESPONSE
+            and "_CookieCompatResponse" not in self.__dict__
             and response._request is not None
             and type(response.headers) is Headers
             and "multi_items" not in response.headers.__dict__
@@ -3685,6 +3715,12 @@ class Cookies(typing.MutableMapping[str, str]):
             request = response.request
             if not request.url.scheme or not request.url.raw_host:
                 return
+            if (
+                not raw_set_cookie2
+                and type(self.jar) is _StrictCookieJar
+                and self._try_extract_strict_cookies(request, self.jar, raw_set_cookie)
+            ):
+                return
             encoding = response.headers.encoding
             urllib_response = _FastCookieCompatResponse(
                 _CookieHeadersInfo(
@@ -3702,6 +3738,321 @@ class Cookies(typing.MutableMapping[str, str]):
 
         self.jar.extract_cookies(urllib_response, urllib_request)  # type: ignore[arg-type]
 
+    def _try_extract_strict_cookies(
+        self,
+        request: Request,
+        jar: _StrictCookieJar,
+        raw_set_cookie: list[bytes],
+    ) -> bool:
+        if (
+            _StrictCookieJar.extract_cookies is not _STRICT_JAR_EXTRACT_COOKIES
+            or _StrictCookieJar.make_cookies is not _STDLIB_MAKE_COOKIES
+            or _StrictCookieJar._cookie_from_cookie_tuple
+            is not _STRICT_JAR_COOKIE_FROM_TUPLE
+            or _StrictCookieJar.set_cookie is not _STRICT_JAR_SET_COOKIE
+            or _StrictCookieJar.clear is not _STRICT_JAR_CLEAR
+            or not jar.__dict__.keys().isdisjoint(_JAR_EXTRACT_OVERRIDES)
+            or type(self)._CookieCompatRequest is not _COOKIES_COMPAT_REQUEST
+            or "_CookieCompatRequest" in self.__dict__
+        ):
+            return False
+
+        policy = jar.__dict__.get("_policy")
+        if type(policy) is not _StrictCookiePolicy:
+            return False
+        policy_dict = policy.__dict__
+        if (
+            _StrictCookiePolicy.set_ok is not _STRICT_POLICY_SET_OK
+            or _StrictCookiePolicy.set_ok_domain is not _STRICT_POLICY_SET_OK_DOMAIN
+            or _StrictCookiePolicy.set_ok_version
+            is not DefaultCookiePolicy.set_ok_version
+            or _StrictCookiePolicy.set_ok_verifiability
+            is not DefaultCookiePolicy.set_ok_verifiability
+            or _StrictCookiePolicy.set_ok_name is not DefaultCookiePolicy.set_ok_name
+            or _StrictCookiePolicy.set_ok_path is not DefaultCookiePolicy.set_ok_path
+            or _StrictCookiePolicy.set_ok_port is not DefaultCookiePolicy.set_ok_port
+            or not (policy_dict.keys() <= _DEFAULT_POLICY_ATTRS)
+            or not policy_dict["netscape"]
+            or policy_dict["rfc2965"]
+            or policy_dict["strict_domain"]
+            or policy_dict["strict_ns_domain"]
+            or policy_dict["strict_ns_set_initial_dollar"]
+            or policy_dict["strict_ns_set_path"]
+            or policy_dict["strict_ns_unverifiable"]
+            or policy_dict["_blocked_domains"]
+            or policy_dict["_allowed_domains"] is not None
+            or policy_dict["secure_protocols"] != ("https", "wss")
+        ):
+            return False
+
+        url = request.url
+        if type(url) is not URL:
+            return False
+        ref = url._uri_reference
+        scheme = ref.scheme
+        raw_host_orig = ref.host
+        if (
+            scheme not in ("http", "https")
+            or ":" in raw_host_orig
+            or "%" in raw_host_orig
+            or raw_host_orig[0] == "."
+        ):
+            return False
+
+        raw_host = raw_host_orig.lower()
+        erhn = raw_host if "." in raw_host else f"{raw_host}.local"
+        is_https = scheme == "https"
+        default_path: str | None = None
+        now = int(time.time())
+
+        to_clear: list[tuple[str, str, str]] = []
+        to_set: list[Cookie] = []
+
+        for raw_header in raw_set_cookie:
+            try:
+                header = raw_header.decode("ascii")
+            except UnicodeDecodeError:
+                return False
+
+            parts = header.split(";")
+            first = parts[0].strip()
+            name, sep, val_raw = first.partition("=")
+            name = name.strip()
+            if not name:
+                continue
+            value: str | None = val_raw.strip() if sep else None
+
+            domain_attr: str | None = None
+            path_attr: str | None = None
+            expires: int | None = None
+            expires_seen = False
+            max_age_seen = False
+            secure = False
+            secure_seen = False
+            discard = False
+            discard_seen = False
+            rest: dict[str, typing.Any] = {}
+            bad_cookie = False
+
+            for param in parts[1:]:
+                param = param.strip()
+                k, asep, av = param.partition("=")
+                k = k.strip()
+                if not k:
+                    continue
+                v: str | None = av.strip() if asep else None
+                lc = k.lower()
+                if lc == "path":
+                    if path_attr is not None:
+                        continue
+                    if v is None:
+                        bad_cookie = True
+                        break
+                    if not v.startswith("/"):
+                        return False
+                    path_attr = v
+                elif lc == "domain":
+                    if domain_attr is not None:
+                        continue
+                    if v is None:
+                        bad_cookie = True
+                        break
+                    if not v:
+                        return False
+                    domain_attr = v.lower()
+                elif lc == "secure":
+                    if secure_seen:
+                        continue
+                    if v is not None:
+                        return False
+                    secure = True
+                    secure_seen = True
+                elif lc == "discard":
+                    if discard_seen:
+                        continue
+                    if v is not None:
+                        return False
+                    discard = True
+                    discard_seen = True
+                elif lc == "max-age":
+                    if v is None or max_age_seen:
+                        return False
+                    try:
+                        delta = int(v)
+                    except ValueError:
+                        bad_cookie = True
+                        break
+                    expires = now + delta
+                    expires_seen = True
+                    max_age_seen = True
+                elif lc == "expires":
+                    if expires_seen or max_age_seen or v is None:
+                        continue
+                    if '"' in v:
+                        return False
+                    parsed_exp = _STDLIB_HTTP2TIME(v)
+                    if parsed_exp is not None:
+                        expires = parsed_exp
+                        expires_seen = True
+                elif lc in ("version", "port", "comment", "commenturl"):
+                    return False
+                else:
+                    rest[k] = v
+
+            if bad_cookie:
+                continue
+
+            if path_attr is not None:
+                path_specified = True
+                path = (
+                    _STDLIB_ESCAPE_PATH(path_attr)
+                    if _COOKIE_PATH_UNSAFE_SEARCH(path_attr) is not None
+                    else path_attr
+                )
+            else:
+                path_specified = False
+                if default_path is None:
+                    raw_req_path = ref.path
+                    if not raw_req_path:
+                        default_path = "/"
+                    else:
+                        escaped_req_path = (
+                            _STDLIB_ESCAPE_PATH(raw_req_path)
+                            if _COOKIE_PATH_UNSAFE_SEARCH(raw_req_path) is not None
+                            else raw_req_path
+                        )
+                        last_slash = escaped_req_path.rfind("/")
+                        default_path = (
+                            escaped_req_path[:last_slash] if last_slash > 0 else "/"
+                        )
+                path = default_path
+
+            lower_name = name.lower()
+
+            if expires is not None and expires <= now:
+                if secure and not is_https:
+                    continue
+                if lower_name.startswith("__secure-"):
+                    if not (is_https and secure):
+                        continue
+                elif lower_name.startswith("__host-"):
+                    if not (
+                        is_https and secure and domain_attr is None and path_attr == "/"
+                    ):
+                        continue
+                if domain_attr is not None:
+                    if not _is_valid_cookie_domain(raw_host, domain_attr):
+                        continue
+                    clear_domain = (
+                        domain_attr
+                        if domain_attr.startswith(".")
+                        else f".{domain_attr}"
+                    )
+                else:
+                    clear_domain = raw_host
+                to_clear.append((clear_domain, path, name))
+                continue
+
+            if domain_attr is not None:
+                domain_specified = True
+                domain_initial_dot = domain_attr.startswith(".")
+                domain = domain_attr if domain_initial_dot else f".{domain_attr}"
+                undotted = domain[1:]
+                if "." not in undotted and not erhn.endswith(".local"):
+                    continue
+                if not (
+                    erhn.endswith((domain, f"{undotted}.local"))
+                    or f".{erhn}".endswith(domain)
+                ):
+                    continue
+                if not _is_valid_cookie_domain(raw_host, domain):
+                    continue
+            else:
+                domain_specified = False
+                domain_initial_dot = False
+                domain = raw_host
+
+            if secure and not is_https:
+                continue
+            if lower_name.startswith("__secure-"):
+                if not (is_https and secure):
+                    continue
+            elif lower_name.startswith("__host-"):
+                if not (
+                    is_https
+                    and secure
+                    and not domain_specified
+                    and path_specified
+                    and path == "/"
+                ):
+                    continue
+
+            if not domain_specified:
+                rest["_httpx_host"] = raw_host
+
+            to_set.append(
+                Cookie(
+                    0,
+                    name,
+                    value,
+                    None,
+                    False,
+                    domain,
+                    domain_specified,
+                    domain_initial_dot,
+                    path,
+                    path_specified,
+                    secure,
+                    expires,
+                    discard if expires is not None else True,
+                    None,
+                    None,
+                    rest,
+                )
+            )
+
+        with _cookie_jar_lock(jar):
+            policy_dict["_now"] = jar.__dict__["_now"] = now
+            cookies_by_domain: dict[str, dict[str, dict[str, Cookie]]] = jar.__dict__[
+                "_cookies"
+            ]
+            for clear_domain, clear_path, clear_name in to_clear:
+                by_path = cookies_by_domain.get(clear_domain)
+                if by_path is None:
+                    continue
+                by_name = by_path.get(clear_path)
+                if by_name is None:
+                    continue
+                if not is_https:
+                    existing = by_name.get(clear_name)
+                    if existing is not None and existing.secure:
+                        continue
+                by_name.pop(clear_name, None)
+
+            for cookie in to_set:
+                if not is_https and _is_blocked_by_secure_cookie(
+                    cookies_by_domain, cookie
+                ):
+                    continue
+                by_path = cookies_by_domain.get(cookie.domain)
+                if by_path is None:
+                    cookies_by_domain[cookie.domain] = {
+                        cookie.path: {cookie.name: cookie}
+                    }
+                else:
+                    by_name = by_path.get(cookie.path)
+                    if by_name is None:
+                        by_path[cookie.path] = {cookie.name: cookie}
+                    else:
+                        by_name[cookie.name] = cookie
+                exp = cookie.expires
+                if exp is not None and (
+                    jar._next_expiry is None or exp < jar._next_expiry
+                ):
+                    jar._next_expiry = exp
+
+        return True
+
     def _try_set_strict_cookie_header(
         self, request: Request, jar: _StrictCookieJar
     ) -> bool:
@@ -3709,7 +4060,7 @@ class Cookies(typing.MutableMapping[str, str]):
             _StrictCookieJar.add_cookie_header is not _STRICT_JAR_ADD_COOKIE_HEADER
             or _StrictCookieJar.clear_expired_cookies is not _STRICT_JAR_CLEAR_EXPIRED
             or not jar.__dict__.keys().isdisjoint(_JAR_METHOD_OVERRIDES)
-            or type(self)._CookieCompatRequest is not Cookies._CookieCompatRequest
+            or type(self)._CookieCompatRequest is not _COOKIES_COMPAT_REQUEST
             or "_CookieCompatRequest" in self.__dict__
         ):
             return False
@@ -4260,3 +4611,7 @@ class Cookies(typing.MutableMapping[str, str]):
                 # https://docs.python.org/3/library/email.compat32-message.html#email.message.Message.__setitem__
                 info[key] = value
             return info
+
+
+_COOKIES_COMPAT_REQUEST = Cookies._CookieCompatRequest
+_COOKIES_COMPAT_RESPONSE = Cookies._CookieCompatResponse

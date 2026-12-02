@@ -3263,6 +3263,71 @@ def _is_blocked_by_secure_cookie(
     return False
 
 
+def _extract_cookies_ordered_stdlib(
+    jar: CookieJar,
+    response: HTTPResponse,
+    request: urllib.request.Request,
+    *,
+    extract_fn: typing.Callable[[HTTPResponse, urllib.request.Request], None],
+) -> None:
+    headers = response.info()
+    ns_hdrs = headers.get_all("Set-Cookie", []) or []
+    raw_sc2_hdrs = headers.get_all("Set-Cookie2", []) or []
+    rfc2965_enabled = bool(getattr(jar.__dict__.get("_policy"), "rfc2965", False))
+    rfc2965_hdrs = raw_sc2_hdrs if rfc2965_enabled else []
+
+    if not rfc2965_hdrs:
+        if len(ns_hdrs) > 1:
+            with _cookie_jar_lock(jar):
+                for hdr in ns_hdrs:
+                    extract_fn(
+                        typing.cast(
+                            "HTTPResponse",
+                            _FastCookieCompatResponse(_CookieHeadersInfo([hdr], [])),
+                        ),
+                        request,
+                    )
+            return
+        if not rfc2965_enabled and raw_sc2_hdrs:
+            if ns_hdrs:
+                extract_fn(
+                    typing.cast(
+                        "HTTPResponse",
+                        _FastCookieCompatResponse(
+                            _CookieHeadersInfo(list(ns_hdrs), [])
+                        ),
+                    ),
+                    request,
+                )
+            return
+        extract_fn(response, request)
+        return
+
+    with _cookie_jar_lock(jar):
+        for hdr in ns_hdrs:
+            extract_fn(
+                typing.cast(
+                    "HTTPResponse",
+                    _FastCookieCompatResponse(_CookieHeadersInfo([hdr], [])),
+                ),
+                request,
+            )
+        for hdr in rfc2965_hdrs:
+            sc2_items = [hdr]
+            if "," in hdr:
+                parts = _STDLIB_SPLIT_HEADER_WORDS([hdr])
+                if len(parts) > 1:
+                    sc2_items = [_STDLIB_JOIN_HEADER_WORDS([part]) for part in parts]
+            for item in sc2_items:
+                extract_fn(
+                    typing.cast(
+                        "HTTPResponse",
+                        _FastCookieCompatResponse(_CookieHeadersInfo([], [item])),
+                    ),
+                    request,
+                )
+
+
 class _StrictCookieJar(CookieJar):
     def __init__(self, policy: CookiePolicy | None = None) -> None:
         super().__init__(policy=policy)
@@ -3340,23 +3405,14 @@ class _StrictCookieJar(CookieJar):
             if (
                 type(self).make_cookies is _STDLIB_MAKE_COOKIES
                 and "make_cookies" not in self.__dict__
-                and not getattr(self.__dict__.get("_policy"), "rfc2965", False)
             ):
-                headers = response.info()
-                ns_hdrs = headers.get_all("Set-Cookie", []) or []
-                if len(ns_hdrs) > 1 and not headers.get_all("Set-Cookie2", []):
-                    with _cookie_jar_lock(self):
-                        for hdr in ns_hdrs:
-                            super().extract_cookies(
-                                typing.cast(
-                                    "HTTPResponse",
-                                    _FastCookieCompatResponse(
-                                        _CookieHeadersInfo([hdr], [])
-                                    ),
-                                ),
-                                request,
-                            )
-                    return
+                _extract_cookies_ordered_stdlib(
+                    self,
+                    response,
+                    request,
+                    extract_fn=super().extract_cookies,
+                )
+                return
             super().extract_cookies(response, request)
         finally:
             extracting_host.host = prev_host
@@ -3495,6 +3551,13 @@ class _StrictCookieJar(CookieJar):
 _STDLIB_COOKIE = Cookie
 _STDLIB_COOKIE_INIT = Cookie.__init__
 _STDLIB_COOKIEJAR_SET_COOKIE = CookieJar.set_cookie
+_STDLIB_COOKIEJAR_EXTRACT_COOKIES = CookieJar.extract_cookies
+_STDLIB_SPLIT_HEADER_WORDS: typing.Callable[
+    [typing.Sequence[str]], list[list[tuple[str, str | None]]]
+] = http.cookiejar.__dict__["split_header_words"]
+_STDLIB_JOIN_HEADER_WORDS: typing.Callable[
+    [typing.Sequence[typing.Sequence[tuple[str, str | None]]]], str
+] = http.cookiejar.__dict__["join_header_words"]
 _STRICT_COOKIE_JAR_CLS = _StrictCookieJar
 _STRICT_POLICY_RETURN_OK = _StrictCookiePolicy.return_ok
 _STRICT_POLICY_RETURN_OK_DOMAIN = _StrictCookiePolicy.return_ok_domain
@@ -3934,8 +3997,11 @@ class Cookies(typing.MutableMapping[str, str]):
             if not request.url.scheme or not request.url.raw_host:
                 return
             if (
-                not raw_set_cookie2
-                and type(self.jar) is _StrictCookieJar
+                type(self.jar) is _StrictCookieJar
+                and (
+                    not raw_set_cookie2
+                    or not getattr(self.jar.__dict__.get("_policy"), "rfc2965", False)
+                )
                 and self._try_extract_strict_cookies(request, self.jar, raw_set_cookie)
             ):
                 return
@@ -3954,7 +4020,22 @@ class Cookies(typing.MutableMapping[str, str]):
 
         urllib_request = self._CookieCompatRequest(request)
 
-        self.jar.extract_cookies(urllib_response, urllib_request)  # type: ignore[arg-type]
+        jar_cls = type(self.jar)
+        if (
+            getattr(jar_cls, "extract_cookies", None)
+            is _STDLIB_COOKIEJAR_EXTRACT_COOKIES
+            and getattr(jar_cls, "make_cookies", None) is _STDLIB_MAKE_COOKIES
+            and "extract_cookies" not in self.jar.__dict__
+            and "make_cookies" not in self.jar.__dict__
+        ):
+            _extract_cookies_ordered_stdlib(
+                self.jar,
+                typing.cast("HTTPResponse", urllib_response),
+                urllib_request,
+                extract_fn=self.jar.extract_cookies,
+            )
+        else:
+            self.jar.extract_cookies(urllib_response, urllib_request)  # type: ignore[arg-type]
 
     def _try_extract_strict_cookies(
         self,

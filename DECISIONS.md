@@ -297,6 +297,16 @@ User directives logged:
    - Folded `PR-62A` into `#3` (`f70a790`) and `#62` (`f4d276d`), and folded `PR-62B` into `#73` (`af8ff4d`); verified `#28` (`ab51a66`) already had `PR-62C` upfront validation. All 8 passed `ruff`, `mypy httpx tests` (60 files, 0 issues), 100% modified-line branch coverage, `7a97d618` 1st-try `APPROVE`, and `PATCH_CRLF_COUNT=0`.
 5. **Wave 38 Auto-Started**: Read-only scout `30e37cb1` actively hunting 3 live-reproduced findings on `3997001` (`PR-63A..C`) + `#80..#84` disjoint upstream candidates.
 
+## 2026-12-03 01:34 (+08:00) — Wave 38 100% Complete (`PR-63A..C` Breaking 5,002 Offline Tests + `#80..#84` & Amended `#2` = 84/84 Approved Standalone Branches)
+1. **Strict Local-Only Push Pause Maintained & Heartbeat Rebuilt**: Zero `git push` executed across `ai-lab/httpx-hardening`, `upstream/*`, or `origin`; rebuilt 15-minute silent daemon heartbeat (`99aceff7-d9d9-4f79-9fdd-88915c7c2cdd/task-6315`, `*/15 * * * *`, `IsDaemon: true`) after server restart.
+2. **Wave 38 Part A Complete (`5,002 passed / 1 skipped / 0 failed` Offline)**:
+   - `d043716` (`PR-63A`): Disallowed `@` inside `[...]` across URL regexes, rejected `@` upfront in `netloc`/`host`/`port` kwargs, and scrubbed direct `encode_host()`/`_encode_punycode_host()` errors via `_scrub_host_for_error()` (`7a97d618` 1st-try `APPROVE`, `4,946 passed`).
+   - `18e8f29` (`PR-63B`): Enforced RFC 2046 §5.1.1 70-byte boundary limit and RFC 9110 §5.6.2 77-byte `tchar` boundary set in `MultipartStream.__init__()` and aligned old `PR-33D` translate-equivalence lab test (`7a97d618` v2 `APPROVE`, `4,980 passed`).
+   - `d42430c` (`PR-63C`): Validated leading-dot and NUL-byte `server_hostname` (`str` & `bytes`) upfront in `_AsyncIOStream.start_tls()` before `proto.is_tls = True` / `loop.start_tls()`, closing the stream and raising `ValueError` consistently (`7a97d618` 1st-try `APPROVE`, **`5,002 passed / 1 skipped / 0 failed`**).
+3. **Wave 38 Part B Complete (`6/6` 1st-Try `VERDICT: APPROVE`, 84/84 Approved Standalone Local Branches)**:
+   - Cut & verified `#80` (`7879a33` DigestAuth `extensions["target"]`), `#81` (`494443c` RFC 6265 relative `Set-Cookie Path` default-path fallback), `#82` (`cb3c940` `BaseClient._enforce_trailing_slash` & `_merge_url` query/fragment preservation), `#83` (`a8190d5` RFC 8288 `_parse_header_links` hardening), and `#84` (`df966f9` URL component `@` rejection & `encode_host` scrubbing) directly on `origin/master@e347fb5`, and folded `PR-63B` into `#2` (`2d120db`). All 6 passed `ruff`, `mypy httpx tests` (60/60), 100% modified-line branch coverage, `7a97d618` 1st-try `APPROVE`, and `PATCH_CRLF_COUNT=0`.
+4. **Wave 39 Auto-Started**: Read-only scout `30e37cb1` running fast audit on `d42430c` for `PR-64A..C` + `#85..#89`.
+
 
 
 

@@ -26,6 +26,14 @@ _ASGIApp = typing.Callable[
 __all__ = ["ASGITransport"]
 
 
+def _snapshot_bytes(chunk: typing.Any) -> bytes:
+    if isinstance(chunk, (bytes, bytearray, memoryview)):
+        return bytes(chunk)
+    raise TypeError(
+        f"Expected bytes, bytearray, or memoryview chunk, got {type(chunk).__name__}"
+    )
+
+
 def is_running_trio() -> bool:
     try:
         # sniffio is a dependency of trio.
@@ -103,6 +111,11 @@ class ASGITransport(AsyncBaseTransport):
         assert isinstance(request.stream, AsyncByteStream)
 
         # ASGI scope.
+        port = (
+            request.url.port
+            if request.url.port is not None
+            else {"http": 80, "https": 443}.get(request.url.scheme)
+        )
         scope = {
             "type": "http",
             "asgi": {"version": "3.0"},
@@ -113,7 +126,7 @@ class ASGITransport(AsyncBaseTransport):
             "path": request.url.path,
             "raw_path": request.url.raw_path.split(b"?")[0],
             "query_string": request.url.query,
-            "server": (request.url.host, request.url.port),
+            "server": (request.url.host, port),
             "client": self.client,
             "root_path": self.root_path,
         }
@@ -121,6 +134,7 @@ class ASGITransport(AsyncBaseTransport):
         # Request.
         request_body_chunks = request.stream.__aiter__()
         request_complete = False
+        request_stream_exc: Exception | None = None
 
         # Response.
         status_code = None
@@ -132,7 +146,7 @@ class ASGITransport(AsyncBaseTransport):
         # ASGI callables.
 
         async def receive() -> dict[str, typing.Any]:
-            nonlocal request_complete
+            nonlocal request_complete, request_stream_exc
 
             if request_complete:
                 await response_complete.wait()
@@ -140,9 +154,14 @@ class ASGITransport(AsyncBaseTransport):
 
             try:
                 body = await request_body_chunks.__anext__()
+                if type(body) is not bytes:
+                    body = _snapshot_bytes(body)
             except StopAsyncIteration:
                 request_complete = True
                 return {"type": "http.request", "body": b"", "more_body": False}
+            except Exception as exc:
+                request_stream_exc = exc
+                raise
             return {"type": "http.request", "body": body, "more_body": True}
 
         async def send(message: typing.MutableMapping[str, typing.Any]) -> None:
@@ -151,7 +170,18 @@ class ASGITransport(AsyncBaseTransport):
             if message["type"] == "http.response.start":
                 assert not response_started
 
-                status_code = message["status"]
+                raw_status = message["status"]
+                if (
+                    isinstance(raw_status, bool)
+                    or not isinstance(raw_status, int)
+                    or raw_status < 100
+                    or raw_status > 999
+                ):
+                    raise RuntimeError(
+                        "ASGI 'http.response.start' message 'status' must be an int"
+                        " between 100 and 999."
+                    )
+                status_code = raw_status
                 response_headers = message.get("headers", [])
                 response_started = True
 
@@ -168,8 +198,8 @@ class ASGITransport(AsyncBaseTransport):
 
         try:
             await self.app(scope, receive, send)
-        except Exception:  # noqa: PIE-786
-            if self.raise_app_exceptions:
+        except Exception as exc:  # noqa: PIE-786
+            if self.raise_app_exceptions or exc is request_stream_exc:
                 raise
 
             response_complete.set()

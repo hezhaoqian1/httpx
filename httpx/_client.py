@@ -1152,7 +1152,7 @@ class BaseClient:
         """
         Return the URL for the redirect to follow.
         """
-        locations = response.headers.get_list("location")
+        locations = [loc.strip(" \t") for loc in response.headers.get_list("location")]
         if len(locations) > 1 and len(set(locations)) > 1:
             raise RemoteProtocolError(
                 "Multiple conflicting Location headers in redirect response.",

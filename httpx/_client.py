@@ -19,6 +19,7 @@ from ._config import (
     Proxy,
     Timeout,
 )
+from ._content import ByteStream
 from ._decoders import SUPPORTED_DECODERS
 from ._exceptions import (
     InvalidURL,
@@ -26,7 +27,7 @@ from ._exceptions import (
     TooManyRedirects,
     request_context,
 )
-from ._models import Cookies, Headers, Request, Response
+from ._models import Cookies, Headers, Request, Response, _shield_cancellation
 from ._status_codes import codes
 from ._transports.base import AsyncBaseTransport, BaseTransport
 from ._transports.default import AsyncHTTPTransport, HTTPTransport
@@ -57,6 +58,52 @@ __all__ = ["USE_CLIENT_DEFAULT", "AsyncClient", "Client"]
 # https://www.python.org/dev/peps/pep-0484/#annotating-instance-and-class-methods
 T = typing.TypeVar("T", bound="Client")
 U = typing.TypeVar("U", bound="AsyncClient")
+_TransportT = typing.TypeVar("_TransportT", BaseTransport, AsyncBaseTransport)
+
+
+def _unique_transports(
+    transports: typing.Iterable[_TransportT | None],
+) -> list[_TransportT]:
+    seen: set[int] = set()
+    unique: list[_TransportT] = []
+    for transport in transports:
+        if transport is not None and id(transport) not in seen:
+            seen.add(id(transport))
+            unique.append(transport)
+    return unique
+
+
+def _close_sync_request_stream(
+    stream: SyncByteStream | AsyncByteStream,
+    *,
+    suppress_errors: bool = False,
+) -> None:
+    if isinstance(stream, SyncByteStream):
+        if suppress_errors:
+            try:
+                stream.close()
+            except Exception:
+                pass
+        else:
+            stream.close()
+
+
+async def _aclose_async_request_stream(
+    stream: SyncByteStream | AsyncByteStream,
+    *,
+    suppress_errors: bool = False,
+) -> None:
+    if isinstance(stream, AsyncByteStream):
+        with _shield_cancellation():
+            if suppress_errors:
+                try:
+                    await stream.aclose()
+                except Exception:
+                    pass
+            else:
+                await stream.aclose()
+    elif isinstance(stream, SyncByteStream):
+        _close_sync_request_stream(stream, suppress_errors=suppress_errors)
 
 
 def _is_https_redirect(url: URL, location: URL) -> bool:
@@ -685,34 +732,48 @@ class Client(BaseClient):
         allow_env_proxies = trust_env and transport is None
         proxy_map = self._get_proxy_map(proxy, allow_env_proxies)
 
-        self._transport = self._init_transport(
-            verify=verify,
-            cert=cert,
-            trust_env=trust_env,
-            http1=http1,
-            http2=http2,
-            limits=limits,
-            transport=transport,
+        parsed_proxy_map = [(URLPattern(key), p) for key, p in proxy_map.items()]
+        parsed_mounts: dict[URLPattern, BaseTransport | None] = (
+            {URLPattern(key): mount for key, mount in mounts.items()}
+            if mounts is not None
+            else {}
         )
-        self._mounts: dict[URLPattern, BaseTransport | None] = {
-            URLPattern(key): None
-            if proxy is None
-            else self._init_proxy_transport(
-                proxy,
+
+        owned_transports: list[BaseTransport] = []
+        try:
+            self._transport = self._init_transport(
                 verify=verify,
                 cert=cert,
                 trust_env=trust_env,
                 http1=http1,
                 http2=http2,
                 limits=limits,
+                transport=transport,
             )
-            for key, proxy in proxy_map.items()
-        }
-        if mounts is not None:
-            self._mounts.update(
-                {URLPattern(key): transport for key, transport in mounts.items()}
-            )
+            if transport is None:
+                owned_transports.append(self._transport)
+            self._mounts: dict[URLPattern, BaseTransport | None] = {}
+            for pattern, proxy_item in parsed_proxy_map:
+                if proxy_item is None:
+                    self._mounts[pattern] = None
+                else:
+                    proxy_transport = self._init_proxy_transport(
+                        proxy_item,
+                        verify=verify,
+                        cert=cert,
+                        trust_env=trust_env,
+                        http1=http1,
+                        http2=http2,
+                        limits=limits,
+                    )
+                    owned_transports.append(proxy_transport)
+                    self._mounts[pattern] = proxy_transport
+        except BaseException:
+            for owned in reversed(owned_transports):
+                owned.close()
+            raise
 
+        self._mounts.update(parsed_mounts)
         self._mounts = dict(sorted(self._mounts.items()))
 
     def _init_transport(
@@ -952,8 +1013,11 @@ class Client(BaseClient):
 
                     response.history = list(history)
                     response.read()
+                    prev_stream = request.stream
                     request = next_request
                     history.append(response)
+                    if next_request.stream is not prev_stream:
+                        _close_sync_request_stream(prev_stream)
 
                 except BaseException as exc:
                     response.close()
@@ -985,13 +1049,17 @@ class Client(BaseClient):
                 if not response.has_redirect_location:
                     return response
 
-                request = self._build_redirect_request(request, response)
+                next_request = self._build_redirect_request(request, response)
                 history = history + [response]
 
                 if follow_redirects:
                     response.read()
+                    prev_stream = request.stream
+                    request = next_request
+                    if next_request.stream is not prev_stream:
+                        _close_sync_request_stream(prev_stream)
                 else:
-                    response.next_request = request
+                    response.next_request = next_request
                     return response
 
             except BaseException as exc:
@@ -1013,23 +1081,27 @@ class Client(BaseClient):
         with request_context(request=request):
             response = transport.handle_request(request)
 
-        assert isinstance(response.stream, SyncByteStream)
+        try:
+            assert isinstance(response.stream, SyncByteStream)
 
-        response.request = request
-        response.stream = BoundSyncStream(
-            response.stream, response=response, start=start
-        )
-        self.cookies.extract_cookies(response)
-        response.default_encoding = self._default_encoding
+            response.request = request
+            response.stream = BoundSyncStream(
+                response.stream, response=response, start=start
+            )
+            self.cookies.extract_cookies(response)
+            response.default_encoding = self._default_encoding
 
-        logger.info(
-            'HTTP Request: %s %s "%s %d %s"',
-            request.method,
-            request.url,
-            response.http_version,
-            response.status_code,
-            response.reason_phrase,
-        )
+            logger.info(
+                'HTTP Request: %s %s "%s %d %s"',
+                request.method,
+                request.url,
+                response.http_version,
+                response.status_code,
+                response.reason_phrase,
+            )
+        except BaseException:
+            response.close()
+            raise
 
         return response
 
@@ -1267,10 +1339,17 @@ class Client(BaseClient):
         if self._state != ClientState.CLOSED:
             self._state = ClientState.CLOSED
 
-            self._transport.close()
-            for transport in self._mounts.values():
-                if transport is not None:
+            first_exc: BaseException | None = None
+            for transport in _unique_transports(
+                [self._transport, *self._mounts.values()]
+            ):
+                try:
                     transport.close()
+                except BaseException as exc:
+                    if first_exc is None:
+                        first_exc = exc
+            if first_exc is not None:
+                raise first_exc
 
     def __enter__(self: T) -> T:
         if self._state != ClientState.UNOPENED:
@@ -1284,10 +1363,21 @@ class Client(BaseClient):
 
         self._state = ClientState.OPENED
 
-        self._transport.__enter__()
-        for transport in self._mounts.values():
-            if transport is not None:
+        entered: list[BaseTransport] = []
+        try:
+            for transport in _unique_transports(
+                [self._transport, *self._mounts.values()]
+            ):
                 transport.__enter__()
+                entered.append(transport)
+        except BaseException:
+            self._state = ClientState.CLOSED
+            for transport in reversed(entered):
+                try:
+                    transport.__exit__(None, None, None)
+                except BaseException:
+                    pass
+            raise
         return self
 
     def __exit__(
@@ -1298,10 +1388,15 @@ class Client(BaseClient):
     ) -> None:
         self._state = ClientState.CLOSED
 
-        self._transport.__exit__(exc_type, exc_value, traceback)
-        for transport in self._mounts.values():
-            if transport is not None:
+        first_exc: BaseException | None = None
+        for transport in _unique_transports([self._transport, *self._mounts.values()]):
+            try:
                 transport.__exit__(exc_type, exc_value, traceback)
+            except BaseException as exc:
+                if first_exc is None:
+                    first_exc = exc
+        if first_exc is not None:
+            raise first_exc
 
 
 class AsyncClient(BaseClient):
@@ -1399,6 +1494,13 @@ class AsyncClient(BaseClient):
         allow_env_proxies = trust_env and transport is None
         proxy_map = self._get_proxy_map(proxy, allow_env_proxies)
 
+        parsed_proxy_map = [(URLPattern(key), p) for key, p in proxy_map.items()]
+        parsed_mounts: dict[URLPattern, AsyncBaseTransport | None] = (
+            {URLPattern(key): mount for key, mount in mounts.items()}
+            if mounts is not None
+            else {}
+        )
+
         self._transport = self._init_transport(
             verify=verify,
             cert=cert,
@@ -1410,10 +1512,10 @@ class AsyncClient(BaseClient):
         )
 
         self._mounts: dict[URLPattern, AsyncBaseTransport | None] = {
-            URLPattern(key): None
-            if proxy is None
+            pattern: None
+            if proxy_item is None
             else self._init_proxy_transport(
-                proxy,
+                proxy_item,
                 verify=verify,
                 cert=cert,
                 trust_env=trust_env,
@@ -1421,12 +1523,9 @@ class AsyncClient(BaseClient):
                 http2=http2,
                 limits=limits,
             )
-            for key, proxy in proxy_map.items()
+            for pattern, proxy_item in parsed_proxy_map
         }
-        if mounts is not None:
-            self._mounts.update(
-                {URLPattern(key): transport for key, transport in mounts.items()}
-            )
+        self._mounts.update(parsed_mounts)
         self._mounts = dict(sorted(self._mounts.items()))
 
     def _init_transport(
@@ -1589,7 +1688,8 @@ class AsyncClient(BaseClient):
         try:
             yield response
         finally:
-            await response.aclose()
+            with _shield_cancellation():
+                await response.aclose()
 
     async def send(
         self,
@@ -1639,7 +1739,8 @@ class AsyncClient(BaseClient):
             return response
 
         except BaseException as exc:
-            await response.aclose()
+            with _shield_cancellation():
+                await response.aclose()
             raise exc
 
     async def _send_handling_auth(
@@ -1649,9 +1750,26 @@ class AsyncClient(BaseClient):
         follow_redirects: bool,
         history: list[Response],
     ) -> Response:
+        initial_stream = request.stream
         auth_flow = auth.async_auth_flow(request)
         try:
-            request = await auth_flow.__anext__()
+            try:
+                request = await auth_flow.__anext__()
+            except BaseException:
+                if isinstance(request.stream, AsyncByteStream):
+                    if not (
+                        request.stream is initial_stream
+                        and not isinstance(request.stream, ByteStream)
+                        and auth.requires_request_body
+                        and getattr(auth.async_auth_flow, "__func__", None)
+                        is Auth.async_auth_flow
+                    ):
+                        await _aclose_async_request_stream(
+                            request.stream, suppress_errors=True
+                        )
+                elif isinstance(request.stream, SyncByteStream):
+                    _close_sync_request_stream(request.stream, suppress_errors=True)
+                raise
 
             while True:
                 response = await self._send_handling_redirects(
@@ -1667,14 +1785,19 @@ class AsyncClient(BaseClient):
 
                     response.history = list(history)
                     await response.aread()
+                    prev_stream = request.stream
                     request = next_request
                     history.append(response)
+                    if next_request.stream is not prev_stream:
+                        await _aclose_async_request_stream(prev_stream)
 
                 except BaseException as exc:
-                    await response.aclose()
+                    with _shield_cancellation():
+                        await response.aclose()
                     raise exc
         finally:
-            await auth_flow.aclose()
+            with _shield_cancellation():
+                await auth_flow.aclose()
 
     async def _send_handling_redirects(
         self,
@@ -1683,13 +1806,17 @@ class AsyncClient(BaseClient):
         history: list[Response],
     ) -> Response:
         while True:
-            if len(history) > self.max_redirects:
-                raise TooManyRedirects(
-                    "Exceeded maximum allowed redirects.", request=request
-                )
+            try:
+                if len(history) > self.max_redirects:
+                    raise TooManyRedirects(
+                        "Exceeded maximum allowed redirects.", request=request
+                    )
 
-            for hook in self._event_hooks["request"]:
-                await hook(request)
+                for hook in self._event_hooks["request"]:
+                    await hook(request)
+            except BaseException:
+                await _aclose_async_request_stream(request.stream, suppress_errors=True)
+                raise
 
             response = await self._send_single_request(request)
             try:
@@ -1701,17 +1828,22 @@ class AsyncClient(BaseClient):
                 if not response.has_redirect_location:
                     return response
 
-                request = self._build_redirect_request(request, response)
+                next_request = self._build_redirect_request(request, response)
                 history = history + [response]
 
                 if follow_redirects:
                     await response.aread()
+                    prev_stream = request.stream
+                    request = next_request
+                    if next_request.stream is not prev_stream:
+                        await _aclose_async_request_stream(prev_stream)
                 else:
-                    response.next_request = request
+                    response.next_request = next_request
                     return response
 
             except BaseException as exc:
-                await response.aclose()
+                with _shield_cancellation():
+                    await response.aclose()
                 raise exc
 
     async def _send_single_request(self, request: Request) -> Response:
@@ -1722,6 +1854,7 @@ class AsyncClient(BaseClient):
         start = time.perf_counter()
 
         if not isinstance(request.stream, AsyncByteStream):
+            _close_sync_request_stream(request.stream, suppress_errors=True)
             raise RuntimeError(
                 "Attempted to send a sync request with an AsyncClient instance."
             )
@@ -1729,22 +1862,27 @@ class AsyncClient(BaseClient):
         with request_context(request=request):
             response = await transport.handle_async_request(request)
 
-        assert isinstance(response.stream, AsyncByteStream)
-        response.request = request
-        response.stream = BoundAsyncStream(
-            response.stream, response=response, start=start
-        )
-        self.cookies.extract_cookies(response)
-        response.default_encoding = self._default_encoding
+        try:
+            assert isinstance(response.stream, AsyncByteStream)
+            response.request = request
+            response.stream = BoundAsyncStream(
+                response.stream, response=response, start=start
+            )
+            self.cookies.extract_cookies(response)
+            response.default_encoding = self._default_encoding
 
-        logger.info(
-            'HTTP Request: %s %s "%s %d %s"',
-            request.method,
-            request.url,
-            response.http_version,
-            response.status_code,
-            response.reason_phrase,
-        )
+            logger.info(
+                'HTTP Request: %s %s "%s %d %s"',
+                request.method,
+                request.url,
+                response.http_version,
+                response.status_code,
+                response.reason_phrase,
+            )
+        except BaseException:
+            with _shield_cancellation():
+                await response.aclose()
+            raise
 
         return response
 
@@ -1982,10 +2120,16 @@ class AsyncClient(BaseClient):
         if self._state != ClientState.CLOSED:
             self._state = ClientState.CLOSED
 
-            await self._transport.aclose()
-            for proxy in self._mounts.values():
-                if proxy is not None:
-                    await proxy.aclose()
+            first_exc: BaseException | None = None
+            for proxy in _unique_transports([self._transport, *self._mounts.values()]):
+                try:
+                    with _shield_cancellation():
+                        await proxy.aclose()
+                except BaseException as exc:
+                    if first_exc is None:
+                        first_exc = exc
+            if first_exc is not None:
+                raise first_exc
 
     async def __aenter__(self: U) -> U:
         if self._state != ClientState.UNOPENED:
@@ -1999,10 +2143,20 @@ class AsyncClient(BaseClient):
 
         self._state = ClientState.OPENED
 
-        await self._transport.__aenter__()
-        for proxy in self._mounts.values():
-            if proxy is not None:
+        entered: list[AsyncBaseTransport] = []
+        try:
+            for proxy in _unique_transports([self._transport, *self._mounts.values()]):
                 await proxy.__aenter__()
+                entered.append(proxy)
+        except BaseException:
+            self._state = ClientState.CLOSED
+            for proxy in reversed(entered):
+                try:
+                    with _shield_cancellation():
+                        await proxy.__aexit__(None, None, None)
+                except BaseException:
+                    pass
+            raise
         return self
 
     async def __aexit__(
@@ -2013,7 +2167,13 @@ class AsyncClient(BaseClient):
     ) -> None:
         self._state = ClientState.CLOSED
 
-        await self._transport.__aexit__(exc_type, exc_value, traceback)
-        for proxy in self._mounts.values():
-            if proxy is not None:
-                await proxy.__aexit__(exc_type, exc_value, traceback)
+        first_exc: BaseException | None = None
+        for proxy in _unique_transports([self._transport, *self._mounts.values()]):
+            try:
+                with _shield_cancellation():
+                    await proxy.__aexit__(exc_type, exc_value, traceback)
+            except BaseException as exc:
+                if first_exc is None:
+                    first_exc = exc
+        if first_exc is not None:
+            raise first_exc

@@ -373,3 +373,306 @@ async def test_server_extensions(server):
         response = await client.get(url)
     assert response.status_code == 200
     assert response.extensions["http_version"] == b"HTTP/1.1"
+
+
+@pytest.mark.anyio
+async def test_async_client_mount_rollback_resilient_aclose_auth_and_stream_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import anyio
+
+    events: list[str] = []
+
+    class _TrackingAsyncTransport(httpx.AsyncBaseTransport):
+        def __init__(
+            self,
+            name: str,
+            *,
+            fail_enter: bool = False,
+            fail_exit: bool = False,
+            fail_close: bool = False,
+        ) -> None:
+            self.name = name
+            self.fail_enter = fail_enter
+            self.fail_exit = fail_exit
+            self.fail_close = fail_close
+
+        async def __aenter__(self) -> _TrackingAsyncTransport:
+            events.append(f"enter:{self.name}")
+            if self.fail_enter:
+                raise RuntimeError(f"enter-fail:{self.name}")
+            return self
+
+        async def __aexit__(self, *args: typing.Any) -> None:
+            await anyio.sleep(0)
+            events.append(f"exit:{self.name}")
+            if self.fail_exit:
+                raise RuntimeError(f"exit-fail:{self.name}")
+
+        async def aclose(self) -> None:
+            await anyio.sleep(0)
+            events.append(f"aclose:{self.name}")
+            if self.fail_close:
+                raise RuntimeError(f"aclose-fail:{self.name}")
+
+    # 1. LIFO rollback when a mount __aenter__ fails
+    t_base = _TrackingAsyncTransport("base")
+    t_ok = _TrackingAsyncTransport("ok", fail_exit=True)
+    t_bad = _TrackingAsyncTransport("bad", fail_enter=True)
+    with pytest.raises(RuntimeError, match="enter-fail:bad"):
+        async with httpx.AsyncClient(
+            transport=t_base,
+            mounts={"http://a.example": t_ok, "http://b.example": t_bad},
+            trust_env=False,
+        ):
+            pass
+    assert events == ["enter:base", "enter:ok", "enter:bad", "exit:ok", "exit:base"]
+
+    # 2. Resilient aclose() & __aexit__() close all transports even when one raises
+    events.clear()
+    c_close = httpx.AsyncClient(
+        transport=_TrackingAsyncTransport("base", fail_close=True),
+        mounts={"http://a.example": _TrackingAsyncTransport("m1", fail_close=True)},
+        trust_env=False,
+    )
+    with pytest.raises(RuntimeError, match="aclose-fail:base"):
+        await c_close.aclose()
+    assert events == ["aclose:base", "aclose:m1"]
+
+    events.clear()
+    with pytest.raises(RuntimeError, match="exit-fail:base"):
+        async with httpx.AsyncClient(
+            transport=_TrackingAsyncTransport("base", fail_exit=True),
+            mounts={"http://a.example": _TrackingAsyncTransport("m1", fail_exit=True)},
+            trust_env=False,
+        ):
+            pass
+    assert events == ["enter:base", "enter:m1", "exit:base", "exit:m1"]
+    await httpx.AsyncHTTPTransport().aclose()
+
+    # 3. Cancelled task still runs AsyncBaseTransport.__aexit__ under shielding
+    events.clear()
+
+    class _ShieldedAcloseTransport(httpx.AsyncBaseTransport):
+        async def aclose(self) -> None:
+            await anyio.sleep(0)
+            events.append("aclose:shield")
+
+    with anyio.CancelScope() as scope:
+        async with _ShieldedAcloseTransport():
+            scope.cancel()
+    assert events == ["aclose:shield"]
+
+    # 4. Async auth generator cleanup, abandoned upload close, single-request close
+    auth_closed = False
+    upload_closed = 0
+    resp_closed = 0
+
+    class _TrackedAsyncUpload(httpx.AsyncByteStream):
+        async def __aiter__(self) -> typing.AsyncIterator[bytes]:
+            yield b"body"
+
+        async def aclose(self) -> None:
+            nonlocal upload_closed
+            upload_closed += 1
+
+    class _TrackedAsyncResp(httpx.AsyncByteStream):
+        async def __aiter__(self) -> typing.AsyncIterator[bytes]:
+            yield b"ok"
+
+        async def aclose(self) -> None:
+            nonlocal resp_closed
+            resp_closed += 1
+
+    class _GenAuth(httpx.Auth):
+        def auth_flow(
+            self, request: httpx.Request
+        ) -> typing.Generator[httpx.Request, httpx.Response, None]:
+            nonlocal auth_closed
+            try:
+                resp = yield request
+                if resp.status_code == 401:
+                    yield httpx.Request("POST", request.url, content=b"retry")
+            finally:
+                auth_closed = True
+
+    calls = 0
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if request.url.path == "/auth" and calls == 1:
+            return httpx.Response(401, stream=_TrackedAsyncResp())
+        if request.url.path == "/redir":
+            return httpx.Response(303, headers={"Location": "/done"})
+        return httpx.Response(200, stream=_TrackedAsyncResp())
+
+    class _StreamingAsyncMockTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            return _handler(request)
+
+    async with httpx.AsyncClient(
+        transport=_StreamingAsyncMockTransport(),
+        follow_redirects=True,
+        trust_env=False,
+    ) as client:
+        req_auth = httpx.Request(
+            "POST", "https://example.com/auth", stream=_TrackedAsyncUpload()
+        )
+        r1 = await client.send(req_auth, auth=_GenAuth())
+        assert r1.status_code == 200
+        assert auth_closed is True
+        assert upload_closed == 1
+
+        req_redir = httpx.Request(
+            "POST", "https://example.com/redir", stream=_TrackedAsyncUpload()
+        )
+        r2 = await client.send(req_redir)
+        assert r2.status_code == 200
+        assert upload_closed == 2
+
+        req_aread = httpx.Request(
+            "POST", "https://example.com/read", stream=_TrackedAsyncUpload()
+        )
+        assert await req_aread.aread() == b"body"
+        assert upload_closed == 3
+
+        monkeypatch.setattr(
+            client.cookies,
+            "extract_cookies",
+            lambda _r: (_ for _ in ()).throw(RuntimeError("cookie-boom")),
+        )
+        prev_resp_closed = resp_closed
+        with pytest.raises(RuntimeError, match="cookie-boom"):
+            await client.get("https://example.com/done")
+        assert resp_closed == prev_resp_closed + 1
+
+
+@pytest.mark.anyio
+async def test_async_client_send_closes_mismatched_sync_request_stream() -> None:
+    class _TrackedSyncStream(httpx.SyncByteStream):
+        def __init__(self, *, fail_close: bool = False) -> None:
+            self.closed = 0
+            self.fail_close = fail_close
+
+        def __iter__(self) -> typing.Iterator[bytes]:
+            yield b"payload"  # pragma: no cover
+
+        def close(self) -> None:
+            self.closed += 1
+            if self.fail_close:
+                raise RuntimeError("close failed")
+
+    transport = httpx.MockTransport(lambda _r: httpx.Response(200))
+    async with httpx.AsyncClient(transport=transport) as client:
+        s_ok = _TrackedSyncStream()
+        req_ok = httpx.Request("POST", "https://example.com/upload", stream=s_ok)
+        with pytest.raises(
+            RuntimeError,
+            match="Attempted to send a sync request with an AsyncClient instance.",
+        ):
+            await client.send(req_ok)
+        assert s_ok.closed == 1
+
+        s_err = _TrackedSyncStream(fail_close=True)
+        req_err = httpx.Request("POST", "https://example.com/upload", stream=s_err)
+        with pytest.raises(
+            RuntimeError,
+            match="Attempted to send a sync request with an AsyncClient instance.",
+        ):
+            await client.send(req_err)
+        assert s_err.closed == 1
+
+        req_other = httpx.Request("POST", "https://example.com/upload")
+        req_other.stream = object()  # type: ignore[assignment]
+        with pytest.raises(
+            RuntimeError,
+            match="Attempted to send a sync request with an AsyncClient instance.",
+        ):
+            await client.send(req_other)
+
+        # Auth pre-yield error (requires_request_body + SyncByteStream and custom auth
+        # raising before yield with failing AsyncByteStream.aclose) closes stream.
+        class _RequiresBodyAuth(httpx.Auth):
+            requires_request_body = True
+
+            def auth_flow(
+                self, request: httpx.Request
+            ) -> typing.Generator[
+                httpx.Request, httpx.Response, None
+            ]:  # pragma: no cover
+                yield request
+
+        s_auth = _TrackedSyncStream()
+        req_auth = httpx.Request("POST", "https://example.com/upload", stream=s_auth)
+        with pytest.raises(AssertionError):
+            await client.send(req_auth, auth=_RequiresBodyAuth())
+        assert s_auth.closed == 1
+
+        class _FailingPreYieldAuth(httpx.Auth):
+            async def async_auth_flow(
+                self, request: httpx.Request
+            ) -> typing.AsyncGenerator[httpx.Request, httpx.Response]:
+                raise RuntimeError("auth pre-yield boom")
+                yield request  # pragma: no cover
+
+        class _FailingAsyncStream(httpx.AsyncByteStream):
+            def __init__(self) -> None:
+                self.aclosed = 0
+
+            async def __aiter__(self) -> typing.AsyncIterator[bytes]:
+                yield b"x"  # pragma: no cover
+
+            async def aclose(self) -> None:
+                self.aclosed += 1
+                raise RuntimeError("aclose boom")
+
+        a_auth = _FailingAsyncStream()
+        req_a_auth = httpx.Request("POST", "https://example.com/upload", stream=a_auth)
+        with pytest.raises(RuntimeError, match="auth pre-yield boom"):
+            await client.send(req_a_auth, auth=_FailingPreYieldAuth())
+        assert a_auth.aclosed == 1
+
+        # requires_request_body + failing non-ByteStream AsyncByteStream closes once.
+        class _FailingReadAsyncStream(httpx.AsyncByteStream):
+            def __init__(self) -> None:
+                self.aclosed = 0
+
+            async def __aiter__(self) -> typing.AsyncIterator[bytes]:
+                raise RuntimeError("read boom")
+                yield b""  # pragma: no cover
+
+            async def aclose(self) -> None:
+                self.aclosed += 1
+
+        a_read_fail = _FailingReadAsyncStream()
+        req_a_read = httpx.Request(
+            "POST", "https://example.com/upload", stream=a_read_fail
+        )
+        with pytest.raises(RuntimeError, match="read boom"):
+            await client.send(req_a_read, auth=_RequiresBodyAuth())
+        assert a_read_fail.aclosed == 1
+
+        # Non-ByteStream sentinel in pre-yield auth failure does not crash cleanup.
+        req_auth_other = httpx.Request("POST", "https://example.com/upload")
+        req_auth_other.stream = object()  # type: ignore[assignment]
+        with pytest.raises(RuntimeError, match="auth pre-yield boom"):
+            await client.send(req_auth_other, auth=_FailingPreYieldAuth())
+
+    # Request hook failure closes mismatched SyncByteStream.
+    async def _bad_hook(_r: httpx.Request) -> None:
+        raise RuntimeError("hook boom")
+
+    async with httpx.AsyncClient(
+        transport=transport, event_hooks={"request": [_bad_hook]}
+    ) as hook_client:
+        s_hook = _TrackedSyncStream()
+        req_hook = httpx.Request("POST", "https://example.com/upload", stream=s_hook)
+        with pytest.raises(RuntimeError, match="hook boom"):
+            await hook_client.send(req_hook)
+        assert s_hook.closed == 1
+
+        req_hook_other = httpx.Request("POST", "https://example.com/upload")
+        req_hook_other.stream = object()  # type: ignore[assignment]
+        with pytest.raises(RuntimeError, match="hook boom"):
+            await hook_client.send(req_hook_other)

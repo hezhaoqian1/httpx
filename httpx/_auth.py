@@ -72,17 +72,20 @@ class Auth:
             request.read()
 
         flow = self.auth_flow(request)
-        request = next(flow)
+        try:
+            request = next(flow)
 
-        while True:
-            response = yield request
-            if self.requires_response_body:
-                response.read()
+            while True:
+                response = yield request
+                if self.requires_response_body:
+                    response.read()
 
-            try:
-                request = flow.send(response)
-            except StopIteration:
-                break
+                try:
+                    request = flow.send(response)
+                except StopIteration:
+                    break
+        finally:
+            flow.close()
 
     async def async_auth_flow(
         self, request: Request
@@ -97,17 +100,20 @@ class Auth:
             await request.aread()
 
         flow = self.auth_flow(request)
-        request = next(flow)
+        try:
+            request = next(flow)
 
-        while True:
-            response = yield request
-            if self.requires_response_body:
-                await response.aread()
+            while True:
+                response = yield request
+                if self.requires_response_body:
+                    await response.aread()
 
-            try:
-                request = flow.send(response)
-            except StopIteration:
-                break
+                try:
+                    request = flow.send(response)
+                except StopIteration:
+                    break
+        finally:
+            flow.close()
 
 
 class FunctionAuth(Auth):

@@ -1038,3 +1038,137 @@ def test_response_decode_text_using_explicit_encoding():
     assert response.reason_phrase == "OK"
     assert response.encoding == "cp1252"
     assert response.text == text
+
+
+def test_sync_response_iterators_close_stream_on_early_exit_and_error() -> None:
+    closed_count = 0
+
+    class _TrackSyncStream(httpx.SyncByteStream):
+        def __init__(self, fail_second: bool = False) -> None:
+            self.fail_second = fail_second
+
+        def __iter__(self) -> typing.Iterator[bytes]:
+            yield b"line1\n"
+            if self.fail_second:
+                raise RuntimeError("boom")
+            yield b"line2\n"
+
+        def close(self) -> None:
+            nonlocal closed_count
+            closed_count += 1
+
+    # Early exit via iter_raw / iter_bytes / iter_text / iter_lines closes stream
+    for method in ("iter_raw", "iter_bytes", "iter_text", "iter_lines"):
+        r = httpx.Response(200, stream=_TrackSyncStream())
+        it = getattr(r, method)()
+        next(it)
+        it.close()
+        assert r.is_closed
+
+    assert closed_count == 4
+
+    # Mid-stream error also closes stream
+    r_err = httpx.Response(200, stream=_TrackSyncStream(fail_second=True))
+    with pytest.raises(RuntimeError, match="boom"):
+        list(r_err.iter_bytes())
+    assert r_err.is_closed
+    assert closed_count == 5
+
+
+@pytest.mark.anyio
+async def test_async_response_iterators_close_stream_and_shield_cancel() -> None:
+    import anyio
+
+    closed_count = 0
+
+    class _TrackAsyncStream(httpx.AsyncByteStream):
+        def __init__(self, fail_second: bool = False) -> None:
+            self.fail_second = fail_second
+
+        async def __aiter__(self) -> typing.AsyncIterator[bytes]:
+            yield b"line1\n"
+            if self.fail_second:
+                raise RuntimeError("boom")
+            yield b"line2\n"
+
+        async def aclose(self) -> None:
+            nonlocal closed_count
+            await anyio.sleep(0)
+            closed_count += 1
+
+    for method in ("aiter_raw", "aiter_bytes", "aiter_text", "aiter_lines"):
+        r = httpx.Response(200, stream=_TrackAsyncStream())
+        it = getattr(r, method)()
+        await it.__anext__()
+        await it.aclose()
+        assert r.is_closed
+
+    assert closed_count == 4
+
+    r_err = httpx.Response(200, stream=_TrackAsyncStream(fail_second=True))
+    with pytest.raises(RuntimeError, match="boom"):
+        async for _ in r_err.aiter_bytes():
+            pass
+    assert r_err.is_closed
+    assert closed_count == 5
+
+    # Cancelled task still runs async aclose() under bounded shielding
+    r_cancel = httpx.Response(200, stream=_TrackAsyncStream())
+    with anyio.CancelScope() as scope:
+        scope.cancel()
+        await r_cancel.aclose()
+    assert r_cancel.is_closed
+    assert closed_count == 6
+
+    # Mid-stream cancellation in aiter_bytes/aiter_text/aiter_lines closes cleanly
+    # on both asyncio and Trio without triggering generator athrow RuntimeErrors.
+    class _SlowCancelAsyncStream(httpx.AsyncByteStream):
+        async def __aiter__(self) -> typing.AsyncIterator[bytes]:
+            yield b"line1\n"
+            await anyio.sleep(10)
+            yield b"line2\n"  # pragma: no cover
+
+        async def aclose(self) -> None:
+            nonlocal closed_count
+            await anyio.sleep(0)
+            closed_count += 1
+
+    for method in ("aiter_bytes", "aiter_text", "aiter_lines"):
+        r_mid = httpx.Response(200, stream=_SlowCancelAsyncStream())
+        with anyio.move_on_after(0.02):
+            async for _ in getattr(r_mid, method)():
+                pass
+        assert r_mid.is_closed
+    assert closed_count == 9
+
+    # Direct _closing_iter / _aclosing_iter guards: non-closable and exhausted iters.
+    from httpx._models import _aclosing_iter, _closing_iter
+
+    with _closing_iter(iter([1, 2])) as plain_it:
+        assert next(plain_it) == 1
+
+    def _one_gen() -> typing.Iterator[int]:
+        yield 1
+
+    exhausted_gen = _one_gen()
+    assert list(exhausted_gen) == [1]
+    with _closing_iter(exhausted_gen):
+        pass
+
+    class _PlainAsyncIter:
+        def __aiter__(self) -> "_PlainAsyncIter":
+            return self  # pragma: no cover
+
+        async def __anext__(self) -> int:
+            raise StopAsyncIteration  # pragma: no cover
+
+    async with _aclosing_iter(_PlainAsyncIter()):
+        pass
+
+    async def _one_agen() -> typing.AsyncIterator[int]:
+        yield 1
+
+    exhausted_agen = _one_agen()
+    assert [x async for x in exhausted_agen] == [1]
+    async with _aclosing_iter(exhausted_agen):
+        pass

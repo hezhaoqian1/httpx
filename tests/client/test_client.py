@@ -460,3 +460,181 @@ def test_client_decode_text_using_explicit_encoding():
         assert response.reason_phrase == "OK"
         assert response.encoding == "ISO-8859-1"
         assert response.text == text
+
+
+def test_sync_client_mount_rollback_resilient_close_auth_and_stream_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[str] = []
+
+    class _TrackingTransport(httpx.BaseTransport):
+        def __init__(
+            self,
+            name: str,
+            *,
+            fail_enter: bool = False,
+            fail_exit: bool = False,
+            fail_close: bool = False,
+        ) -> None:
+            self.name = name
+            self.fail_enter = fail_enter
+            self.fail_exit = fail_exit
+            self.fail_close = fail_close
+
+        def __enter__(self) -> _TrackingTransport:
+            events.append(f"enter:{self.name}")
+            if self.fail_enter:
+                raise RuntimeError(f"enter-fail:{self.name}")
+            return self
+
+        def __exit__(self, *args: typing.Any) -> None:
+            events.append(f"exit:{self.name}")
+            if self.fail_exit:
+                raise RuntimeError(f"exit-fail:{self.name}")
+
+        def close(self) -> None:
+            events.append(f"close:{self.name}")
+            if self.fail_close:
+                raise RuntimeError(f"close-fail:{self.name}")
+
+    # 1. LIFO rollback when a mount __enter__ fails (also deduplicates aliased mounts)
+    t_base = _TrackingTransport("base")
+    t_ok = _TrackingTransport("ok", fail_exit=True)
+    t_bad = _TrackingTransport("bad", fail_enter=True)
+    with pytest.raises(RuntimeError, match="enter-fail:bad"):
+        with httpx.Client(
+            transport=t_base,
+            mounts={"http://a.example": t_ok, "http://b.example": t_bad},
+            trust_env=False,
+        ):
+            pass
+    assert events == ["enter:base", "enter:ok", "enter:bad", "exit:ok", "exit:base"]
+
+    # 2. Resilient close() & __exit__() close all transports even when one raises
+    events.clear()
+    c_close = httpx.Client(
+        transport=_TrackingTransport("base", fail_close=True),
+        mounts={"http://a.example": _TrackingTransport("m1", fail_close=True)},
+        trust_env=False,
+    )
+    with pytest.raises(RuntimeError, match="close-fail:base"):
+        c_close.close()
+    assert events == ["close:base", "close:m1"]
+
+    events.clear()
+    with pytest.raises(RuntimeError, match="exit-fail:base"):
+        with httpx.Client(
+            transport=_TrackingTransport("base", fail_exit=True),
+            mounts={"http://a.example": _TrackingTransport("m1", fail_exit=True)},
+            trust_env=False,
+        ):
+            pass
+    assert events == ["enter:base", "enter:m1", "exit:base", "exit:m1"]
+    httpx.HTTPTransport().close()
+
+    # 3. __init__ rolls back owned transports on failure
+    closed_owned = 0
+
+    class _OwnedSync(httpx.BaseTransport):
+        def close(self) -> None:
+            nonlocal closed_owned
+            closed_owned += 1
+
+    monkeypatch.setattr(
+        httpx.Client, "_init_transport", lambda self, **kw: _OwnedSync()
+    )
+
+    def _boom_proxy(self: typing.Any, *a: typing.Any, **kw: typing.Any) -> typing.Any:
+        raise RuntimeError("proxy-init-fail")
+
+    monkeypatch.setattr(httpx.Client, "_init_proxy_transport", _boom_proxy)
+    with pytest.raises(RuntimeError, match="proxy-init-fail"):
+        httpx.Client(proxy="http://127.0.0.1:8080", trust_env=False)
+    assert closed_owned == 1
+    monkeypatch.undo()
+
+    # 4. Auth generator cleanup, abandoned upload close, and single-request close
+    auth_closed = False
+    upload_closed = 0
+    resp_closed = 0
+
+    class _TrackedUpload(httpx.SyncByteStream):
+        def __iter__(self) -> typing.Iterator[bytes]:
+            yield b"body"
+
+        def close(self) -> None:
+            nonlocal upload_closed
+            upload_closed += 1
+
+    class _TrackedRespStream(httpx.SyncByteStream):
+        def __iter__(self) -> typing.Iterator[bytes]:
+            yield b"ok"
+
+        def close(self) -> None:
+            nonlocal resp_closed
+            resp_closed += 1
+
+    class _GenAuth(httpx.Auth):
+        def auth_flow(
+            self, request: httpx.Request
+        ) -> typing.Generator[httpx.Request, httpx.Response, None]:
+            nonlocal auth_closed
+            try:
+                resp = yield request
+                if resp.status_code == 401:
+                    yield httpx.Request("POST", request.url, content=b"retry")
+            finally:
+                auth_closed = True
+
+    calls = 0
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if request.url.path == "/auth" and calls == 1:
+            return httpx.Response(401, stream=_TrackedRespStream())
+        if request.url.path == "/redir":
+            return httpx.Response(303, headers={"Location": "/done"})
+        return httpx.Response(200, stream=_TrackedRespStream())
+
+    class _StreamingMockTransport(httpx.BaseTransport):
+        def handle_request(self, request: httpx.Request) -> httpx.Response:
+            return _handler(request)
+
+    with httpx.Client(
+        transport=_StreamingMockTransport(),
+        follow_redirects=True,
+        trust_env=False,
+    ) as client:
+        req_auth = httpx.Request(
+            "POST", "https://example.com/auth", stream=_TrackedUpload()
+        )
+        r1 = client.send(req_auth, auth=_GenAuth())
+        assert r1.status_code == 200
+        assert auth_closed is True
+        assert upload_closed == 1
+
+        req_redir = httpx.Request(
+            "POST", "https://example.com/redir", stream=_TrackedUpload()
+        )
+        r2 = client.send(req_redir)
+        assert r2.status_code == 200
+        assert upload_closed == 2
+
+        # Request.read() also closes non-ByteStream upload streams
+        req_read = httpx.Request(
+            "POST", "https://example.com/read", stream=_TrackedUpload()
+        )
+        assert req_read.read() == b"body"
+        assert upload_closed == 3
+
+        # Post-transport error in _send_single_request closes leaked response
+        monkeypatch.setattr(
+            client.cookies,
+            "extract_cookies",
+            lambda _r: (_ for _ in ()).throw(RuntimeError("cookie-boom")),
+        )
+        prev_resp_closed = resp_closed
+        with pytest.raises(RuntimeError, match="cookie-boom"):
+            client.get("https://example.com/done")
+        assert resp_closed == prev_resp_closed + 1

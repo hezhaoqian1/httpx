@@ -1,4 +1,5 @@
 import json
+import typing
 
 import pytest
 
@@ -222,3 +223,210 @@ async def test_asgi_exc_no_raise():
         response = await client.get("http://www.example.org/")
 
         assert response.status_code == 500
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("method", "status_code", "expect_closed"),
+    [
+        ("POST", 200, True),
+        ("POST", 413, True),
+        ("POST", 301, True),
+        ("PUT", 301, False),
+        ("POST", 307, False),
+        ("POST", 308, False),
+        ("POST", 401, False),
+        ("POST", 407, False),
+    ],
+)
+async def test_asgi_unconsumed_custom_stream_cleanup_and_replay_preservation(
+    method: str, status_code: int, expect_closed: bool
+) -> None:
+    from httpx._content import UnattachedStream
+
+    closed = 0
+
+    class CustomStream(httpx.AsyncByteStream):
+        async def __aiter__(self):  # pragma: no cover
+            yield b"payload"
+
+        async def aclose(self) -> None:
+            nonlocal closed
+            closed += 1
+
+    async def early_response_app(
+        scope: typing.Any, receive: typing.Any, send: typing.Any
+    ) -> None:
+        await send(
+            {"type": "http.response.start", "status": status_code, "headers": []}
+        )
+        await send({"type": "http.response.body", "body": b"", "more_body": False})
+
+    stream = CustomStream()
+    request = httpx.Request(method, "http://www.example.org/upload", stream=stream)
+    transport = httpx.ASGITransport(app=early_response_app)
+    response = await transport.handle_async_request(request)
+
+    assert response.status_code == status_code
+    assert closed == (1 if expect_closed else 0)
+    assert isinstance(request.stream, UnattachedStream) is expect_closed
+
+
+@pytest.mark.anyio
+async def test_asgi_partial_read_and_self_iterable_and_error_cleanup():
+    from httpx._content import UnattachedStream
+
+    # 1. Partial read closes inner async generator deterministically.
+    gen_closed = False
+
+    async def body_gen() -> typing.AsyncIterator[bytes]:
+        nonlocal gen_closed
+        try:
+            yield b"chunk1"
+            yield b"chunk2"  # pragma: no cover
+        finally:
+            gen_closed = True
+
+    async def partial_read_app(
+        scope: typing.Any, receive: typing.Any, send: typing.Any
+    ) -> None:
+        msg = await receive()
+        assert msg["body"] == b"chunk1"
+        await send({"type": "http.response.start", "status": 413, "headers": []})
+        await send({"type": "http.response.body", "body": b"", "more_body": False})
+
+    transport = httpx.ASGITransport(app=partial_read_app)
+    async with httpx.AsyncClient(transport=transport) as client:
+        response = await client.post("http://www.example.org/", content=body_gen())
+    assert response.status_code == 413
+    assert gen_closed
+
+    # 2. Self-iterable custom stream is closed once (no double close) and detached.
+    self_closed = 0
+
+    class SelfIterableStream(httpx.AsyncByteStream):
+        def __init__(self) -> None:
+            self._done = False
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self) -> bytes:
+            if self._done:
+                raise StopAsyncIteration
+            self._done = True
+            return b"once"
+
+        async def aclose(self) -> None:
+            nonlocal self_closed
+            self_closed += 1
+
+    async def full_read_app(
+        scope: typing.Any, receive: typing.Any, send: typing.Any
+    ) -> None:
+        chunks = []
+        while True:
+            msg = await receive()
+            chunks.append(msg.get("body", b""))
+            if not msg.get("more_body", False):
+                break
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send(
+            {"type": "http.response.body", "body": b"".join(chunks), "more_body": False}
+        )
+
+    self_stream = SelfIterableStream()
+    req = httpx.Request("POST", "http://www.example.org/", stream=self_stream)
+    resp = await httpx.ASGITransport(app=full_read_app).handle_async_request(req)
+    await resp.aread()
+    assert resp.content == b"once"
+    assert self_closed == 1
+    assert isinstance(req.stream, UnattachedStream)
+
+    # 3. BaseException (KeyboardInterrupt/CancelledError) closes custom stream too.
+    cancelled_closed = 0
+
+    class TrackedStream(httpx.AsyncByteStream):
+        async def __aiter__(self):  # pragma: no cover
+            yield b"x"
+
+        async def aclose(self) -> None:
+            nonlocal cancelled_closed
+            cancelled_closed += 1
+
+    class _Abort(BaseException):
+        pass
+
+    async def abort_app(
+        scope: typing.Any, receive: typing.Any, send: typing.Any
+    ) -> None:
+        raise _Abort()
+
+    abort_req = httpx.Request("POST", "http://www.example.org/", stream=TrackedStream())
+    with pytest.raises(_Abort):
+        await httpx.ASGITransport(app=abort_app).handle_async_request(abort_req)
+    assert cancelled_closed == 1
+    assert isinstance(abort_req.stream, UnattachedStream)
+
+    # 4. 307 redirect preserves unconsumed AsyncIteratorByteStream for replay.
+    async def redirect_307_app(
+        scope: typing.Any, receive: typing.Any, send: typing.Any
+    ) -> None:
+        if scope["path"] == "/start":
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 307,
+                    "headers": [(b"location", b"/final")],
+                }
+            )
+            await send({"type": "http.response.body", "body": b"", "more_body": False})
+            return
+        await full_read_app(scope, receive, send)
+
+    async def replay_body() -> typing.AsyncIterator[bytes]:
+        yield b"replayed"
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=redirect_307_app), follow_redirects=True
+    ) as client:
+        redirect_resp = await client.post(
+            "http://www.example.org/start", content=replay_body()
+        )
+    assert redirect_resp.status_code == 200
+    assert redirect_resp.content == b"replayed"
+
+    # 5. Custom stream returning a plain async iterator without .aclose().
+    plain_iter_closed = 0
+
+    class PlainAsyncIter:
+        def __init__(self) -> None:
+            self._done = False
+
+        def __aiter__(self) -> "PlainAsyncIter":
+            return self  # pragma: no cover
+
+        async def __anext__(self) -> bytes:
+            if self._done:
+                raise StopAsyncIteration
+            self._done = True
+            return b"plain"
+
+    class PlainIterStream(httpx.AsyncByteStream):
+        def __aiter__(self) -> typing.AsyncIterator[bytes]:
+            return PlainAsyncIter()
+
+        async def aclose(self) -> None:
+            nonlocal plain_iter_closed
+            plain_iter_closed += 1
+
+    plain_req = httpx.Request(
+        "POST", "http://www.example.org/", stream=PlainIterStream()
+    )
+    plain_resp = await httpx.ASGITransport(app=full_read_app).handle_async_request(
+        plain_req
+    )
+    await plain_resp.aread()
+    assert plain_resp.content == b"plain"
+    assert plain_iter_closed == 1
+    assert isinstance(plain_req.stream, UnattachedStream)

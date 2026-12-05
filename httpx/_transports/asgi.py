@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import inspect
 import typing
 
+from .._content import AsyncIteratorByteStream, ByteStream, UnattachedStream
 from .._models import Request, Response
+from .._multipart import MultipartStream
 from .._types import AsyncByteStream
 from .base import AsyncBaseTransport
 
@@ -101,6 +104,7 @@ class ASGITransport(AsyncBaseTransport):
         request: Request,
     ) -> Response:
         assert isinstance(request.stream, AsyncByteStream)
+        request_stream = request.stream
 
         # ASGI scope.
         scope = {
@@ -119,8 +123,9 @@ class ASGITransport(AsyncBaseTransport):
         }
 
         # Request.
-        request_body_chunks = request.stream.__aiter__()
+        request_body_chunks: typing.AsyncIterator[bytes] | None = None
         request_complete = False
+        body_read = False
 
         # Response.
         status_code = None
@@ -132,11 +137,15 @@ class ASGITransport(AsyncBaseTransport):
         # ASGI callables.
 
         async def receive() -> dict[str, typing.Any]:
-            nonlocal request_complete
+            nonlocal request_body_chunks, request_complete, body_read
 
             if request_complete:
                 await response_complete.wait()
                 return {"type": "http.disconnect"}
+
+            if request_body_chunks is None:
+                request_body_chunks = request_stream.__aiter__()
+                body_read = True
 
             try:
                 body = await request_body_chunks.__anext__()
@@ -166,10 +175,12 @@ class ASGITransport(AsyncBaseTransport):
                 if not more_body:
                     response_complete.set()
 
+        failed = False
         try:
             await self.app(scope, receive, send)
         except Exception:  # noqa: PIE-786
             if self.raise_app_exceptions:
+                failed = True
                 raise
 
             response_complete.set()
@@ -177,6 +188,57 @@ class ASGITransport(AsyncBaseTransport):
                 status_code = 500
             if response_headers is None:
                 response_headers = {}
+        except BaseException:
+            failed = True
+            raise
+        finally:
+            preserve_unconsumed = (
+                not failed
+                and not body_read
+                and (
+                    status_code in (307, 308, 401, 407)
+                    or (status_code == 301 and request.method != "POST")
+                )
+            )
+            chunks: object = request_body_chunks
+            close_calls: list[typing.Callable[[], typing.Awaitable[typing.Any]]] = []
+            if chunks is not None and chunks is not request_stream:
+                chunks_aclose = getattr(chunks, "aclose", None)
+                if callable(chunks_aclose):
+                    close_calls.append(chunks_aclose)
+
+            is_custom_stream = type(request_stream) not in (
+                ByteStream,
+                UnattachedStream,
+                MultipartStream,
+            ) and not isinstance(request_stream, AsyncIteratorByteStream)
+
+            closed_custom_stream = False
+            if not preserve_unconsumed and (
+                is_custom_stream
+                or (body_read and isinstance(request_stream, AsyncIteratorByteStream))
+            ):
+                close_calls.append(request_stream.aclose)
+                closed_custom_stream = is_custom_stream
+                if isinstance(request_stream, AsyncIteratorByteStream):
+                    inner = request_stream._stream
+                    if (
+                        inspect.isasyncgen(inner)
+                        and inspect.getasyncgenstate(inner) == inspect.AGEN_SUSPENDED
+                    ):
+                        close_calls.append(inner.aclose)
+
+            first_exc: BaseException | None = None
+            for close_fn in close_calls:
+                try:
+                    await close_fn()
+                except BaseException as exc:  # pragma: no cover
+                    if first_exc is None:
+                        first_exc = exc
+            if closed_custom_stream:
+                request.stream = UnattachedStream()
+            if first_exc is not None:  # pragma: no cover
+                raise first_exc
 
         assert response_complete.is_set()
         assert status_code is not None

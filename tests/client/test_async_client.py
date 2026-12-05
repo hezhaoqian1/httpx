@@ -373,3 +373,59 @@ async def test_server_extensions(server):
         response = await client.get(url)
     assert response.status_code == 200
     assert response.extensions["http_version"] == b"HTTP/1.1"
+
+
+@pytest.mark.anyio
+async def test_mock_transport_async_return_validation_and_coroutine_cleanup():
+    async def ok_async_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text="async-ok")
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(ok_async_handler)
+    ) as client:
+        response = await client.get("https://www.example.com")
+        assert response.status_code == 200
+        assert response.text == "async-ok"
+
+    def bad_sync_handler(request: httpx.Request) -> typing.Any:
+        return "not-a-response"
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(bad_sync_handler)
+    ) as client:
+        with pytest.raises(
+            TypeError, match="MockTransport handler must return a Response, got str"
+        ):
+            await client.get("https://www.example.com")
+
+    async def bad_async_handler(request: httpx.Request) -> typing.Any:
+        return 123
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(bad_async_handler)
+    ) as client:
+        with pytest.raises(
+            TypeError, match="MockTransport handler must return a Response, got int"
+        ):
+            await client.get("https://www.example.com")
+
+    nested_coros: list[typing.Any] = []
+
+    async def inner_coro() -> httpx.Response:
+        return httpx.Response(200)  # pragma: no cover
+
+    async def nested_coro_handler(request: httpx.Request) -> typing.Any:
+        coro = inner_coro()
+        nested_coros.append(coro)
+        return coro
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(nested_coro_handler)
+    ) as client:
+        with pytest.raises(
+            TypeError,
+            match="MockTransport handler must return a Response, got coroutine",
+        ):
+            await client.get("https://www.example.com")
+    assert len(nested_coros) == 1
+    assert nested_coros[0].cr_frame is None

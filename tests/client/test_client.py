@@ -460,3 +460,45 @@ def test_client_decode_text_using_explicit_encoding():
         assert response.reason_phrase == "OK"
         assert response.encoding == "ISO-8859-1"
         assert response.text == text
+
+
+def test_mock_transport_invalid_return_and_coroutine_cleanup():
+    created_coros: list[typing.Any] = []
+
+    async def async_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200)  # pragma: no cover
+
+    def wrapping_async_handler(request: httpx.Request) -> typing.Any:
+        coro = async_handler(request)
+        created_coros.append(coro)
+        return coro
+
+    with httpx.Client(transport=httpx.MockTransport(wrapping_async_handler)) as client:
+        with pytest.raises(
+            TypeError, match="Cannot use an async handler in a sync Client"
+        ):
+            client.get("https://www.example.com")
+    assert len(created_coros) == 1
+    assert created_coros[0].cr_frame is None
+
+    class _CustomAwaitable:
+        def __await__(self) -> typing.Iterator[None]:
+            yield  # pragma: no cover
+
+    def awaitable_handler(request: httpx.Request) -> typing.Any:
+        return _CustomAwaitable()
+
+    with httpx.Client(transport=httpx.MockTransport(awaitable_handler)) as client:
+        with pytest.raises(
+            TypeError, match="Cannot use an async handler in a sync Client"
+        ):
+            client.get("https://www.example.com")
+
+    def bad_handler(request: httpx.Request) -> typing.Any:
+        return "not-a-response"
+
+    with httpx.Client(transport=httpx.MockTransport(bad_handler)) as client:
+        with pytest.raises(
+            TypeError, match="MockTransport handler must return a Response, got str"
+        ):
+            client.get("https://www.example.com")

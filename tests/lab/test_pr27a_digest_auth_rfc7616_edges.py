@@ -131,13 +131,13 @@ async def test_pr27a_empty_opaque_and_empty_realm_preserved_parity() -> None:
 @pytest.mark.anyio
 async def test_pr27a_multi_digest_challenge_negotiation_parity() -> None:
     cases: list[tuple[list[tuple[str, str]], str, str]] = [
-        # Single WWW-Authenticate header: SHA-512-256 (unsupported) -> SHA-256
+        # Single WWW-Authenticate header: SHA3-256 (unsupported) -> SHA-256
         (
             [
                 (
                     "WWW-Authenticate",
                     (
-                        'Digest realm="r", nonce="n1", algorithm=SHA-512-256, '
+                        'Digest realm="r", nonce="n1", algorithm=SHA3-256, '
                         'qop="auth", Digest realm="r", nonce="n2", '
                         'algorithm=SHA-256, qop="auth"'
                     ),
@@ -146,12 +146,12 @@ async def test_pr27a_multi_digest_challenge_negotiation_parity() -> None:
             "SHA-256",
             "n2",
         ),
-        # Multiple WWW-Authenticate headers: SHA-512-256 -> SHA-256
+        # Multiple WWW-Authenticate headers: SHA3-256 -> SHA-256
         (
             [
                 (
                     "WWW-Authenticate",
-                    'Digest realm="r", nonce="n1", algorithm=SHA-512-256, qop="auth"',
+                    'Digest realm="r", nonce="n1", algorithm=SHA3-256, qop="auth"',
                 ),
                 (
                     "WWW-Authenticate",
@@ -168,7 +168,7 @@ async def test_pr27a_multi_digest_challenge_negotiation_parity() -> None:
                     "WWW-Authenticate",
                     (
                         'Basic realm="b", Digest realm="r", nonce="n1", '
-                        'algorithm=SHA-512-256, qop="auth", Bearer realm="o", '
+                        'algorithm=SHA3-256, qop="auth", Bearer realm="o", '
                         'Negotiate dG9rZW4=, Digest realm="r", nonce="n3", '
                         'algorithm=SHA-256, qop="auth"'
                     ),
@@ -263,7 +263,7 @@ async def test_pr27a_multi_digest_challenge_negotiation_parity() -> None:
     all_bad_headers = [
         (
             "WWW-Authenticate",
-            'Digest realm="r", nonce="n1", algorithm=SHA-512-256, qop="auth"',
+            'Digest realm="r", nonce="n1", algorithm=SHA3-256, qop="auth"',
         ),
         (
             "WWW-Authenticate",
@@ -279,7 +279,7 @@ async def test_pr27a_multi_digest_challenge_negotiation_parity() -> None:
         auth=httpx.DigestAuth("alice", "secret"),
         trust_env=False,
     ) as sc:
-        with pytest.raises(httpx.ProtocolError, match="SHA-512-256"):
+        with pytest.raises(httpx.ProtocolError, match="SHA3-256"):
             sc.get("https://multi.test/all-bad")
 
     async with httpx.AsyncClient(
@@ -287,7 +287,7 @@ async def test_pr27a_multi_digest_challenge_negotiation_parity() -> None:
         auth=httpx.DigestAuth("alice", "secret"),
         trust_env=False,
     ) as ac:
-        with pytest.raises(httpx.ProtocolError, match="SHA-512-256"):
+        with pytest.raises(httpx.ProtocolError, match="SHA3-256"):
             await ac.get("https://multi.test/all-bad")
 
 

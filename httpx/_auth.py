@@ -685,8 +685,12 @@ class NetRCAuth(Auth):
         return _build_basic_auth_header(username, password)
 
 
-class DigestAuth(Auth):
-    _ALGORITHM_TO_HASH_FUNCTION: dict[str, typing.Callable[[bytes], _Hash]] = {
+def _sha512_256(data: bytes) -> _Hash:
+    return hashlib.new("sha512_256", data)
+
+
+def _default_digest_algorithms() -> dict[str, typing.Callable[[bytes], _Hash]]:
+    algorithms: dict[str, typing.Callable[[bytes], _Hash]] = {
         "MD5": hashlib.md5,
         "MD5-SESS": hashlib.md5,
         "SHA": hashlib.sha1,
@@ -696,6 +700,16 @@ class DigestAuth(Auth):
         "SHA-512": hashlib.sha512,
         "SHA-512-SESS": hashlib.sha512,
     }
+    if "sha512_256" in hashlib.algorithms_available:
+        algorithms["SHA-512-256"] = _sha512_256
+        algorithms["SHA-512-256-SESS"] = _sha512_256
+    return algorithms
+
+
+class DigestAuth(Auth):
+    _ALGORITHM_TO_HASH_FUNCTION: dict[str, typing.Callable[[bytes], _Hash]] = (
+        _default_digest_algorithms()
+    )
 
     def __init__(self, username: str | bytes, password: str | bytes) -> None:
         self._username = _to_credential_bytes("username", username)

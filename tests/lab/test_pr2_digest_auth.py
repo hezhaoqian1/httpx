@@ -389,7 +389,7 @@ MALFORMED_CHALLENGES: list[tuple[str, str]] = [
     ("empty-value", "Digest realm=, nonce=abc"),
     ("invalid-key", 'Digest =bad, realm="r", nonce="n"'),
     ("trailing-junk", 'Digest realm="r"extra, nonce="n"'),
-    ("unsupported-sha512-256", 'Digest realm="r", nonce="n", algorithm=SHA-512-256'),
+    ("unsupported-sha3-256", 'Digest realm="r", nonce="n", algorithm=SHA3-256'),
     ("unknown-algorithm", 'Digest realm="r", nonce="n", algorithm=UNKNOWN'),
     ("crlf-in-realm", 'Digest realm="r\r\nX-Injected: 1", nonce="n"'),
     ("nul-in-nonce", 'Digest realm="r", nonce="n\x00bad"'),

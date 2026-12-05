@@ -1963,7 +1963,12 @@ class Response:
             if not self.is_closed:
                 self.close()
             return
-        if self._content_length_exceeds(max_bytes):
+        try:
+            exceeds = self._content_length_exceeds(max_bytes)
+        except BaseException:
+            self.close()
+            raise
+        if exceeds:
             self.close()
             return
         chunks: list[bytes] = []
@@ -2090,11 +2095,11 @@ class Response:
                 and "iter_raw" not in self.__dict__
                 and isinstance(self.stream, SyncByteStream)
             ):
-                decoder = self._get_content_decoder()
-                self.is_stream_consumed = True
-                self._num_bytes_downloaded = 0
                 chunks: list[bytes] = []
                 try:
+                    decoder = self._get_content_decoder()
+                    self.is_stream_consumed = True
+                    self._num_bytes_downloaded = 0
                     with request_context(request=self._request):
                         stream_iter = iter(self.stream)
                         try:
@@ -2174,7 +2179,12 @@ class Response:
             for i in range(0, len(self._content), max(chunk_size, 1)):
                 yield self._content[i : i + chunk_size]
         else:
-            decoder = self._get_content_decoder()
+            try:
+                decoder = self._get_content_decoder()
+            except BaseException:
+                if not self.is_closed and isinstance(self.stream, SyncByteStream):
+                    self.close()
+                raise
             if (
                 chunk_size is None
                 and type(decoder) is IdentityDecoder
@@ -2331,7 +2341,12 @@ class Response:
                             yield text[i : i + chunk_size]
             return
 
-        decoder = TextDecoder(encoding=self.encoding or "utf-8")
+        try:
+            decoder = TextDecoder(encoding=self.encoding or "utf-8")
+        except BaseException:
+            if not self.is_closed and isinstance(self.stream, SyncByteStream):
+                self.close()
+            raise
         chunker = None if chunk_size is None else TextChunker(chunk_size=chunk_size)
         with request_context(request=self._request):
             with _closing_iter(self.iter_bytes()) as byte_stream:
@@ -2494,7 +2509,12 @@ class Response:
             if not self.is_closed:
                 await self.aclose()
             return
-        if self._content_length_exceeds(max_bytes):
+        try:
+            exceeds = self._content_length_exceeds(max_bytes)
+        except BaseException:
+            await self.aclose()
+            raise
+        if exceeds:
             await self.aclose()
             return
         chunks: list[bytes] = []
@@ -2621,11 +2641,11 @@ class Response:
                 and "aiter_raw" not in self.__dict__
                 and isinstance(self.stream, AsyncByteStream)
             ):
-                decoder = self._get_content_decoder()
-                self.is_stream_consumed = True
-                self._num_bytes_downloaded = 0
                 chunks: list[bytes] = []
                 try:
+                    decoder = self._get_content_decoder()
+                    self.is_stream_consumed = True
+                    self._num_bytes_downloaded = 0
                     with request_context(request=self._request):
                         stream_iter = aiter(self.stream)
                         try:
@@ -2691,7 +2711,12 @@ class Response:
             for i in range(0, len(self._content), max(chunk_size, 1)):
                 yield self._content[i : i + chunk_size]
         else:
-            decoder = self._get_content_decoder()
+            try:
+                decoder = self._get_content_decoder()
+            except BaseException:
+                if not self.is_closed and isinstance(self.stream, AsyncByteStream):
+                    await self.aclose()
+                raise
             if (
                 chunk_size is None
                 and type(decoder) is IdentityDecoder
@@ -2853,7 +2878,12 @@ class Response:
                             yield text[i : i + chunk_size]
             return
 
-        decoder = TextDecoder(encoding=self.encoding or "utf-8")
+        try:
+            decoder = TextDecoder(encoding=self.encoding or "utf-8")
+        except BaseException:
+            if not self.is_closed and isinstance(self.stream, AsyncByteStream):
+                await self.aclose()
+            raise
         chunker = None if chunk_size is None else TextChunker(chunk_size=chunk_size)
         with request_context(request=self._request):
             async with _aclosing_iter(self.aiter_bytes()) as byte_stream:

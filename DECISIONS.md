@@ -327,6 +327,16 @@ User directives logged:
    - Cut & verified `#89` (`ea574d6` redirect extensions/hostless HTTP(S)/Location OWS), `#90` (`aa53449` transport request stream polarity without `assert`), `#91` (`6109a9c` auth flow yielded `Request` validation & coroutine close), and folded `PR-65C` (`domain` + `path` symmetry) into `#85` (`6cb3329`). All 4 passed `ruff`, `mypy httpx tests` (60/60), 100% modified-line branch coverage, `7a97d618` 1st-try `APPROVE`, and `PATCH_CRLF_COUNT=0`.
 4. **Wave 41 Auto-Started (`PR-66A..C` + `#92..#95`)**: Starting RED-first with `PR-66A` (`NetRCAuth(file=...)` OS FD hijack rejection), `PR-66B` (`WSGITransport._parse_wsgi_status` strict RFC 9112/PEP 3333 validation), and `PR-66C` (`ASGITransport`/`WSGITransport` eager init validation).
 
+## 2026-12-06 05:09 (+08:00) — Wave 41 100% Complete (`PR-66A..C`, `5,178` Offline Tests + `#92..#95` & Amended `#6`/`#31`/`#75` = 95/95 Strictly Disjoint Approved Standalone Branches)
+1. **Strict Local-Only Push Pause Maintained & Heartbeat Rebuilt**: Zero `git push` executed across `ai-lab/httpx-hardening`, `upstream/*`, or `origin`; rebuilt 15-minute daemon heartbeat (`task-6959`) after server restart.
+2. **Wave 41 Part A Complete (`5,178 passed / 1 skipped / 0 failed` Offline)**:
+   - `5ccb80f` (`PR-66A`): Rejects `int`/`bool`/`bytes`/`os.PathLike[bytes]` in `NetRCAuth(file=...)` via exact-`str` fast path + `os.fspath()` before `netrc.netrc` opens/closes arbitrary OS FDs (`7a97d618` 1st-try `APPROVE`, `5,101 passed`).
+   - `b7e2ac6` (`PR-66B`): Enforces strict RFC 9112 §4 / PEP 3333 status-line regex in `WSGITransport._parse_wsgi_status()` rejecting CRLF/NUL/CTL/DEL/non-latin-1/leading whitespace while preserving bare 3-digit codes (`7a97d618` 1st-try `APPROVE`, `5,142 passed`).
+   - `422a133` (`PR-66C`): Eagerly validates `app`/`raise_app_exceptions`/`root_path`/`client`/`script_name`/`remote_addr` in `ASGITransport.__init__` and `WSGITransport.__init__`, eliminating fake `500` masking (`7a97d618` 1st-try `APPROVE`, **`5,178 passed / 1 skipped / 0 failed`**).
+3. **Wave 41 Part B Complete (`7/7` 1st-Try `VERDICT: APPROVE`, 95/95 Strictly Disjoint Approved Standalone Local Branches)**:
+   - Cut & verified `#92` (`ab7a2d4` redirect method-switch `Expect`/`Content-Range`/`Content-MD5`/`Content-Digest` stripping with 1:1 Sync+Async 5-status coverage), `#93` (`569c408` sync `ResponseStream.close()` inner generator cleanup), `#94` (`c2ee3aa` ASGI lazy `__aiter__` & deterministic custom/asyncgen stream cleanup), `#95` (`f6342a2` ASGI/WSGI eager init validation), plus clean folds into `#75` (`7082845`, `PR-66A`), `#6` (`b094e76`, `PR-66B`), and `#31` (`fe08b63`, `PR-43M`). All passed `ruff`, `mypy httpx tests` (60/60), 100% modified-line branch coverage, `7a97d618` `APPROVE`, and `PATCH_CRLF_COUNT=0`.
+4. **Wave 42 Auto-Started (`PR-67A..C` + `#96..#100` -> 100/100 Milestone)**: Prioritizing highest user-visible impact: `PR-67A` (`DigestAuth` RFC 7616 `SHA-512-256` & `SHA-512-256-SESS`), `PR-67B` (`WSGITransport`/`ASGITransport` outbound method & header smuggling parity with `HTTPTransport`/`AsyncHTTPTransport`), and `PR-67C` (`Cookies.extract_cookies()` zero-alloc fast skip + `BaseClient.build_request()` absolute-URL `dict` `params=` fast path with paired BEFORE→AFTER benchmarks).
+
 
 
 

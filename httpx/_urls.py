@@ -423,8 +423,13 @@ class QueryParams(typing.Mapping[str, str]):
     """
 
     def __init__(self, *args: QueryParamTypes | None, **kwargs: typing.Any) -> None:
-        assert len(args) < 2, "Too many arguments."
-        assert not (args and kwargs), "Cannot mix named and unnamed arguments."
+        if len(args) > 1:
+            raise TypeError(
+                "QueryParams() takes at most 1 positional argument "
+                f"({len(args)} given)."
+            )
+        if args and kwargs:
+            raise TypeError("Cannot mix positional and keyword arguments.")
 
         value = args[0] if args else kwargs
 
@@ -613,7 +618,7 @@ class QueryParams(typing.Mapping[str, str]):
         return bool(self._dict)
 
     def __hash__(self) -> int:
-        return hash(str(self))
+        return hash(tuple(sorted(self.multi_items())))
 
     def __eq__(self, other: typing.Any) -> bool:
         if not isinstance(other, self.__class__):

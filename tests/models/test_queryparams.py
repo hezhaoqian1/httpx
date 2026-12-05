@@ -134,3 +134,18 @@ def test_queryparams_are_hashable():
     )
 
     assert len(set(params)) == 2
+
+    q1 = httpx.QueryParams("a=1&b=2&a=3")
+    q2 = httpx.QueryParams("b=2&a=3&a=1")
+    assert q1 == q2
+    assert hash(q1) == hash(q2)
+    assert len({q1, q2}) == 1
+    assert {q1: "ok"}[q2] == "ok"
+
+
+def test_queryparams_init_argument_errors():
+    with pytest.raises(TypeError, match="at most 1 positional argument"):
+        httpx.QueryParams("a=1", "b=2")
+
+    with pytest.raises(TypeError, match="Cannot mix positional and keyword arguments"):
+        httpx.QueryParams("a=1", b="2")

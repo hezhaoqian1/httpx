@@ -208,6 +208,25 @@ class WSGITransport(BaseTransport):
         remote_addr: str = "127.0.0.1",
         wsgi_errors: typing.TextIO | None = None,
     ) -> None:
+        if not callable(app):
+            raise TypeError(
+                f"WSGITransport 'app' must be callable, got {type(app).__name__}."
+            )
+        if not isinstance(raise_app_exceptions, bool):
+            raise TypeError(
+                "WSGITransport 'raise_app_exceptions' must be bool,"
+                f" got {type(raise_app_exceptions).__name__}."
+            )
+        if not isinstance(script_name, str):
+            raise TypeError(
+                "WSGITransport 'script_name' must be str,"
+                f" got {type(script_name).__name__}."
+            )
+        if not isinstance(remote_addr, str):
+            raise TypeError(
+                "WSGITransport 'remote_addr' must be str,"
+                f" got {type(remote_addr).__name__}."
+            )
         self.app = app
         self.raise_app_exceptions = raise_app_exceptions
         self.script_name = script_name

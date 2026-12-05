@@ -105,6 +105,35 @@ class ASGITransport(AsyncBaseTransport):
         root_path: str = "",
         client: tuple[str, int] = ("127.0.0.1", 123),
     ) -> None:
+        if not callable(app):
+            raise TypeError(
+                f"ASGITransport 'app' must be callable, got {type(app).__name__}."
+            )
+        if not isinstance(raise_app_exceptions, bool):
+            raise TypeError(
+                "ASGITransport 'raise_app_exceptions' must be bool,"
+                f" got {type(raise_app_exceptions).__name__}."
+            )
+        if not isinstance(root_path, str):
+            raise TypeError(
+                "ASGITransport 'root_path' must be str,"
+                f" got {type(root_path).__name__}."
+            )
+        if (
+            not isinstance(client, tuple)
+            or len(client) != 2
+            or not isinstance(client[0], str)
+            or isinstance(client[1], bool)
+            or not isinstance(client[1], int)
+        ):
+            raise TypeError(
+                "ASGITransport 'client' must be a (host, port) tuple of (str, int)."
+            )
+        if not (0 <= client[1] <= 65535):
+            raise ValueError(
+                "ASGITransport 'client' port must be between 0 and 65535,"
+                f" got {client[1]!r}."
+            )
         self.app = app
         self.raise_app_exceptions = raise_app_exceptions
         self.root_path = root_path

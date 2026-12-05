@@ -11,11 +11,15 @@ from .._content import (
     UnattachedStream,
     _DualIteratorByteStream,
 )
+from .._exceptions import LocalProtocolError
 from .._models import Headers, Request, Response, _shield_cancellation, _snapshot_bytes
 from .._multipart import MultipartStream
 from .._types import AsyncByteStream
 from .base import AsyncBaseTransport
-from .default import _aclose_request_stream_on_error
+from .default import (
+    _aclose_request_stream_on_error,
+    _validate_outbound_method_and_headers,
+)
 
 if typing.TYPE_CHECKING:  # pragma: no cover
     import asyncio
@@ -147,6 +151,12 @@ class ASGITransport(AsyncBaseTransport):
             raise RuntimeError(
                 "Attempted to send a sync request with an ASGITransport instance."
             )
+
+        try:
+            _validate_outbound_method_and_headers(request.method, request.headers.raw)
+        except LocalProtocolError:
+            await _aclose_request_stream_on_error(request.stream)
+            raise
 
         # ASGI scope.
         port = (

@@ -10,9 +10,14 @@ import urllib.parse
 from collections.abc import Iterable, Mapping
 
 from .._content import ByteStream
+from .._exceptions import LocalProtocolError
 from .._models import Request, Response, _snapshot_bytes
 from .._types import SyncByteStream
 from .base import BaseTransport
+from .default import (
+    _close_request_stream_on_error,
+    _validate_outbound_method_and_headers,
+)
 
 if typing.TYPE_CHECKING:
     from _typeshed import OptExcInfo  # pragma: no cover
@@ -238,6 +243,12 @@ class WSGITransport(BaseTransport):
             raise RuntimeError(
                 "Attempted to send an async request with a WSGITransport instance."
             )
+
+        try:
+            _validate_outbound_method_and_headers(request.method, request.headers.raw)
+        except LocalProtocolError:
+            _close_request_stream_on_error(request.stream)
+            raise
 
         request.read()
         wsgi_input = io.BytesIO(request.content)

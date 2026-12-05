@@ -416,6 +416,25 @@ _SAFE_NON_FRAMING_HEADER_NAMES = frozenset(
 )
 
 
+def _validate_outbound_method_and_headers(
+    method: str,
+    raw_headers: list[tuple[bytes, bytes]],
+) -> None:
+    if method not in _COMMON_HTTP_METHODS and _HTTP_TOKEN_STR_MATCH(method) is None:
+        raise LocalProtocolError(f"Invalid HTTP method: {method!r}")
+    for name, value in raw_headers:
+        if not name or name.translate(None, _HTTP_TOKEN_BYTES):
+            raise LocalProtocolError(f"Invalid HTTP header name: {name!r}")
+        if value and (
+            value[0] <= 0x20
+            or value[-1] <= 0x20
+            or value.translate(None, _VALID_HEADER_VALUE_BYTES)
+        ):
+            raise LocalProtocolError(
+                f"Invalid HTTP header value for {name!r}: {value!r}"
+            )
+
+
 def _validate_outbound_http_request(
     method: str,
     target: typing.Any,

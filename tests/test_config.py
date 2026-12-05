@@ -182,3 +182,25 @@ def test_proxy_with_auth_from_url():
 def test_invalid_proxy_scheme():
     with pytest.raises(ValueError):
         httpx.Proxy("invalid://example.com")
+
+
+def test_proxy_repr_redacts_sensitive_headers():
+    proxy = httpx.Proxy(
+        "https://example.com",
+        headers={
+            "Proxy-Authorization": "Basic dXNlcjpzZWNyZXQ=",
+            "Authorization": "Bearer top-secret-token",
+            "X-Proxy-Trace": "keep-me",
+        },
+    )
+
+    rendered = repr(proxy)
+    assert "dXNlcjpzZWNyZXQ=" not in rendered
+    assert "top-secret-token" not in rendered
+    assert rendered == (
+        "Proxy('https://example.com', "
+        "headers={'proxy-authorization': '[secure]', "
+        "'authorization': '[secure]', 'x-proxy-trace': 'keep-me'})"
+    )
+    assert proxy.headers["proxy-authorization"] == "Basic dXNlcjpzZWNyZXQ="
+    assert proxy.headers["authorization"] == "Bearer top-secret-token"

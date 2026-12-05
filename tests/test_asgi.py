@@ -1,4 +1,5 @@
 import json
+import typing
 
 import pytest
 
@@ -222,3 +223,77 @@ async def test_asgi_exc_no_raise():
         response = await client.get("http://www.example.org/")
 
         assert response.status_code == 500
+
+
+@pytest.mark.parametrize("bad_app", [None, 123, "app"])
+def test_asgi_init_rejects_non_callable_app(bad_app: typing.Any) -> None:
+    with pytest.raises(TypeError, match="ASGITransport 'app' must be callable"):
+        httpx.ASGITransport(app=bad_app, raise_app_exceptions=False)
+
+
+@pytest.mark.parametrize("bad_flag", ["false", 0, 1, None])
+def test_asgi_init_rejects_non_bool_raise_app_exceptions(
+    bad_flag: typing.Any,
+) -> None:
+    with pytest.raises(
+        TypeError, match="ASGITransport 'raise_app_exceptions' must be bool"
+    ):
+        httpx.ASGITransport(app=hello_world, raise_app_exceptions=bad_flag)
+
+
+@pytest.mark.parametrize("bad_root_path", [None, 123, b"/sub"])
+def test_asgi_init_rejects_non_str_root_path(bad_root_path: typing.Any) -> None:
+    with pytest.raises(TypeError, match="ASGITransport 'root_path' must be str"):
+        httpx.ASGITransport(app=hello_world, root_path=bad_root_path)
+
+
+@pytest.mark.parametrize(
+    "bad_client",
+    [
+        None,
+        "ab",
+        ["127.0.0.1", 80],
+        ("127.0.0.1",),
+        (123, 80),
+        ("127.0.0.1", "80"),
+        ("127.0.0.1", True),
+    ],
+)
+def test_asgi_init_rejects_invalid_client_types(bad_client: typing.Any) -> None:
+    with pytest.raises(TypeError, match="ASGITransport 'client' must be a"):
+        httpx.ASGITransport(app=hello_world, client=bad_client)
+
+
+@pytest.mark.parametrize("bad_port", [-1, 65536])
+def test_asgi_init_rejects_out_of_range_client_port(bad_port: int) -> None:
+    with pytest.raises(ValueError, match="ASGITransport 'client' port must be"):
+        httpx.ASGITransport(app=hello_world, client=("127.0.0.1", bad_port))
+
+
+@pytest.mark.anyio
+async def test_asgi_init_accepts_boundary_ports_and_callable_instance() -> None:
+    class CallableApp:
+        async def __call__(
+            self,
+            scope: typing.MutableMapping[str, typing.Any],
+            receive: typing.Callable[
+                [], typing.Awaitable[typing.MutableMapping[str, typing.Any]]
+            ],
+            send: typing.Callable[
+                [typing.MutableMapping[str, typing.Any]], typing.Awaitable[None]
+            ],
+        ) -> None:
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b"ok"})
+
+    for port in (0, 65535):
+        transport = httpx.ASGITransport(
+            app=CallableApp(),
+            raise_app_exceptions=False,
+            root_path="/api",
+            client=("127.0.0.1", port),
+        )
+        async with httpx.AsyncClient(transport=transport) as client:
+            response = await client.get("http://www.example.org/")
+        assert response.status_code == 200
+        assert response.content == b"ok"

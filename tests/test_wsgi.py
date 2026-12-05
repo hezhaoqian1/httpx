@@ -201,3 +201,51 @@ def test_wsgi_server_protocol():
     assert response.status_code == 200
     assert response.text == "success"
     assert server_protocol == "HTTP/1.1"
+
+
+@pytest.mark.parametrize("bad_app", [None, 123, "app"])
+def test_wsgi_init_rejects_non_callable_app(bad_app: typing.Any) -> None:
+    with pytest.raises(TypeError, match="WSGITransport 'app' must be callable"):
+        httpx.WSGITransport(app=bad_app, raise_app_exceptions=False)
+
+
+@pytest.mark.parametrize("bad_flag", ["false", 0, 1, None])
+def test_wsgi_init_rejects_non_bool_raise_app_exceptions(
+    bad_flag: typing.Any,
+) -> None:
+    with pytest.raises(
+        TypeError, match="WSGITransport 'raise_app_exceptions' must be bool"
+    ):
+        httpx.WSGITransport(app=echo_body, raise_app_exceptions=bad_flag)
+
+
+@pytest.mark.parametrize("bad_str", [None, 123, b"/app"])
+def test_wsgi_init_rejects_non_str_script_name_and_remote_addr(
+    bad_str: typing.Any,
+) -> None:
+    with pytest.raises(TypeError, match="WSGITransport 'script_name' must be str"):
+        httpx.WSGITransport(app=echo_body, script_name=bad_str)
+    with pytest.raises(TypeError, match="WSGITransport 'remote_addr' must be str"):
+        httpx.WSGITransport(app=echo_body, remote_addr=bad_str)
+
+
+def test_wsgi_init_accepts_callable_instance() -> None:
+    class CallableWsgiApp:
+        def __call__(
+            self,
+            environ: WSGIEnvironment,
+            start_response: StartResponse,
+        ) -> list[bytes]:
+            start_response("200 OK", [("Content-Type", "text/plain")])
+            return [b"ok"]
+
+    transport = httpx.WSGITransport(
+        app=CallableWsgiApp(),
+        raise_app_exceptions=False,
+        script_name="/app",
+        remote_addr="::1",
+    )
+    with httpx.Client(transport=transport) as client:
+        response = client.get("http://www.example.org/")
+    assert response.status_code == 200
+    assert response.content == b"ok"

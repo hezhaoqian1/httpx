@@ -23,6 +23,9 @@ __all__ = ["WSGITransport"]
 
 _HEADER_NAME_TOKEN_MATCH = re.compile(rb"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+\Z").match
 _HEADER_VALUE_FORBIDDEN_SEARCH = re.compile(rb"[\r\n\x00]").search
+_WSGI_STATUS_LINE_MATCH = re.compile(
+    r"\A[1-9][0-9]{2}(?: [\t \x21-\x7e\x80-\xff]*)?\Z"
+).match
 
 
 def _skip_leading_empty_chunks(
@@ -42,16 +45,9 @@ def _parse_wsgi_status(status: object) -> int:
         raise RuntimeError(
             "WSGI application passed a non-str 'status' to 'start_response'."
         )
-    parts = status.split()
-    if (
-        not parts
-        or len(parts[0]) != 3
-        or not parts[0].isascii()
-        or not parts[0].isdigit()
-        or parts[0][0] == "0"
-    ):
+    if _WSGI_STATUS_LINE_MATCH(status) is None:
         raise ValueError(f"Invalid WSGI status line: {status!r}")
-    return int(parts[0])
+    return int(status[:3])
 
 
 def _parse_wsgi_response_headers(

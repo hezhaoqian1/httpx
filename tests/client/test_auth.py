@@ -421,6 +421,8 @@ async def test_digest_auth_401_response_without_digest_auth_header() -> None:
         ("SHA-256-SESS", 64, 64),
         ("SHA-512", 64, 128),
         ("SHA-512-SESS", 64, 128),
+        ("SHA-512-256", 64, 64),
+        ("SHA-512-256-SESS", 64, 64),
     ],
 )
 @pytest.mark.anyio
@@ -770,3 +772,86 @@ def test_sync_auth() -> None:
 
     assert response.status_code == 200
     assert response.json() == {"auth": "sync-auth"}
+
+
+@pytest.mark.anyio
+async def test_digest_auth_sha512_256_exact_vector_and_sess_sync_async(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from httpx._auth import _default_digest_algorithms
+
+    # Verify RFC 7616 SHA-512-256 exact response digest in both Sync and Async clients.
+    challenge = (
+        'Digest realm="httpx@example.org", '
+        'nonce="7ypf/xlj9XXwfDPEoM4URrv/xwf94BcCAzFZH4GiTo0v", '
+        'qop="auth", algorithm=SHA-512-256, '
+        'opaque="FQhe/qaU925kfnzjCev0ciny7QMkPqMAFRtzCUYo5tdS"'
+    )
+    fixed_cnonce = b"f2/wE4q74E6zIJEt"
+    seen_headers: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        auth_header = request.headers.get("Authorization")
+        if auth_header is None:
+            return httpx.Response(401, headers={"WWW-Authenticate": challenge})
+        seen_headers.append(auth_header)
+        return httpx.Response(200, json={"auth": auth_header})
+
+    def sha512_256_hex(data: bytes) -> bytes:
+        return hashlib.new("sha512_256", data).hexdigest().encode("ascii")
+
+    ha1 = sha512_256_hex(b"Mufasa:httpx@example.org:Circle of Life")
+    ha2 = sha512_256_hex(b"GET:/dir/index.html")
+    expected_digest = sha512_256_hex(
+        b":".join(
+            (
+                ha1,
+                b"7ypf/xlj9XXwfDPEoM4URrv/xwf94BcCAzFZH4GiTo0v",
+                b"00000001",
+                fixed_cnonce,
+                b"auth",
+                ha2,
+            )
+        )
+    ).decode("ascii")
+
+    sync_auth = httpx.DigestAuth("Mufasa", "Circle of Life")
+    monkeypatch.setattr(sync_auth, "_get_client_nonce", lambda *a: fixed_cnonce)
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        resp_sync = client.get("https://example.org/dir/index.html", auth=sync_auth)
+    assert resp_sync.status_code == 200
+
+    async_auth = httpx.DigestAuth("Mufasa", "Circle of Life")
+    monkeypatch.setattr(async_auth, "_get_client_nonce", lambda *a: fixed_cnonce)
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler)
+    ) as async_client:
+        resp_async = await async_client.get(
+            "https://example.org/dir/index.html", auth=async_auth
+        )
+    assert resp_async.status_code == 200
+
+    assert len(seen_headers) == 2
+    assert seen_headers[0] == seen_headers[1]
+    assert f'response="{expected_digest}"' in seen_headers[0]
+    assert "algorithm=SHA-512-256" in seen_headers[0]
+
+    # Verify SHA-512-256-SESS in Sync as well (Async covered by test_digest_auth).
+    with httpx.Client(
+        transport=httpx.MockTransport(DigestApp(algorithm="SHA-512-256-SESS"))
+    ) as client:
+        resp_sess = client.get(
+            "https://example.org/",
+            auth=httpx.DigestAuth(username="user", password="password123"),
+        )
+    assert resp_sess.status_code == 200
+    assert "algorithm=SHA-512-256-SESS" in resp_sess.json()["auth"]
+
+    # Verify graceful omission when OpenSSL/hashlib lacks sha512_256.
+    monkeypatch.setattr(
+        hashlib, "algorithms_available", frozenset({"md5", "sha1", "sha256", "sha512"})
+    )
+    fallback_algos = _default_digest_algorithms()
+    assert "SHA-512-256" not in fallback_algos
+    assert "SHA-512-256-SESS" not in fallback_algos
+    assert "SHA-256" in fallback_algos

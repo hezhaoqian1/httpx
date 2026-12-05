@@ -445,3 +445,86 @@ async def test_async_invalid_redirect():
             await client.get(
                 "http://example.org/invalid_redirect", follow_redirects=True
             )
+
+
+@pytest.mark.parametrize(
+    ("status_code", "expect_stripped"),
+    [
+        (301, True),
+        (302, True),
+        (303, True),
+        (307, False),
+        (308, False),
+    ],
+)
+def test_redirect_method_switch_strips_body_and_expect_headers(
+    status_code: int, expect_stripped: bool
+) -> None:
+    seen_headers: list[httpx.Headers] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_headers.append(request.headers)
+        if request.url.path == "/upload":
+            return httpx.Response(status_code, headers={"location": "/target"})
+        return httpx.Response(200)
+
+    body_headers = {
+        "Expect": "100-continue",
+        "Content-Range": "bytes 0-3/4",
+        "Content-MD5": "CY9rzUYh03PK3k6DJie09g==",
+        "Content-Digest": "sha-256=:LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=:",
+    }
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        response = client.post(
+            "https://example.org/upload",
+            content=b"test",
+            headers=body_headers,
+            follow_redirects=True,
+        )
+
+    assert response.status_code == 200
+    redirect_headers = seen_headers[1]
+    for name in body_headers:
+        assert (name.lower() in redirect_headers) is (not expect_stripped)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("status_code", "expect_stripped"),
+    [
+        (301, True),
+        (302, True),
+        (303, True),
+        (307, False),
+        (308, False),
+    ],
+)
+async def test_async_redirect_method_switch_strips_body_and_expect_headers(
+    status_code: int, expect_stripped: bool
+) -> None:
+    seen_headers: list[httpx.Headers] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_headers.append(request.headers)
+        if request.url.path == "/upload":
+            return httpx.Response(status_code, headers={"location": "/target"})
+        return httpx.Response(200)
+
+    body_headers = {
+        "Expect": "100-continue",
+        "Content-Range": "bytes 0-3/4",
+        "Content-MD5": "CY9rzUYh03PK3k6DJie09g==",
+        "Content-Digest": "sha-256=:LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=:",
+    }
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        response = await client.post(
+            "https://example.org/upload",
+            content=b"test",
+            headers=body_headers,
+            follow_redirects=True,
+        )
+
+    assert response.status_code == 200
+    redirect_headers = seen_headers[1]
+    for name in body_headers:
+        assert (name.lower() in redirect_headers) is (not expect_stripped)

@@ -121,15 +121,40 @@ def map_httpcore_exceptions() -> typing.Iterator[None]:
 class ResponseStream(SyncByteStream):
     def __init__(self, httpcore_stream: typing.Iterable[bytes]) -> None:
         self._httpcore_stream = httpcore_stream
+        self._iter_gen: typing.Generator[bytes, None, None] | None = None
 
     def __iter__(self) -> typing.Iterator[bytes]:
+        gen = self._iter()
+        self._iter_gen = gen
+        return gen
+
+    def _iter(self) -> typing.Generator[bytes, None, None]:
         with map_httpcore_exceptions():
-            for part in self._httpcore_stream:
-                yield part
+            stream_iter = iter(self._httpcore_stream)
+            try:
+                for part in stream_iter:
+                    yield part
+            finally:
+                self._iter_gen = None
+                if stream_iter is not self._httpcore_stream:
+                    close = getattr(stream_iter, "close", None)
+                    if callable(close) and not getattr(
+                        stream_iter, "gi_running", False
+                    ):
+                        close()
 
     def close(self) -> None:
-        if hasattr(self._httpcore_stream, "close"):
-            self._httpcore_stream.close()
+        iter_gen = self._iter_gen
+        if iter_gen is not None and not getattr(iter_gen, "gi_running", False):
+            self._iter_gen = None
+        else:
+            iter_gen = None
+        try:
+            if iter_gen is not None:
+                iter_gen.close()
+        finally:
+            if hasattr(self._httpcore_stream, "close"):
+                self._httpcore_stream.close()
 
 
 class HTTPTransport(BaseTransport):

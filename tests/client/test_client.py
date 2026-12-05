@@ -460,3 +460,64 @@ def test_client_decode_text_using_explicit_encoding():
         assert response.reason_phrase == "OK"
         assert response.encoding == "ISO-8859-1"
         assert response.text == text
+
+
+def test_response_stream_close_closes_active_inner_generator() -> None:
+    from httpx._transports.default import ResponseStream
+
+    events: list[str] = []
+
+    class IterableWithInnerGenerator:
+        def __iter__(self) -> typing.Iterator[bytes]:
+            try:
+                yield b"chunk1"
+                yield b"chunk2"  # pragma: no cover
+            finally:
+                events.append("inner_gen_closed")
+
+        def close(self) -> None:
+            events.append("outer_closed")
+
+    stream = ResponseStream(IterableWithInnerGenerator())
+    iterator = iter(stream)
+    assert next(iterator) == b"chunk1"
+    stream.close()
+
+    assert events == ["inner_gen_closed", "outer_closed"]
+
+
+def test_response_stream_reentrant_close_and_fallback_iterables() -> None:
+    from httpx._transports.default import ResponseStream
+
+    # True re-entrant close() triggered while ResponseStream._iter() is running.
+    events: list[str] = []
+    stream_holder: list[ResponseStream] = []
+
+    class ReentrantIterable:
+        def __iter__(self) -> typing.Iterator[bytes]:
+            try:
+                yield b"one"
+                stream_holder[0].close()
+                yield b"two"
+            finally:
+                events.append("inner_finished")
+
+        def close(self) -> None:
+            events.append("outer_closed")
+
+    stream = ResponseStream(ReentrantIterable())
+    stream_holder.append(stream)
+    assert list(stream) == [b"one", b"two"]
+    assert events == ["outer_closed", "inner_finished"]
+
+    # Plain list (no .close on iterable or iterator) and self-iterable generator.
+    plain_stream = ResponseStream([b"a", b"b"])
+    assert list(plain_stream) == [b"a", b"b"]
+    plain_stream.close()
+
+    def self_gen() -> typing.Iterator[bytes]:
+        yield b"x"
+
+    gen_stream = ResponseStream(self_gen())
+    assert list(gen_stream) == [b"x"]
+    gen_stream.close()

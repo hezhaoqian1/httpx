@@ -62,7 +62,9 @@ def test_pr52a_encode_query_dict_fast_matches_queryparams() -> None:
     for mapping in cases:
         assert _encode_query_dict_fast(mapping) == str(QueryParams(mapping))
 
-    assert _encode_query_dict_fast({"n": 1}) is None
+    assert _encode_query_dict_fast({"n": 1}) == "n=1"
+    assert _encode_query_dict_fast({"f": 1.5}) is None
+    assert _encode_query_dict_fast({"flag": True}) is None
     assert _encode_query_dict_fast({1: "a"}) is None
     assert _encode_query_dict_fast({"multi": ["a", "b"]}) is None
 

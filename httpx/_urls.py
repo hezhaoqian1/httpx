@@ -715,10 +715,16 @@ def _encode_query_dict_fast(params: dict[typing.Any, typing.Any]) -> str | None:
     append = parts.append
     unreserved = UNRESERVED_CHARACTERS
     for k, v in params.items():
-        if type(k) is not str or type(v) is not str:
+        if type(k) is not str:
+            return None
+        v_type = type(v)
+        if v_type is str:
+            ev = v if not v.rstrip(unreserved) else _quote_query_plus(v)
+        elif v_type is int:
+            ev = str(v)
+        else:
             return None
         ek = k if not k.rstrip(unreserved) else _quote_query_plus(k)
-        ev = v if not v.rstrip(unreserved) else _quote_query_plus(v)
         append(f"{ek}={ev}")
     return "&".join(parts)
 

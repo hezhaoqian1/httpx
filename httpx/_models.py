@@ -81,6 +81,7 @@ _REDIRECT_STATUS_CODES: frozenset[int] = frozenset(
     }
 )
 _ASCII_COMPATIBLE_ENCODINGS = frozenset({"ascii", "utf-8", "iso-8859-1", "latin-1"})
+_SET_COOKIE_HEADER_KEYS = frozenset((b"set-cookie", b"set-cookie2"))
 _FAST_TEXT_ENCODINGS = frozenset(
     {
         "utf-8",
@@ -4047,46 +4048,59 @@ class Cookies(typing.MutableMapping[str, str]):
         Loads any cookies based on the response `Set-Cookie` headers.
         """
         urllib_response: _FastCookieCompatResponse | Cookies._CookieCompatResponse
+        jar = self.jar
+        jar_type = type(jar)
+        headers = response.headers
         if (
-            type(self.jar) in (CookieJar, _StrictCookieJar)
-            and "extract_cookies" not in self.jar.__dict__
-            and "make_cookies" not in self.jar.__dict__
+            (jar_type is _StrictCookieJar or jar_type is CookieJar)
+            and type(headers) is Headers
+            and response._request is not None
+            and (
+                not headers._explicit_encoding
+                or headers._encoding in _ASCII_COMPATIBLE_ENCODINGS
+            )
+            and "multi_items" not in headers.__dict__
+            and "extract_cookies" not in jar.__dict__
+            and "make_cookies" not in jar.__dict__
             and type(self)._CookieCompatResponse is _COOKIES_COMPAT_RESPONSE
             and "_CookieCompatResponse" not in self.__dict__
-            and response._request is not None
-            and type(response.headers) is Headers
-            and "multi_items" not in response.headers.__dict__
-            and (
-                not response.headers._explicit_encoding
-                or response.headers._encoding in _ASCII_COMPATIBLE_ENCODINGS
-            )
         ):
-            raw_set_cookie: list[bytes] = []
-            raw_set_cookie2: list[bytes] = []
-            for _, key, value in response.headers._list:
-                if key == b"set-cookie":
-                    raw_set_cookie.append(value)
-                elif key == b"set-cookie2":
-                    raw_set_cookie2.append(value)
-            if not raw_set_cookie and not raw_set_cookie2:
+            raw_set_cookie: list[bytes] | None = None
+            raw_set_cookie2: list[bytes] | None = None
+            set_cookie_keys = _SET_COOKIE_HEADER_KEYS
+            for _, key, value in headers._list:
+                if key in set_cookie_keys:
+                    if key == b"set-cookie":
+                        if raw_set_cookie is None:
+                            raw_set_cookie = [value]
+                        else:
+                            raw_set_cookie.append(value)
+                    else:
+                        if raw_set_cookie2 is None:
+                            raw_set_cookie2 = [value]
+                        else:
+                            raw_set_cookie2.append(value)
+            if raw_set_cookie is None and raw_set_cookie2 is None:
                 return
             request = response.request
             if not request.url.scheme or not request.url.raw_host:
                 return
+            set_cookies = raw_set_cookie if raw_set_cookie is not None else []
             if (
-                type(self.jar) is _StrictCookieJar
+                type(jar) is _StrictCookieJar
                 and (
-                    not raw_set_cookie2
-                    or not getattr(self.jar.__dict__.get("_policy"), "rfc2965", False)
+                    raw_set_cookie2 is None
+                    or not getattr(jar.__dict__.get("_policy"), "rfc2965", False)
                 )
-                and self._try_extract_strict_cookies(request, self.jar, raw_set_cookie)
+                and self._try_extract_strict_cookies(request, jar, set_cookies)
             ):
                 return
-            encoding = response.headers.encoding
+            encoding = headers.encoding
+            set_cookies2 = raw_set_cookie2 if raw_set_cookie2 is not None else []
             urllib_response = _FastCookieCompatResponse(
                 _CookieHeadersInfo(
-                    [v.decode(encoding) for v in raw_set_cookie],
-                    [v.decode(encoding) for v in raw_set_cookie2],
+                    [v.decode(encoding) for v in set_cookies],
+                    [v.decode(encoding) for v in set_cookies2],
                 )
             )
         else:

@@ -819,10 +819,43 @@ class BaseClient:
             url = fast_url
         else:
             url = self._merge_url(url)
-            params = self._merge_queryparams(params)
-            if params is not None and type(url) is URL:
-                url = url.copy_with(params=params)
-                params = None
+            fast_params_applied = False
+            if (
+                params is not None
+                and type(params) is dict
+                and type(url) is URL
+                and type(self)._merge_queryparams is BaseClient._merge_queryparams
+                and "_merge_queryparams" not in self.__dict__
+                and not self.params
+            ):
+                fast_query = _encode_query_dict_fast(params)
+                if fast_query is not None:
+                    if len(fast_query) > MAX_URL_LENGTH:
+                        raise InvalidURL("URL component 'query' too long")
+                    ref = url._uri_reference
+                    new_url = URL.__new__(URL)
+                    new_url._uri_reference = _check_url_length(
+                        _tuple_new(
+                            ParseResult,
+                            (
+                                ref.scheme,
+                                ref.userinfo,
+                                ref.host,
+                                ref.port,
+                                ref.path,
+                                fast_query or None,
+                                ref.fragment,
+                            ),
+                        )
+                    )
+                    url = new_url
+                    params = None
+                    fast_params_applied = True
+            if not fast_params_applied:
+                params = self._merge_queryparams(params)
+                if params is not None and type(url) is URL:
+                    url = url.copy_with(params=params)
+                    params = None
         own_headers = (
             type(self)._merge_headers is BaseClient._merge_headers
             and "_merge_headers" not in self.__dict__

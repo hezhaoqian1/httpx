@@ -638,7 +638,15 @@ class NetRCAuth(Auth):
     Use a 'netrc' file to lookup basic auth credentials based on the url host.
     """
 
-    def __init__(self, file: str | None = None) -> None:
+    def __init__(self, file: str | os.PathLike[str] | None = None) -> None:
+        if file is not None and type(file) is not str:
+            if isinstance(file, os.PathLike):
+                file = os.fspath(file)
+            if not isinstance(file, str):
+                raise TypeError(
+                    "Invalid type for 'file'. Expected str, os.PathLike[str], or None,"
+                    f" got {type(file).__name__}."
+                )
         # Lazily import 'netrc'.
         # There's no need for us to load this module unless 'NetRCAuth' is being used.
         import netrc

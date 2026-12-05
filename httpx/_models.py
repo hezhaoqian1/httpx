@@ -133,29 +133,53 @@ def _shield_cancellation(
     return scope
 
 
-@contextlib.contextmanager
-def _closing_iter(
-    iterator: typing.Iterator[_T],
-) -> typing.Iterator[typing.Iterator[_T]]:
-    try:
-        yield iterator
-    finally:
-        close = getattr(iterator, "close", None)
-        if close is not None:
-            close()
+class _closing_iter(typing.Generic[_T]):
+    __slots__ = ("_iterator",)
+
+    def __init__(self, iterator: typing.Iterator[_T]) -> None:
+        self._iterator = iterator
+
+    def __enter__(self) -> typing.Iterator[_T]:
+        return self._iterator
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: typing.Any,
+    ) -> None:
+        iterator = self._iterator
+        if getattr(iterator, "gi_frame", True) is not None and not getattr(
+            iterator, "gi_running", False
+        ):
+            close = getattr(iterator, "close", None)
+            if close is not None:
+                close()
 
 
-@contextlib.asynccontextmanager
-async def _aclosing_iter(
-    iterator: typing.AsyncIterator[_T],
-) -> typing.AsyncIterator[typing.AsyncIterator[_T]]:
-    try:
-        yield iterator
-    finally:
-        aclose = getattr(iterator, "aclose", None)
-        if aclose is not None:
-            with _shield_cancellation():
-                await aclose()
+class _aclosing_iter(typing.Generic[_T]):
+    __slots__ = ("_iterator",)
+
+    def __init__(self, iterator: typing.AsyncIterator[_T]) -> None:
+        self._iterator = iterator
+
+    async def __aenter__(self) -> typing.AsyncIterator[_T]:
+        return self._iterator
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: typing.Any,
+    ) -> None:
+        iterator = self._iterator
+        if getattr(iterator, "ag_frame", True) is not None and not getattr(
+            iterator, "ag_running", False
+        ):
+            aclose = getattr(iterator, "aclose", None)
+            if aclose is not None:
+                with _shield_cancellation():
+                    await aclose()
 
 
 def _close_stream_iter(

@@ -1038,3 +1038,136 @@ def test_response_decode_text_using_explicit_encoding():
     assert response.reason_phrase == "OK"
     assert response.encoding == "cp1252"
     assert response.text == text
+
+
+def test_response_closes_sync_stream_on_decoder_setup_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class TrackingSyncStream(httpx.SyncByteStream):
+        def __init__(self) -> None:
+            self.closed = False
+
+        def __iter__(self) -> typing.Iterator[bytes]:
+            yield b"hello"  # pragma: no cover
+
+        def close(self) -> None:
+            self.closed = True
+
+    class TrackingAsyncStream(httpx.AsyncByteStream):
+        async def __aiter__(self) -> typing.AsyncIterator[bytes]:
+            yield b"hello"  # pragma: no cover
+
+        async def aclose(self) -> None:
+            pass  # pragma: no cover
+
+    def failing_decoder() -> typing.NoReturn:
+        raise httpx.DecodingError("boom decoder")
+
+    # read() and iter_bytes() close sync stream when _get_content_decoder() fails.
+    s1 = TrackingSyncStream()
+    r1 = httpx.Response(200, stream=s1)
+    monkeypatch.setattr(r1, "_get_content_decoder", failing_decoder)
+    with pytest.raises(httpx.DecodingError, match="boom decoder"):
+        r1.read()
+    assert s1.closed
+    assert r1.is_closed
+
+    s2 = TrackingSyncStream()
+    r2 = httpx.Response(200, stream=s2)
+    monkeypatch.setattr(r2, "_get_content_decoder", failing_decoder)
+    with pytest.raises(httpx.DecodingError, match="boom decoder"):
+        list(r2.iter_bytes())
+    assert s2.closed
+    assert r2.is_closed
+
+    # Mismatched stream polarity preserves original decoder error without masking it.
+    r_mismatch = httpx.Response(200, stream=TrackingAsyncStream())
+    monkeypatch.setattr(r_mismatch, "_get_content_decoder", failing_decoder)
+    with pytest.raises(httpx.DecodingError, match="boom decoder"):
+        list(r_mismatch.iter_bytes())
+
+    # iter_text() closes sync stream when TextDecoder setup fails.
+    s3 = TrackingSyncStream()
+    r3 = httpx.Response(200, stream=s3, default_encoding="no-such-codec-xyz")
+    with pytest.raises(LookupError):
+        list(r3.iter_text())
+    assert s3.closed
+    assert r3.is_closed
+
+    # Already-buffered response and mismatched stream preserve LookupError.
+    r_buf = httpx.Response(200, content=b"hello", default_encoding="no-such-codec-xyz")
+    with pytest.raises(LookupError):
+        list(r_buf.iter_text())
+
+    r_text_mismatch = httpx.Response(
+        200, stream=TrackingAsyncStream(), default_encoding="no-such-codec-xyz"
+    )
+    with pytest.raises(LookupError):
+        list(r_text_mismatch.iter_text())
+
+
+@pytest.mark.anyio
+async def test_response_closes_async_stream_on_decoder_setup_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class TrackingAsyncStream(httpx.AsyncByteStream):
+        def __init__(self) -> None:
+            self.closed = False
+
+        async def __aiter__(self) -> typing.AsyncIterator[bytes]:
+            yield b"hello"  # pragma: no cover
+
+        async def aclose(self) -> None:
+            self.closed = True
+
+    class TrackingSyncStream(httpx.SyncByteStream):
+        def __iter__(self) -> typing.Iterator[bytes]:
+            yield b"hello"  # pragma: no cover
+
+        def close(self) -> None:
+            pass  # pragma: no cover
+
+    def failing_decoder() -> typing.NoReturn:
+        raise httpx.DecodingError("boom decoder")
+
+    # aread() and aiter_bytes() close async stream when _get_content_decoder() fails.
+    s1 = TrackingAsyncStream()
+    r1 = httpx.Response(200, stream=s1)
+    monkeypatch.setattr(r1, "_get_content_decoder", failing_decoder)
+    with pytest.raises(httpx.DecodingError, match="boom decoder"):
+        await r1.aread()
+    assert s1.closed
+    assert r1.is_closed
+
+    s2 = TrackingAsyncStream()
+    r2 = httpx.Response(200, stream=s2)
+    monkeypatch.setattr(r2, "_get_content_decoder", failing_decoder)
+    with pytest.raises(httpx.DecodingError, match="boom decoder"):
+        [chunk async for chunk in r2.aiter_bytes()]
+    assert s2.closed
+    assert r2.is_closed
+
+    # Mismatched stream polarity preserves original decoder error without masking it.
+    r_mismatch = httpx.Response(200, stream=TrackingSyncStream())
+    monkeypatch.setattr(r_mismatch, "_get_content_decoder", failing_decoder)
+    with pytest.raises(httpx.DecodingError, match="boom decoder"):
+        [chunk async for chunk in r_mismatch.aiter_bytes()]
+
+    # aiter_text() closes async stream when TextDecoder setup fails.
+    s3 = TrackingAsyncStream()
+    r3 = httpx.Response(200, stream=s3, default_encoding="no-such-codec-xyz")
+    with pytest.raises(LookupError):
+        [chunk async for chunk in r3.aiter_text()]
+    assert s3.closed
+    assert r3.is_closed
+
+    # Already-buffered response and mismatched stream preserve LookupError.
+    r_buf = httpx.Response(200, content=b"hello", default_encoding="no-such-codec-xyz")
+    with pytest.raises(LookupError):
+        [chunk async for chunk in r_buf.aiter_text()]
+
+    r_text_mismatch = httpx.Response(
+        200, stream=TrackingSyncStream(), default_encoding="no-such-codec-xyz"
+    )
+    with pytest.raises(LookupError):
+        [chunk async for chunk in r_text_mismatch.aiter_text()]

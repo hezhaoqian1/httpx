@@ -891,7 +891,12 @@ class Response:
             for i in range(0, len(self._content), max(chunk_size, 1)):
                 yield self._content[i : i + chunk_size]
         else:
-            decoder = self._get_content_decoder()
+            try:
+                decoder = self._get_content_decoder()
+            except BaseException:
+                if isinstance(self.stream, SyncByteStream):
+                    self.close()
+                raise
             chunker = ByteChunker(chunk_size=chunk_size)
             with request_context(request=self._request):
                 for raw_bytes in self.iter_raw():
@@ -910,7 +915,14 @@ class Response:
         that handles both gzip, deflate, etc but also detects the content's
         string encoding.
         """
-        decoder = TextDecoder(encoding=self.encoding or "utf-8")
+        try:
+            decoder = TextDecoder(encoding=self.encoding or "utf-8")
+        except BaseException:
+            if not hasattr(self, "_content") and isinstance(
+                self.stream, SyncByteStream
+            ):
+                self.close()
+            raise
         chunker = TextChunker(chunk_size=chunk_size)
         with request_context(request=self._request):
             for byte_content in self.iter_bytes():
@@ -991,7 +1003,12 @@ class Response:
             for i in range(0, len(self._content), max(chunk_size, 1)):
                 yield self._content[i : i + chunk_size]
         else:
-            decoder = self._get_content_decoder()
+            try:
+                decoder = self._get_content_decoder()
+            except BaseException:
+                if isinstance(self.stream, AsyncByteStream):
+                    await self.aclose()
+                raise
             chunker = ByteChunker(chunk_size=chunk_size)
             with request_context(request=self._request):
                 async for raw_bytes in self.aiter_raw():
@@ -1012,7 +1029,14 @@ class Response:
         that handles both gzip, deflate, etc but also detects the content's
         string encoding.
         """
-        decoder = TextDecoder(encoding=self.encoding or "utf-8")
+        try:
+            decoder = TextDecoder(encoding=self.encoding or "utf-8")
+        except BaseException:
+            if not hasattr(self, "_content") and isinstance(
+                self.stream, AsyncByteStream
+            ):
+                await self.aclose()
+            raise
         chunker = TextChunker(chunk_size=chunk_size)
         with request_context(request=self._request):
             async for byte_content in self.aiter_bytes():

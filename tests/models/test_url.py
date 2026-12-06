@@ -816,6 +816,27 @@ def test_url_invalid_ipv4():
     assert str(exc.value) == "Invalid IPv4 address: '999.999.999.999'"
 
 
+@pytest.mark.parametrize(
+    "raw_host, expected_encoded",
+    [
+        ("0177\u30020\u30020\u30021", "0177.0.0.1"),
+        ("0177\uff0e0\uff0e0\uff0e1", "0177.0.0.1"),
+        ("0177\uff610\uff610\uff611", "0177.0.0.1"),
+        ("256\u30020\u30020\u30021", "256.0.0.1"),
+        ("999\uff0e999\uff0e999\uff0e999", "999.999.999.999"),
+    ],
+)
+def test_url_invalid_idna_unicode_dot_ipv4(raw_host, expected_encoded):
+    with pytest.raises(httpx.InvalidURL) as exc:
+        httpx.URL(f"https://{raw_host}/")
+    assert str(exc.value) == f"Invalid IPv4 address: {expected_encoded!r}"
+
+
+def test_url_valid_idna_unicode_dot_ipv4():
+    url = httpx.URL("https://127\u30020\u30020\u30021/")
+    assert url.host == "127.0.0.1"
+
+
 # Tests for IPv6 hostname support.
 
 

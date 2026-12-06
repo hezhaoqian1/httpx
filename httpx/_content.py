@@ -51,6 +51,14 @@ class ByteStream(AsyncByteStream, SyncByteStream):
         yield self._stream
 
 
+def _is_sync_iterator(obj: object) -> bool:
+    return isinstance(obj, collections.abc.Iterator)
+
+
+def _is_async_iterator(obj: object) -> bool:
+    return isinstance(obj, collections.abc.AsyncIterator)
+
+
 class IteratorByteStream(SyncByteStream):
     CHUNK_SIZE = 65_536
 
@@ -131,11 +139,19 @@ class IteratorByteStream(SyncByteStream):
             if iter_gen is not None:
                 iter_gen.close()
         finally:
-            if inspect.isgenerator(self._stream) and not self._stream.gi_running:
-                self._stream.close()
-            elif isinstance(self._stream, SyncByteStream) and not self._closed:
-                self._closed = True
-                self._stream.close()
+            raw_stream: object = self._stream
+            if inspect.isgenerator(raw_stream):
+                if not raw_stream.gi_running:
+                    raw_stream.close()
+            elif not self._closed:
+                if isinstance(raw_stream, SyncByteStream):
+                    self._closed = True
+                    raw_stream.close()
+                elif self._read is None and _is_sync_iterator(raw_stream):
+                    inner_close = getattr(raw_stream, "close", None)
+                    if callable(inner_close):
+                        self._closed = True
+                        inner_close()
 
 
 class AsyncIteratorByteStream(AsyncByteStream):
@@ -204,13 +220,22 @@ class AsyncIteratorByteStream(AsyncByteStream):
                 with _shield_cancellation():
                     await aiter_gen.aclose()
         finally:
-            if inspect.isasyncgen(self._stream) and not self._stream.ag_running:
-                with _shield_cancellation():
-                    await self._stream.aclose()
-            elif isinstance(self._stream, AsyncByteStream) and not self._closed:
-                self._closed = True
-                with _shield_cancellation():
-                    await self._stream.aclose()
+            raw_stream: object = self._stream
+            if inspect.isasyncgen(raw_stream):
+                if not raw_stream.ag_running:
+                    with _shield_cancellation():
+                        await raw_stream.aclose()
+            elif not self._closed:
+                if isinstance(raw_stream, AsyncByteStream):
+                    self._closed = True
+                    with _shield_cancellation():
+                        await raw_stream.aclose()
+                elif self._aread is None and _is_async_iterator(raw_stream):
+                    inner_aclose = getattr(raw_stream, "aclose", None)
+                    if callable(inner_aclose):
+                        self._closed = True
+                        with _shield_cancellation():
+                            await inner_aclose()
 
 
 class _DualIteratorByteStream(SyncByteStream, AsyncByteStream):

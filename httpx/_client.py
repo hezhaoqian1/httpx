@@ -8,7 +8,7 @@ import re
 import time
 import typing
 import warnings
-from collections.abc import Iterable, Mapping
+from collections.abc import AsyncIterator, Iterable, Iterator, Mapping
 from contextlib import asynccontextmanager, contextmanager
 from http.cookiejar import CookieJar
 from types import TracebackType
@@ -35,6 +35,9 @@ from ._content import (
     AsyncIteratorByteStream,
     ByteStream,
     IteratorByteStream,
+    _DualIteratorByteStream,
+    _is_async_iterator,
+    _is_sync_iterator,
     encode_request,
 )
 from ._decoders import SUPPORTED_DECODERS
@@ -319,6 +322,17 @@ def _close_sync_content_on_error(content: object, data: object = None) -> None:
                 target.close()
             except Exception:
                 pass
+        elif (
+            isinstance(target, Iterator)
+            and not inspect.isgenerator(target)
+            and not callable(getattr(target, "read", None))
+        ):
+            inner_close = getattr(target, "close", None)
+            if callable(inner_close):
+                try:
+                    inner_close()
+                except Exception:
+                    pass
 
 
 async def _aclose_async_content_on_error(content: object, data: object = None) -> None:
@@ -342,6 +356,15 @@ async def _aclose_async_content_on_error(content: object, data: object = None) -
                     await target.aclose()
                 except Exception:
                     pass
+        elif isinstance(target, AsyncIterator) and not inspect.isasyncgen(target):
+            if not callable(getattr(target, "aread", None)):
+                inner_aclose = getattr(target, "aclose", None)
+                if callable(inner_aclose):
+                    with _shield_cancellation():
+                        try:
+                            await inner_aclose()
+                        except Exception:
+                            pass
         elif (
             inspect.isgenerator(target)
             and inspect.getgeneratorstate(target) == inspect.GEN_SUSPENDED
@@ -350,6 +373,17 @@ async def _aclose_async_content_on_error(content: object, data: object = None) -
                 target.close()
             except Exception:
                 pass
+        elif (
+            isinstance(target, Iterator)
+            and not inspect.isgenerator(target)
+            and not callable(getattr(target, "read", None))
+        ):
+            inner_close = getattr(target, "close", None)
+            if callable(inner_close):
+                try:
+                    inner_close()
+                except Exception:
+                    pass
 
 
 def _validate_auth_yielded_request(value: object) -> Request:
@@ -481,11 +515,13 @@ class BoundSyncStream(SyncByteStream):
 
     def close(self) -> None:
         response = self._response
-        if response is not None:
-            self._response = None
-            elapsed = time.perf_counter() - self._start
-            response.elapsed = datetime.timedelta(seconds=elapsed)
-        self._stream.close()
+        try:
+            if response is not None:
+                self._response = None
+                elapsed = time.perf_counter() - self._start
+                response.elapsed = datetime.timedelta(seconds=elapsed)
+        finally:
+            self._stream.close()
 
 
 class BoundAsyncStream(AsyncByteStream):
@@ -506,28 +542,33 @@ class BoundAsyncStream(AsyncByteStream):
 
     async def _aclose_unshielded(self) -> None:
         response = self._response
-        if response is not None:
-            self._response = None
-            elapsed = time.perf_counter() - self._start
-            response.elapsed = datetime.timedelta(seconds=elapsed)
-        stream = self._stream
-        if (
-            type(stream) is AsyncResponseStream
-            and "aclose" not in stream.__dict__
-            and "_aclose_unshielded" not in stream.__dict__
-            and AsyncResponseStream.aclose is AsyncResponseStream._httpx_builtin_aclose
-        ):
-            await stream._aclose_unshielded()
-        else:
-            await stream.aclose()
+        try:
+            if response is not None:
+                self._response = None
+                elapsed = time.perf_counter() - self._start
+                response.elapsed = datetime.timedelta(seconds=elapsed)
+        finally:
+            stream = self._stream
+            if (
+                type(stream) is AsyncResponseStream
+                and "aclose" not in stream.__dict__
+                and "_aclose_unshielded" not in stream.__dict__
+                and AsyncResponseStream.aclose
+                is AsyncResponseStream._httpx_builtin_aclose
+            ):
+                await stream._aclose_unshielded()
+            else:
+                await stream.aclose()
 
     async def aclose(self) -> None:
         response = self._response
-        if response is not None:
-            self._response = None
-            elapsed = time.perf_counter() - self._start
-            response.elapsed = datetime.timedelta(seconds=elapsed)
-        await self._stream.aclose()
+        try:
+            if response is not None:
+                self._response = None
+                elapsed = time.perf_counter() - self._start
+                response.elapsed = datetime.timedelta(seconds=elapsed)
+        finally:
+            await self._stream.aclose()
 
     _httpx_builtin_aclose = aclose
 
@@ -2153,7 +2194,7 @@ class Client(BaseClient):
                 if getattr(transport.handle_request, "__func__", None) not in (
                     HTTPTransport.handle_request,
                     WSGITransport.handle_request,
-                ):
+                ) and not _was_closed_by_request_read(request, request.stream):
                     _close_request_stream_on_error(request.stream)
             raise
 
@@ -2185,13 +2226,24 @@ class Client(BaseClient):
                 response.stream, response=response, start=start
             )
         try:
-            if (
-                type(request.stream) is not ByteStream
-                and isinstance(request.stream, IteratorByteStream)
-                and request.stream._is_stream_consumed
-                and request.stream._is_generator
-            ):
-                request.stream.close()
+            if type(request.stream) is not ByteStream:
+                sync_inner: object = (
+                    request.stream._sync_stream
+                    if isinstance(request.stream, _DualIteratorByteStream)
+                    else request.stream
+                )
+                if (
+                    isinstance(sync_inner, IteratorByteStream)
+                    and sync_inner._is_stream_consumed
+                    and (
+                        sync_inner._is_generator
+                        or (
+                            sync_inner._read is None
+                            and _is_sync_iterator(sync_inner._stream)
+                        )
+                    )
+                ):
+                    request.stream.close()
             self.cookies.extract_cookies(response)
             response.default_encoding = self._default_encoding
 
@@ -3207,7 +3259,7 @@ class AsyncClient(BaseClient):
                 if getattr(transport.handle_async_request, "__func__", None) not in (
                     AsyncHTTPTransport.handle_async_request,
                     ASGITransport.handle_async_request,
-                ):
+                ) and not _was_closed_by_request_read(request, request.stream):
                     await _aclose_request_stream_on_error(request.stream)
             raise
 
@@ -3245,14 +3297,25 @@ class AsyncClient(BaseClient):
                 response.stream, response=response, start=start
             )
         try:
-            if (
-                type(request.stream) is not ByteStream
-                and isinstance(request.stream, AsyncIteratorByteStream)
-                and request.stream._is_stream_consumed
-                and request.stream._is_generator
-            ):
-                with _shield_cancellation():
-                    await request.stream.aclose()
+            if type(request.stream) is not ByteStream:
+                async_inner: object = (
+                    request.stream._async_stream
+                    if isinstance(request.stream, _DualIteratorByteStream)
+                    else request.stream
+                )
+                if (
+                    isinstance(async_inner, AsyncIteratorByteStream)
+                    and async_inner._is_stream_consumed
+                    and (
+                        async_inner._is_generator
+                        or (
+                            async_inner._aread is None
+                            and _is_async_iterator(async_inner._stream)
+                        )
+                    )
+                ):
+                    with _shield_cancellation():
+                        await request.stream.aclose()
             self.cookies.extract_cookies(response)
             response.default_encoding = self._default_encoding
 

@@ -9,7 +9,7 @@ import typing
 import urllib.parse
 from collections.abc import Iterable, Mapping
 
-from .._content import ByteStream, IteratorByteStream, _DualIteratorByteStream
+from .._content import ByteStream
 from .._exceptions import LocalProtocolError
 from .._models import Request, Response, _snapshot_bytes
 from .._types import SyncByteStream
@@ -31,24 +31,6 @@ _HEADER_VALUE_FORBIDDEN_SEARCH = re.compile(rb"[\r\n\x00]").search
 _WSGI_STATUS_LINE_MATCH = re.compile(
     r"\A[1-9][0-9]{2}(?: [\t \x21-\x7e\x80-\xff]*)?\Z"
 ).match
-
-
-def _get_wsgi_inner_close(
-    stream: SyncByteStream,
-) -> typing.Callable[[], typing.Any] | None:
-    sync_stream: SyncByteStream = (
-        stream._sync_stream if isinstance(stream, _DualIteratorByteStream) else stream
-    )
-    if (
-        isinstance(sync_stream, IteratorByteStream)
-        and not sync_stream._is_generator
-        and sync_stream._read is None
-        and isinstance(sync_stream._stream, collections.abc.Iterator)
-    ):
-        inner_close = getattr(sync_stream._stream, "close", None)
-        if callable(inner_close):
-            return typing.cast(typing.Callable[[], typing.Any], inner_close)
-    return None
 
 
 def _skip_leading_empty_chunks(
@@ -265,33 +247,15 @@ class WSGITransport(BaseTransport):
         try:
             _validate_outbound_method_and_headers(request.method, request.headers.raw)
         except LocalProtocolError:
-            inner_close = _get_wsgi_inner_close(request.stream)
             try:
                 _close_request_stream_on_error(request.stream)
+            except Exception:
+                pass
             finally:
-                if inner_close is not None:
-                    try:
-                        inner_close()
-                    except Exception:
-                        pass
+                request._mark_stream_closed(request.stream)
             raise
 
-        inner_close = _get_wsgi_inner_close(request.stream)
-        read_failed = False
-        try:
-            request.read()
-        except BaseException:
-            read_failed = True
-            raise
-        finally:
-            if inner_close is not None:
-                if read_failed:
-                    try:
-                        inner_close()
-                    except Exception:
-                        pass
-                else:
-                    inner_close()
+        request.read()
         wsgi_input = io.BytesIO(request.content)
 
         port = (

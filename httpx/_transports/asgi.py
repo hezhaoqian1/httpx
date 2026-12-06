@@ -10,6 +10,7 @@ from .._content import (
     ByteStream,
     UnattachedStream,
     _DualIteratorByteStream,
+    _is_async_iterator,
 )
 from .._exceptions import LocalProtocolError
 from .._models import Headers, Request, Response, _shield_cancellation, _snapshot_bytes
@@ -42,26 +43,6 @@ __all__ = ["ASGITransport"]
 
 _HEADER_NAME_TOKEN_MATCH = re.compile(rb"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+\Z").match
 _HEADER_VALUE_FORBIDDEN_SEARCH = re.compile(rb"[\r\n\x00]").search
-
-
-def _get_asgi_inner_aclose(
-    stream: AsyncByteStream,
-) -> typing.Callable[[], typing.Awaitable[typing.Any]] | None:
-    async_stream: AsyncByteStream = (
-        stream._async_stream if isinstance(stream, _DualIteratorByteStream) else stream
-    )
-    if (
-        isinstance(async_stream, AsyncIteratorByteStream)
-        and not async_stream._is_generator
-        and async_stream._aread is None
-        and isinstance(async_stream._stream, collections.abc.AsyncIterator)
-    ):
-        inner_aclose = getattr(async_stream._stream, "aclose", None)
-        if callable(inner_aclose):
-            return typing.cast(
-                typing.Callable[[], typing.Awaitable[typing.Any]], inner_aclose
-            )
-    return None
 
 
 def is_running_trio() -> bool:
@@ -175,17 +156,13 @@ class ASGITransport(AsyncBaseTransport):
         try:
             _validate_outbound_method_and_headers(request.method, request.headers.raw)
         except LocalProtocolError:
-            inner_aclose = _get_asgi_inner_aclose(request.stream)
             try:
                 with _shield_cancellation():
                     await _aclose_request_stream_on_error(request.stream)
+            except Exception:
+                pass
             finally:
-                if inner_aclose is not None:
-                    with _shield_cancellation():
-                        try:
-                            await inner_aclose()
-                        except Exception:
-                            pass
+                request._mark_stream_closed(request.stream)
             raise
 
         # ASGI scope.
@@ -419,19 +396,26 @@ class ASGITransport(AsyncBaseTransport):
                 or (is_discarded_redirect_body and is_custom_stream)
                 or (
                     isinstance(request.stream, AsyncIteratorByteStream)
-                    and request.stream._is_generator
                     and request.stream._is_stream_consumed
+                    and (
+                        request.stream._is_generator
+                        or (
+                            request.stream._aread is None
+                            and _is_async_iterator(request.stream._stream)
+                        )
+                    )
+                )
+                or (
+                    isinstance(request.stream, _DualIteratorByteStream)
+                    and request.stream._async_stream._is_stream_consumed
+                    and request.stream._async_stream._aread is None
+                    and _is_async_iterator(request.stream._async_stream._stream)
                 )
             ):
                 close_calls.append(request.stream.aclose)
                 closed_custom_stream = chunks is request.stream or (
                     is_discarded_redirect_body and is_custom_stream
                 )
-
-            if not preserve_unconsumed:
-                inner_aclose = _get_asgi_inner_aclose(request.stream)
-                if inner_aclose is not None:
-                    close_calls.append(inner_aclose)
 
             first_exc: BaseException | None = None
             for close_call in close_calls:

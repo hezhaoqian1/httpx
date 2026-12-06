@@ -32,7 +32,14 @@ import math
 import re
 import sys
 import typing
-from collections.abc import AsyncIterable, Iterable, Mapping, Sized
+from collections.abc import (
+    AsyncIterable,
+    AsyncIterator,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sized,
+)
 from types import TracebackType
 
 if typing.TYPE_CHECKING:
@@ -231,9 +238,17 @@ def map_httpcore_exceptions() -> _MapHttpcoreExceptions:
 
 def _close_request_stream_on_error(stream: SyncByteStream) -> None:
     if isinstance(stream, IteratorByteStream):
-        if stream._is_stream_consumed or (
-            inspect.isgenerator(stream._stream)
-            and inspect.getgeneratorstate(stream._stream) == inspect.GEN_SUSPENDED
+        if (
+            stream._is_stream_consumed
+            or (
+                inspect.isgenerator(stream._stream)
+                and inspect.getgeneratorstate(stream._stream) == inspect.GEN_SUSPENDED
+            )
+            or (
+                not stream._is_generator
+                and stream._read is None
+                and isinstance(stream._stream, Iterator)
+            )
         ):
             stream.close()
     elif type(stream) not in (ByteStream, UnattachedStream):
@@ -242,9 +257,17 @@ def _close_request_stream_on_error(stream: SyncByteStream) -> None:
 
 async def _aclose_request_stream_on_error(stream: AsyncByteStream) -> None:
     if isinstance(stream, AsyncIteratorByteStream):
-        if stream._is_stream_consumed or (
-            inspect.isasyncgen(stream._stream)
-            and inspect.getasyncgenstate(stream._stream) == inspect.AGEN_SUSPENDED
+        if (
+            stream._is_stream_consumed
+            or (
+                inspect.isasyncgen(stream._stream)
+                and inspect.getasyncgenstate(stream._stream) == inspect.AGEN_SUSPENDED
+            )
+            or (
+                not stream._is_generator
+                and stream._aread is None
+                and isinstance(stream._stream, AsyncIterator)
+            )
         ):
             with _shield_cancellation():
                 await stream.aclose()
@@ -1220,7 +1243,10 @@ class HTTPTransport(BaseTransport):
                 if tracked_stream is not None:
                     tracked_stream.close_active_iters()
             finally:
-                _close_request_stream_on_error(request.stream)
+                try:
+                    _close_request_stream_on_error(request.stream)
+                finally:
+                    request._mark_stream_closed(request.stream)
             if isinstance(exc, PoolTimeout):
                 cause = exc.__cause__
                 if cause is not None and not str(cause):
@@ -1276,7 +1302,10 @@ class HTTPTransport(BaseTransport):
             try:
                 _close_httpcore_response_on_error(resp)
             finally:
-                _close_request_stream_on_error(request.stream)
+                try:
+                    _close_request_stream_on_error(request.stream)
+                finally:
+                    request._mark_stream_closed(request.stream)
             raise
 
     def close(self) -> None:
@@ -1310,13 +1339,18 @@ class AsyncResponseStream(AsyncByteStream):
             self._aiter_gen = None
         else:
             aiter_gen = None
-        try:
-            if aiter_gen is not None:
-                await aiter_gen.aclose()
-        finally:
-            if hasattr(self._httpcore_stream, "aclose"):
-                with _MAP_HTTPCORE_EXCEPTIONS:
-                    await self._httpcore_stream.aclose()
+        if aiter_gen is not None:
+            try:
+                with _shield_cancellation():
+                    await aiter_gen.aclose()
+            finally:
+                if hasattr(self._httpcore_stream, "aclose"):
+                    with _MAP_HTTPCORE_EXCEPTIONS:
+                        with _shield_cancellation():
+                            await self._httpcore_stream.aclose()
+        elif hasattr(self._httpcore_stream, "aclose"):
+            with _MAP_HTTPCORE_EXCEPTIONS:
+                await self._httpcore_stream.aclose()
 
     async def aclose(self) -> None:
         aiter_gen = self._aiter_gen
@@ -1561,7 +1595,10 @@ class AsyncHTTPTransport(AsyncBaseTransport):
                 if tracked_stream is not None:
                     await tracked_stream.aclose_active_iters()
             finally:
-                await _aclose_request_stream_on_error(request.stream)
+                try:
+                    await _aclose_request_stream_on_error(request.stream)
+                finally:
+                    request._mark_stream_closed(request.stream)
             if isinstance(exc, PoolTimeout):
                 cause = exc.__cause__
                 if cause is not None and not str(cause):
@@ -1628,7 +1665,10 @@ class AsyncHTTPTransport(AsyncBaseTransport):
             try:
                 await _aclose_httpcore_response_on_error(resp)
             finally:
-                await _aclose_request_stream_on_error(request.stream)
+                try:
+                    await _aclose_request_stream_on_error(request.stream)
+                finally:
+                    request._mark_stream_closed(request.stream)
             raise
 
     async def aclose(self) -> None:

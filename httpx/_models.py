@@ -18,7 +18,17 @@ from http.cookiejar import Cookie, CookieJar, CookiePolicy, DefaultCookiePolicy
 
 import idna
 
-from ._content import ByteStream, UnattachedStream, encode_request, encode_response
+from ._content import (
+    AsyncIteratorByteStream,
+    ByteStream,
+    IteratorByteStream,
+    UnattachedStream,
+    _DualIteratorByteStream,
+    _is_async_iterator,
+    _is_sync_iterator,
+    encode_request,
+    encode_response,
+)
 from ._decoders import (
     _DEFAULT_DECODE_CHUNK_SIZE,
     _DISALLOWED_TEXT_ENCODINGS,
@@ -1613,6 +1623,14 @@ class Request:
             raise RequestNotRead()
         return self._content
 
+    def _mark_stream_closed(self, stream: object) -> None:
+        if type(stream) not in (ByteStream, UnattachedStream):
+            closed = getattr(self, "_read_closed_streams", None)
+            if closed is None:
+                self._read_closed_streams: list[object] = [stream]
+            elif not any(s is stream for s in closed):
+                closed.append(stream)
+
     def read(self) -> bytes:
         """
         Read and return the request content.
@@ -1621,6 +1639,7 @@ class Request:
             if not isinstance(self.stream, SyncByteStream):
                 raise RuntimeError("Attempted to call a sync read on an async stream.")
             stream = self.stream
+            read_failed = False
             try:
                 stream_iter = iter(stream)
                 try:
@@ -1630,16 +1649,32 @@ class Request:
                     )
                 finally:
                     _close_stream_iter(stream, stream_iter)
+            except BaseException:
+                read_failed = True
+                raise
             finally:
                 if type(stream) is not ByteStream:
                     try:
-                        stream.close()
-                    finally:
-                        closed = getattr(self, "_read_closed_streams", None)
-                        if closed is None:
-                            self._read_closed_streams: list[object] = [stream]
+                        sync_inner: object = (
+                            stream._sync_stream
+                            if isinstance(stream, _DualIteratorByteStream)
+                            else stream
+                        )
+                        if (
+                            read_failed
+                            and isinstance(sync_inner, IteratorByteStream)
+                            and not sync_inner._is_generator
+                            and sync_inner._read is None
+                            and _is_sync_iterator(sync_inner._stream)
+                        ):
+                            try:
+                                stream.close()
+                            except Exception:
+                                pass
                         else:
-                            closed.append(stream)
+                            stream.close()
+                    finally:
+                        self._mark_stream_closed(stream)
             if type(stream) is not ByteStream:
                 # If a streaming request has been read entirely into memory, then
                 # we can replace the stream with a raw bytes implementation,
@@ -1655,6 +1690,7 @@ class Request:
             if not isinstance(self.stream, AsyncByteStream):
                 raise RuntimeError("Attempted to call an async read on a sync stream.")
             stream = self.stream
+            read_failed = False
             try:
                 stream_iter = aiter(stream)
                 try:
@@ -1666,17 +1702,34 @@ class Request:
                     )
                 finally:
                     await _aclose_stream_iter(stream, stream_iter)
+            except BaseException:
+                read_failed = True
+                raise
             finally:
                 if type(stream) is not ByteStream:
                     try:
-                        with _shield_cancellation():
-                            await stream.aclose()
-                    finally:
-                        closed = getattr(self, "_read_closed_streams", None)
-                        if closed is None:
-                            self._read_closed_streams = [stream]
+                        async_inner: object = (
+                            stream._async_stream
+                            if isinstance(stream, _DualIteratorByteStream)
+                            else stream
+                        )
+                        if (
+                            read_failed
+                            and isinstance(async_inner, AsyncIteratorByteStream)
+                            and not async_inner._is_generator
+                            and async_inner._aread is None
+                            and _is_async_iterator(async_inner._stream)
+                        ):
+                            with _shield_cancellation():
+                                try:
+                                    await stream.aclose()
+                                except Exception:
+                                    pass
                         else:
-                            closed.append(stream)
+                            with _shield_cancellation():
+                                await stream.aclose()
+                    finally:
+                        self._mark_stream_closed(stream)
             if type(stream) is not ByteStream:
                 # If a streaming request has been read entirely into memory, then
                 # we can replace the stream with a raw bytes implementation,
@@ -3655,10 +3708,6 @@ class Response:
                         and _MAP_HTTPCORE_EXCEPTIONS_CM is not None
                     ):
                         bound_resp = stream._response
-                        if bound_resp is not None:
-                            stream._response = None
-                            elapsed = time.perf_counter() - stream._start
-                            bound_resp.elapsed = datetime.timedelta(seconds=elapsed)
                         aiter_gen = inner._aiter_gen
                         if aiter_gen is not None and not getattr(
                             aiter_gen, "ag_running", False
@@ -3667,23 +3716,29 @@ class Response:
                         else:
                             aiter_gen = None
                         httpcore_stream = inner._httpcore_stream
-                        aclose_fn = getattr(httpcore_stream, "aclose", None)
-                        if aiter_gen is None and aclose_fn is None:
-                            return
+                        aclose_fn = getattr(httpcore_stream, "aclose", _MISSING_ATTR)
                         req_ctx = self._request
                         try:
-                            with _shield_cancellation():
+                            if bound_resp is not None:
+                                stream._response = None
+                                elapsed = time.perf_counter() - stream._start
+                                bound_resp.elapsed = datetime.timedelta(seconds=elapsed)
+                        finally:
+                            if aiter_gen is not None or aclose_fn is not _MISSING_ATTR:
                                 try:
-                                    if aiter_gen is not None:
-                                        await aiter_gen.aclose()
-                                finally:
-                                    if aclose_fn is not None:
-                                        with _MAP_HTTPCORE_EXCEPTIONS_CM:
-                                            await aclose_fn()
-                        except RequestError as exc:
-                            if req_ctx is not None:
-                                exc.request = req_ctx
-                            raise
+                                    try:
+                                        if aiter_gen is not None:
+                                            with _shield_cancellation():
+                                                await aiter_gen.aclose()
+                                    finally:
+                                        if aclose_fn is not _MISSING_ATTR:
+                                            with _MAP_HTTPCORE_EXCEPTIONS_CM:
+                                                with _shield_cancellation():
+                                                    await aclose_fn()
+                                except RequestError as exc:
+                                    if req_ctx is not None:
+                                        exc.request = req_ctx
+                                    raise
                         return
             with request_context(request=self._request):
                 try:

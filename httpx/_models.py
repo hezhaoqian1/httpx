@@ -1290,6 +1290,15 @@ def _validate_default_encoding(
     return default_encoding
 
 
+_COMMON_UPPER_METHODS = frozenset(
+    ("GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS")
+)
+_DEFAULT_ENCODE_REQUEST = encode_request
+_STANDARD_PREPARED_HEADERS = frozenset(
+    ("Content-Length", "Content-Type", "Transfer-Encoding")
+)
+
+
 class Request:
     _cookie_header_snapshot: tuple[str, tuple[Cookie, ...]] | None = None
     _suppress_domainless_cookies: bool = False
@@ -1311,18 +1320,29 @@ class Request:
         stream: SyncByteStream | AsyncByteStream | None = None,
         extensions: RequestExtensions | None = None,
     ) -> None:
-        if not isinstance(method, str):
+        if type(method) is str:
+            self.method = method if method in _COMMON_UPPER_METHODS else method.upper()
+        elif isinstance(method, str):
+            self.method = method.upper()
+        else:
             raise TypeError(
                 f"Invalid type for 'method'. Expected str, got {type(method).__name__}."
             )
-        self.method = method.upper()
         self.url = (
             url
-            if params is None and isinstance(url, URL)
+            if params is None and (type(url) is URL or isinstance(url, URL))
             else (URL(url) if params is None else URL(url, params=params))
         )
         self.headers = Headers(headers)
-        self.extensions = _normalize_extensions(extensions)
+        self.extensions = (
+            {}
+            if extensions is None
+            else (
+                extensions.copy()
+                if type(extensions) is dict
+                else _normalize_extensions(extensions)
+            )
+        )
 
         if cookies is not None:
             if cookies or not isinstance(
@@ -1334,21 +1354,31 @@ class Request:
                 cookie_jar.set_cookie_header(self)
 
         if stream is None:
-            boundary: bytes | None = None
-            if files:
-                content_type: str | None = self.headers.get("content-type")
-                if content_type:
-                    boundary = get_multipart_boundary_from_content_type(
-                        content_type=content_type.encode("utf-8")
-                    )
-            headers, stream = encode_request(
-                content=content,
-                data=data,
-                files=files,
-                json=json,
-                boundary=boundary,
-            )
-            self._prepare(headers)
+            if (
+                content is None
+                and data is None
+                and files is None
+                and json is None
+                and encode_request is _DEFAULT_ENCODE_REQUEST
+            ):
+                default_headers: dict[str, str] = {}
+                stream = ByteStream(b"")
+            else:
+                boundary: bytes | None = None
+                if files:
+                    content_type: str | None = self.headers.get("content-type")
+                    if content_type:
+                        boundary = get_multipart_boundary_from_content_type(
+                            content_type=content_type.encode("utf-8")
+                        )
+                default_headers, stream = encode_request(
+                    content=content,
+                    data=data,
+                    files=files,
+                    json=json,
+                    boundary=boundary,
+                )
+            self._prepare(default_headers)
             self.stream = stream
             # Load the request body, except for streaming content.
             if type(stream) is ByteStream:
@@ -1376,17 +1406,93 @@ class Request:
             or self.headers._encoding in _ASCII_COMPATIBLE_ENCODINGS
         ):
             header_list = self.headers._list
+            url = self.url
             if not default_headers and self.method not in ("POST", "PUT", "PATCH"):
                 for _, existing_key, _ in header_list:
                     if existing_key == b"host":
                         return
                 has_host = (
-                    bool(self.url._uri_reference.host)
-                    if type(self.url) is URL
-                    else bool(self.url.host)
+                    bool(url._uri_reference.host)
+                    if type(url) is URL
+                    else bool(url.host)
                 )
                 if has_host:
-                    header_list.insert(0, (b"Host", b"host", self.url.netloc))
+                    header_list.insert(0, (b"Host", b"host", url.netloc))
+                return
+
+            if type(default_headers) is dict and len(default_headers) <= 3:
+                all_standard = True
+                for k in default_headers:
+                    if type(k) is not str or k not in _STANDARD_PREPARED_HEADERS:
+                        all_standard = False
+                        break
+            else:
+                all_standard = False
+            if all_standard:
+                has_host = False
+                has_cl = False
+                has_te = False
+                has_ct = False
+                for _, existing_key, _ in header_list:
+                    if existing_key == b"host":
+                        has_host = True
+                    elif existing_key == b"content-length":
+                        has_cl = True
+                    elif existing_key == b"transfer-encoding":
+                        has_te = True
+                    elif existing_key == b"content-type":
+                        has_ct = True
+                if default_headers:
+                    for key, value in default_headers.items():
+                        if key == "Content-Length":
+                            if not has_cl and not has_te:
+                                header_list.append(
+                                    (
+                                        b"Content-Length",
+                                        b"content-length",
+                                        value.encode("utf-8"),
+                                    )
+                                )
+                                has_cl = True
+                        elif key == "Content-Type":
+                            if not has_ct:
+                                header_list.append(
+                                    (
+                                        b"Content-Type",
+                                        b"content-type",
+                                        value.encode("utf-8"),
+                                    )
+                                )
+                                has_ct = True
+                        else:
+                            if not has_te and not has_cl:
+                                header_list.append(
+                                    (
+                                        b"Transfer-Encoding",
+                                        b"transfer-encoding",
+                                        value.encode("utf-8"),
+                                    )
+                                )
+                                has_te = True
+                need_host = not has_host and (
+                    bool(url._uri_reference.host)
+                    if type(url) is URL
+                    else bool(url.host)
+                )
+                need_zero_cl = (
+                    not has_cl
+                    and not has_te
+                    and self.method in ("POST", "PUT", "PATCH")
+                )
+                if need_host and need_zero_cl:
+                    header_list[:0] = [
+                        (b"Host", b"host", url.netloc),
+                        (b"Content-Length", b"content-length", b"0"),
+                    ]
+                elif need_host:
+                    header_list.insert(0, (b"Host", b"host", url.netloc))
+                elif need_zero_cl:
+                    header_list.insert(0, (b"Content-Length", b"content-length", b"0"))
                 return
 
             existing_keys = {key for _, key, _ in header_list}
@@ -1592,11 +1698,19 @@ class Response:
         # the client will set `response.next_request`.
         self.next_request: Request | None = None
 
-        self.extensions = _normalize_extensions(extensions)
+        self.extensions = (
+            {}
+            if extensions is None
+            else (
+                extensions.copy()
+                if type(extensions) is dict
+                else _normalize_extensions(extensions)
+            )
+        )
         if history is None:
             self.history: list[Response] = []
         elif type(history) is list:
-            self.history = list(history)
+            self.history = history.copy()
         elif isinstance(
             history, (str, bytes, bytearray, memoryview, Mapping)
         ) or not isinstance(history, Iterable):
@@ -1610,7 +1724,11 @@ class Response:
         self.is_closed = False
         self.is_stream_consumed = False
 
-        self.default_encoding = _validate_default_encoding(default_encoding)
+        self.default_encoding = (
+            default_encoding
+            if type(default_encoding) is str
+            else _validate_default_encoding(default_encoding)
+        )
         self._active_stream_iter: typing.Iterator[bytes] | None = None
         self._active_stream_aiter: typing.AsyncIterator[bytes] | None = None
         self._stream_eof = False

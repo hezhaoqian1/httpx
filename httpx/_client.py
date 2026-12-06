@@ -577,6 +577,11 @@ def _strip_body_headers(headers: Headers) -> None:
     _pop_header_case_insensitive(headers, "Content-Range")
     _pop_header_case_insensitive(headers, "Content-MD5")
     _pop_header_case_insensitive(headers, "Content-Digest")
+    _pop_header_case_insensitive(headers, "Repr-Digest")
+    _pop_header_case_insensitive(headers, "Digest")
+    _pop_header_case_insensitive(headers, "Trailer")
+    _pop_header_case_insensitive(headers, "Content-Disposition")
+    _pop_header_case_insensitive(headers, "Last-Modified")
     _pop_header_case_insensitive(headers, "Expect")
 
 
@@ -1161,12 +1166,12 @@ class BaseClient:
         stream = self._redirect_stream(request, method)
         if (
             response.status_code == codes.SEE_OTHER
-            and method == "GET"
-            and request.method == "GET"
+            and method in ("GET", "HEAD")
+            and request.method == method
         ):
             # RFC 9110 §15.4.4: 303 See Other retrieves a different resource
-            # with a fresh GET, discarding any body/representation headers even
-            # when the original request was already GET.
+            # with a fresh GET/HEAD, discarding any body/representation headers
+            # even when the original request was already GET or HEAD.
             _strip_body_headers(headers)
             stream = None
         cross_origin = not _same_origin(url, request.url)
@@ -1291,8 +1296,9 @@ class BaseClient:
             headers["Host"] = url.netloc.decode("ascii")
         elif url.netloc != request.url.netloc:
             if ascii_compat:
-                should_update_host = headers.get("Host") == request.url.netloc.decode(
-                    "ascii"
+                host_values = [item[2] for item in headers._list if item[1] == b"host"]
+                should_update_host = (
+                    bool(host_values) and b", ".join(host_values) == request.url.netloc
                 )
             else:
                 host_key = "host".encode(header_encoding)
@@ -1300,8 +1306,8 @@ class BaseClient:
                     header_encoding
                 )
                 should_update_host = any(
-                    (item[1] == host_key and item[2] == encoded_expected_host)
-                    or (item[0].lower() == b"host" and item[2] == request.url.netloc)
+                    (item[1] == host_key or item[0].lower() == b"host")
+                    and item[2] in (request.url.netloc, encoded_expected_host)
                     for item in headers._list
                 )
             if should_update_host:
@@ -1313,16 +1319,15 @@ class BaseClient:
         # single-use (nonce, nc) pair, so they must never be replayed verbatim
         # on a redirected request (even same-origin or HTTP->HTTPS upgrades).
         if ascii_compat:
-            auth_values = headers.get_list("Authorization")
-            if auth_values and any(
-                _is_digest_authorization(val) for val in auth_values
+            if any(
+                item[1] == b"authorization" and _is_digest_authorization_ascii(item[2])
+                for item in headers._list
             ):
-                auth_key = "authorization".encode(header_encoding)
                 headers._list = [
                     item
                     for item in headers._list
-                    if item[1] != auth_key
-                    or not _is_digest_authorization(item[2].decode(header_encoding))
+                    if item[1] != b"authorization"
+                    or not _is_digest_authorization_ascii(item[2])
                 ]
                 if not headers._explicit_encoding:
                     headers._encoding = None
@@ -1332,14 +1337,8 @@ class BaseClient:
                 item
                 for item in headers._list
                 if not (
-                    (
-                        item[1] == auth_key
-                        and _is_digest_authorization_bytes(item[2], header_encoding)
-                    )
-                    or (
-                        item[0].lower() == b"authorization"
-                        and _is_digest_authorization_ascii(item[2])
-                    )
+                    (item[1] == auth_key or item[0].lower() == b"authorization")
+                    and _is_digest_authorization_bytes(item[2], header_encoding)
                 )
             ]
 

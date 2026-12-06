@@ -46,6 +46,7 @@ from ._exceptions import (
 )
 from ._models import (
     _ASCII_COMPATIBLE_ENCODINGS,
+    _REDIRECT_STATUS_CODES,
     Cookies,
     Headers,
     Request,
@@ -65,6 +66,7 @@ from ._transports.default import (
     AsyncHTTPTransport,
     AsyncResponseStream,
     HTTPTransport,
+    ResponseStream,
     _aclose_request_stream_on_error,
     _close_request_stream_on_error,
 )
@@ -918,21 +920,60 @@ class BaseClient:
                 if params is not None and type(url) is URL:
                     url = url.copy_with(params=params)
                     params = None
+        self_cls = type(self)
         own_headers = (
-            type(self)._merge_headers is BaseClient._merge_headers
+            self_cls._merge_headers is _BASE_CLIENT_MERGE_HEADERS
             and "_merge_headers" not in self.__dict__
         )
-        headers = self._merge_headers(headers)
-        cookies = self._merge_cookies(cookies)
+        if (
+            own_headers
+            and headers is None
+            and self_cls.headers is _BASE_CLIENT_HEADERS
+            and type(self._headers) is Headers
+        ):
+            client_headers = self._headers
+            merged_headers = Headers.__new__(Headers)
+            merged_headers._list = client_headers._list.copy()
+            merged_headers._encoding = client_headers._encoding
+            merged_headers._explicit_encoding = client_headers._explicit_encoding
+            headers = merged_headers
+        else:
+            headers = self._merge_headers(headers)
+        if not (
+            cookies is None
+            and self_cls._merge_cookies is _BASE_CLIENT_MERGE_COOKIES
+            and "_merge_cookies" not in self.__dict__
+            and self_cls.cookies is _BASE_CLIENT_COOKIES
+            and type(self._cookies) is Cookies
+            and type(self._cookies.jar) is _StrictCookieJar
+            and not self._cookies.jar.__dict__["_cookies"]
+        ):
+            cookies = self._merge_cookies(cookies)
         own_extensions = False
         if extensions is None:
-            resolved_timeout = (
-                self.timeout
-                if timeout is USE_CLIENT_DEFAULT
-                or isinstance(timeout, UseClientDefault)
-                else Timeout(timeout)
-            )
-            extensions = {"timeout": resolved_timeout.as_dict()}
+            if (
+                timeout is USE_CLIENT_DEFAULT
+                and self_cls.timeout is _BASE_CLIENT_TIMEOUT
+                and type(self._timeout) is Timeout
+                and Timeout.as_dict is _TIMEOUT_BUILTIN_AS_DICT
+            ):
+                t = self._timeout
+                extensions = {
+                    "timeout": {
+                        "connect": t.connect,
+                        "read": t.read,
+                        "write": t.write,
+                        "pool": t.pool,
+                    }
+                }
+            else:
+                resolved_timeout = (
+                    self.timeout
+                    if timeout is USE_CLIENT_DEFAULT
+                    or isinstance(timeout, UseClientDefault)
+                    else Timeout(timeout)
+                )
+                extensions = {"timeout": resolved_timeout.as_dict()}
             own_extensions = True
         else:
             if type(extensions) is not dict and not isinstance(extensions, Mapping):
@@ -1397,6 +1438,16 @@ class BaseClient:
             request.extensions = {**request.extensions, "timeout": timeout.as_dict()}
 
 
+_BASE_CLIENT_HEADERS: typing.Any = BaseClient.headers
+_BASE_CLIENT_COOKIES: typing.Any = BaseClient.cookies
+_BASE_CLIENT_TIMEOUT: typing.Any = BaseClient.timeout
+_BASE_CLIENT_MERGE_HEADERS: typing.Any = BaseClient._merge_headers
+_BASE_CLIENT_MERGE_COOKIES: typing.Any = BaseClient._merge_cookies
+_BASE_CLIENT_SET_TIMEOUT: typing.Any = BaseClient._set_timeout
+_TIMEOUT_BUILTIN_AS_DICT: typing.Any = Timeout.as_dict
+_RESPONSE_BUILTIN_HAS_REDIRECT_LOCATION: typing.Any = Response.has_redirect_location
+
+
 class Client(BaseClient):
     """
     An HTTP client, with connection pooling, HTTP/2, redirects, cookie persistence, etc.
@@ -1746,7 +1797,7 @@ class Client(BaseClient):
 
         [0]: /advanced/clients/#request-instances
         """
-        if not isinstance(request, Request):
+        if type(request) is not Request and not isinstance(request, Request):
             raise TypeError(
                 "Invalid type for 'request'. Expected Request, "
                 f"got {type(request).__name__}."
@@ -1764,7 +1815,12 @@ class Client(BaseClient):
                 else follow_redirects
             )
 
-            self._set_timeout(request)
+            if (
+                "timeout" not in request.extensions
+                or type(self)._set_timeout is not _BASE_CLIENT_SET_TIMEOUT
+                or "_set_timeout" in self.__dict__
+            ):
+                self._set_timeout(request)
 
             auth = self._build_request_auth(request, auth)
             self._state = ClientState.OPENED
@@ -1949,10 +2005,12 @@ class Client(BaseClient):
         *,
         redirects_followed: list[int] | None = None,
     ) -> Response:
-        if redirects_followed is None:
-            redirects_followed = (
-                [sum(1 for r in history if r.has_redirect_location)] if history else [0]
-            )
+        if redirects_followed is not None:
+            redirect_count = redirects_followed[0]
+        elif history:
+            redirect_count = sum(1 for r in history if r.has_redirect_location)
+        else:
+            redirect_count = 0
         while True:
             replaced_streams: list[SyncByteStream | AsyncByteStream] | None = None
             try:
@@ -1962,7 +2020,7 @@ class Client(BaseClient):
                     or "_set_timeout" in self.__dict__
                 ):
                     self._set_timeout(request)
-                if self.max_redirects < 0 or redirects_followed[0] > self.max_redirects:
+                if self.max_redirects < 0 or redirect_count > self.max_redirects:
                     raise TooManyRedirects(
                         "Exceeded maximum allowed redirects.", request=request
                     )
@@ -2018,12 +2076,17 @@ class Client(BaseClient):
                     for hook in list(response_hooks):
                         _invoke_sync_event_hook(hook, response)
 
-                if not response.has_redirect_location:
+                if (
+                    type(response) is Response
+                    and Response.has_redirect_location
+                    is _RESPONSE_BUILTIN_HAS_REDIRECT_LOCATION
+                    and response.status_code not in _REDIRECT_STATUS_CODES
+                ) or not response.has_redirect_location:
                     return response
 
                 if follow_redirects:
                     next_request = self._build_redirect_request(request, response)
-                    if redirects_followed[0] >= self.max_redirects:
+                    if redirect_count >= self.max_redirects:
                         self._set_timeout(next_request)
                         raise TooManyRedirects(
                             "Exceeded maximum allowed redirects.", request=next_request
@@ -2032,7 +2095,9 @@ class Client(BaseClient):
                     prev_stream = request.stream
                     request = next_request
                     history.append(response)
-                    redirects_followed[0] += 1
+                    redirect_count += 1
+                    if redirects_followed is not None:
+                        redirects_followed[0] = redirect_count
                     if next_request.stream is not prev_stream:
                         _close_sync_request_stream(prev_stream)
                 else:
@@ -2062,7 +2127,9 @@ class Client(BaseClient):
             raise
         start = time.perf_counter()
 
-        if not isinstance(request.stream, SyncByteStream):
+        if type(request.stream) is not ByteStream and not isinstance(
+            request.stream, SyncByteStream
+        ):
             raise RuntimeError(
                 "Attempted to send an async request with a sync Client instance."
             )
@@ -2078,7 +2145,7 @@ class Client(BaseClient):
                 _close_request_stream_on_error(request.stream)
             raise
 
-        if not isinstance(response, Response):
+        if type(response) is not Response and not isinstance(response, Response):
             if inspect.iscoroutine(response):
                 response.close()
             _close_sync_request_stream(request.stream, suppress_errors=True)
@@ -2086,7 +2153,11 @@ class Client(BaseClient):
                 f"Transport must return a Response, got {type(response).__name__}."
             )
 
-        if not isinstance(response.stream, SyncByteStream):
+        if (
+            type(response.stream) is not ResponseStream
+            and type(response.stream) is not ByteStream
+            and not isinstance(response.stream, SyncByteStream)
+        ):
             _close_request_stream_on_error(request.stream)
             raise RuntimeError(
                 "Attempted to return an async response stream from a sync transport."
@@ -2103,7 +2174,8 @@ class Client(BaseClient):
             )
         try:
             if (
-                isinstance(request.stream, IteratorByteStream)
+                type(request.stream) is not ByteStream
+                and isinstance(request.stream, IteratorByteStream)
                 and request.stream._is_stream_consumed
                 and request.stream._is_generator
             ):
@@ -2762,7 +2834,7 @@ class AsyncClient(BaseClient):
 
         [0]: /advanced/clients/#request-instances
         """
-        if not isinstance(request, Request):
+        if type(request) is not Request and not isinstance(request, Request):
             raise TypeError(
                 "Invalid type for 'request'. Expected Request, "
                 f"got {type(request).__name__}."
@@ -2780,7 +2852,12 @@ class AsyncClient(BaseClient):
                 else follow_redirects
             )
 
-            self._set_timeout(request)
+            if (
+                "timeout" not in request.extensions
+                or type(self)._set_timeout is not _BASE_CLIENT_SET_TIMEOUT
+                or "_set_timeout" in self.__dict__
+            ):
+                self._set_timeout(request)
 
             auth = self._build_request_auth(request, auth)
             self._state = ClientState.OPENED
@@ -2973,10 +3050,12 @@ class AsyncClient(BaseClient):
         *,
         redirects_followed: list[int] | None = None,
     ) -> Response:
-        if redirects_followed is None:
-            redirects_followed = (
-                [sum(1 for r in history if r.has_redirect_location)] if history else [0]
-            )
+        if redirects_followed is not None:
+            redirect_count = redirects_followed[0]
+        elif history:
+            redirect_count = sum(1 for r in history if r.has_redirect_location)
+        else:
+            redirect_count = 0
         while True:
             replaced_streams: list[SyncByteStream | AsyncByteStream] | None = None
             try:
@@ -2986,7 +3065,7 @@ class AsyncClient(BaseClient):
                     or "_set_timeout" in self.__dict__
                 ):
                     self._set_timeout(request)
-                if self.max_redirects < 0 or redirects_followed[0] > self.max_redirects:
+                if self.max_redirects < 0 or redirect_count > self.max_redirects:
                     raise TooManyRedirects(
                         "Exceeded maximum allowed redirects.", request=request
                     )
@@ -3046,12 +3125,17 @@ class AsyncClient(BaseClient):
                     for hook in list(response_hooks):
                         await _invoke_async_event_hook(hook, response)
 
-                if not response.has_redirect_location:
+                if (
+                    type(response) is Response
+                    and Response.has_redirect_location
+                    is _RESPONSE_BUILTIN_HAS_REDIRECT_LOCATION
+                    and response.status_code not in _REDIRECT_STATUS_CODES
+                ) or not response.has_redirect_location:
                     return response
 
                 if follow_redirects:
                     next_request = self._build_redirect_request(request, response)
-                    if redirects_followed[0] >= self.max_redirects:
+                    if redirect_count >= self.max_redirects:
                         self._set_timeout(next_request)
                         raise TooManyRedirects(
                             "Exceeded maximum allowed redirects.", request=next_request
@@ -3060,7 +3144,9 @@ class AsyncClient(BaseClient):
                     prev_stream = request.stream
                     request = next_request
                     history.append(response)
-                    redirects_followed[0] += 1
+                    redirect_count += 1
+                    if redirects_followed is not None:
+                        redirects_followed[0] = redirect_count
                     if next_request.stream is not prev_stream:
                         await _aclose_async_request_stream(prev_stream)
                 else:
@@ -3091,7 +3177,9 @@ class AsyncClient(BaseClient):
             raise
         start = time.perf_counter()
 
-        if not isinstance(request.stream, AsyncByteStream):
+        if type(request.stream) is not ByteStream and not isinstance(
+            request.stream, AsyncByteStream
+        ):
             _close_sync_request_stream(request.stream, suppress_errors=True)
             raise RuntimeError(
                 "Attempted to send a sync request with an AsyncClient instance."
@@ -3108,7 +3196,7 @@ class AsyncClient(BaseClient):
                 await _aclose_request_stream_on_error(request.stream)
             raise
 
-        if not isinstance(response, Response):
+        if type(response) is not Response and not isinstance(response, Response):
             if inspect.iscoroutine(response):
                 response.close()
             await _aclose_async_request_stream(request.stream, suppress_errors=True)
@@ -3116,7 +3204,11 @@ class AsyncClient(BaseClient):
                 f"Transport must return a Response, got {type(response).__name__}."
             )
 
-        if not isinstance(response.stream, AsyncByteStream):
+        if (
+            type(response.stream) is not AsyncResponseStream
+            and type(response.stream) is not ByteStream
+            and not isinstance(response.stream, AsyncByteStream)
+        ):
             try:
                 if isinstance(response.stream, SyncByteStream):
                     try:
@@ -3139,7 +3231,8 @@ class AsyncClient(BaseClient):
             )
         try:
             if (
-                isinstance(request.stream, AsyncIteratorByteStream)
+                type(request.stream) is not ByteStream
+                and isinstance(request.stream, AsyncIteratorByteStream)
                 and request.stream._is_stream_consumed
                 and request.stream._is_generator
             ):

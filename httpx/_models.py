@@ -123,6 +123,7 @@ _BYTESTREAM_BUILTIN_CLOSE = ByteStream.close
 _BYTESTREAM_BUILTIN_ACLOSE = ByteStream.aclose
 _BOUND_SYNC_STREAM_CLS: typing.Any = None
 _BOUND_SYNC_STREAM_ITER: typing.Any = None
+_BOUND_SYNC_STREAM_BUILTIN_CLOSE: typing.Any = None
 _BOUND_ASYNC_STREAM_CLS: typing.Any = None
 _BOUND_ASYNC_STREAM_AITER: typing.Any = None
 _BOUND_ASYNC_STREAM_BUILTIN_ACLOSE: typing.Any = None
@@ -130,6 +131,7 @@ _BOUND_ASYNC_STREAM_UNSHIELDED: typing.Any = None
 _RESPONSE_STREAM_CLS: typing.Any = None
 _RESPONSE_STREAM_ITER: typing.Any = None
 _RESPONSE_STREAM_INNER_ITER: typing.Any = None
+_RESPONSE_STREAM_BUILTIN_CLOSE: typing.Any = None
 _ASYNC_RESPONSE_STREAM_CLS: typing.Any = None
 _ASYNC_RESPONSE_STREAM_AITER: typing.Any = None
 _ASYNC_RESPONSE_STREAM_INNER_AITER: typing.Any = None
@@ -143,10 +145,12 @@ def _register_bound_stream_fast_paths(
     bound_async_cls: typing.Any,
 ) -> None:
     global _BOUND_SYNC_STREAM_CLS, _BOUND_SYNC_STREAM_ITER
+    global _BOUND_SYNC_STREAM_BUILTIN_CLOSE
     global _BOUND_ASYNC_STREAM_CLS, _BOUND_ASYNC_STREAM_AITER
     global _BOUND_ASYNC_STREAM_BUILTIN_ACLOSE, _BOUND_ASYNC_STREAM_UNSHIELDED
     _BOUND_SYNC_STREAM_CLS = bound_sync_cls
     _BOUND_SYNC_STREAM_ITER = bound_sync_cls.__iter__
+    _BOUND_SYNC_STREAM_BUILTIN_CLOSE = bound_sync_cls.close
     _BOUND_ASYNC_STREAM_CLS = bound_async_cls
     _BOUND_ASYNC_STREAM_AITER = bound_async_cls.__aiter__
     _BOUND_ASYNC_STREAM_BUILTIN_ACLOSE = bound_async_cls._httpx_builtin_aclose
@@ -159,12 +163,14 @@ def _register_response_stream_fast_paths(
     map_exc: contextlib.AbstractContextManager[None],
 ) -> None:
     global _RESPONSE_STREAM_CLS, _RESPONSE_STREAM_ITER, _RESPONSE_STREAM_INNER_ITER
+    global _RESPONSE_STREAM_BUILTIN_CLOSE
     global _ASYNC_RESPONSE_STREAM_CLS, _ASYNC_RESPONSE_STREAM_AITER
     global _ASYNC_RESPONSE_STREAM_INNER_AITER, _MAP_HTTPCORE_EXCEPTIONS_CM
     global _ASYNC_RESPONSE_STREAM_BUILTIN_ACLOSE, _ASYNC_RESPONSE_STREAM_UNSHIELDED
     _RESPONSE_STREAM_CLS = sync_cls
     _RESPONSE_STREAM_ITER = sync_cls.__iter__
     _RESPONSE_STREAM_INNER_ITER = sync_cls._iter
+    _RESPONSE_STREAM_BUILTIN_CLOSE = sync_cls.close
     _ASYNC_RESPONSE_STREAM_CLS = async_cls
     _ASYNC_RESPONSE_STREAM_AITER = async_cls.__aiter__
     _ASYNC_RESPONSE_STREAM_INNER_AITER = async_cls._aiter
@@ -533,6 +539,37 @@ def _validate_header_encoding(encoding: object) -> str:
     return encoding_str
 
 
+_COMMON_LOWER_HEADER_BYTES: frozenset[bytes] = frozenset(
+    (
+        b"content-type",
+        b"content-length",
+        b"cache-control",
+        b"date",
+        b"server",
+        b"connection",
+        b"keep-alive",
+        b"etag",
+        b"last-modified",
+        b"expires",
+        b"vary",
+        b"location",
+        b"set-cookie",
+        b"transfer-encoding",
+        b"content-encoding",
+        b"content-disposition",
+        b"accept-ranges",
+        b"age",
+        b"via",
+        b"x-request-id",
+        b"x-powered-by",
+        b"x-frame-options",
+        b"x-content-type-options",
+        b"strict-transport-security",
+        b"access-control-allow-origin",
+    )
+)
+
+
 class Headers(typing.MutableMapping[str, str]):
     """
     HTTP headers, as a case-insensitive multi-dict.
@@ -554,21 +591,30 @@ class Headers(typing.MutableMapping[str, str]):
         if (encoding is None or encoding == "ascii") and type(headers) is list:
             header_list: list[tuple[bytes, bytes, bytes]] = []
             append = header_list.append
+            common_lower = _COMMON_LOWER_HEADER_BYTES
+            bytes_type = bytes
+            str_type = str
+            tuple_type = tuple
             has_non_ascii_key = False
             all_ascii = True
             for item in headers:
-                if type(item) is tuple and len(item) == 2:
+                if type(item) is tuple_type and len(item) == 2:
                     k, v = item
                 else:
                     k, v = _unpack_header_item(item)
-                if type(k) is bytes and type(v) is bytes:
-                    if not k.isascii():
-                        has_non_ascii_key = True
-                        all_ascii = False
-                    elif not v.isascii():
-                        all_ascii = False
-                    append((k, k.lower(), v))
-                elif type(k) is str and type(v) is str:
+                if type(k) is bytes_type and type(v) is bytes_type:
+                    if k in common_lower:
+                        if not v.isascii():
+                            all_ascii = False
+                        append((k, k, v))
+                    else:
+                        if not k.isascii():
+                            has_non_ascii_key = True
+                            all_ascii = False
+                        elif not v.isascii():
+                            all_ascii = False
+                        append((k, k.lower(), v))
+                elif type(k) is str_type and type(v) is str_type:
                     bytes_key = k.encode("ascii")
                     append((bytes_key, bytes_key.lower(), v.encode("ascii")))
                 else:
@@ -1989,8 +2035,19 @@ class Response:
         content, depending on the Content-Encoding used in the response.
         """
         if not hasattr(self, "_decoder"):
-            if "content-encoding" not in self.headers:
-                self._decoder: ContentDecoder = IdentityDecoder()
+            headers = self.headers
+            if type(headers) is Headers and (
+                not headers._explicit_encoding
+                or headers._encoding in _ASCII_COMPATIBLE_ENCODINGS
+            ):
+                for _, header_key, _ in headers._list:
+                    if header_key == b"content-encoding":
+                        break
+                else:
+                    self._decoder: ContentDecoder = IdentityDecoder()
+                    return self._decoder
+            elif "content-encoding" not in headers:
+                self._decoder = IdentityDecoder()
                 return self._decoder
 
             decoders: list[ContentDecoder] = []
@@ -2349,7 +2406,12 @@ class Response:
                 and type(self).iter_raw is Response.iter_raw
                 and "iter_bytes" not in self.__dict__
                 and "iter_raw" not in self.__dict__
-                and isinstance(self.stream, SyncByteStream)
+                and (
+                    type(self.stream) is _BOUND_SYNC_STREAM_CLS
+                    or type(self.stream) is _RESPONSE_STREAM_CLS
+                    or type(self.stream) is ByteStream
+                    or isinstance(self.stream, SyncByteStream)
+                )
             ):
                 chunks: list[bytes] = []
                 try:
@@ -2357,6 +2419,7 @@ class Response:
                     self.is_stream_consumed = True
                     self._num_bytes_downloaded = 0
                     with request_context(request=self._request):
+                        bound_stream: typing.Any = None
                         stream_obj: typing.Any = self.stream
                         if (
                             type(stream_obj) is _BOUND_SYNC_STREAM_CLS
@@ -2364,6 +2427,7 @@ class Response:
                             is _BOUND_SYNC_STREAM_ITER
                             and "__iter__" not in stream_obj.__dict__
                         ):
+                            bound_stream = stream_obj
                             stream_obj = stream_obj._stream
                         if (
                             type(stream_obj) is _RESPONSE_STREAM_CLS
@@ -2417,6 +2481,48 @@ class Response:
                                             chunks.append(flushed_chunk)
                                 finally:
                                     _close_stream_iter(iter_target, stream_iter)
+                                expected_stream = (
+                                    bound_stream
+                                    if bound_stream is not None
+                                    else stream_obj
+                                )
+                                if (
+                                    not self.is_closed
+                                    and self._active_stream_iter is None
+                                    and self.stream is expected_stream
+                                    and type(self).close is _RESPONSE_BUILTIN_CLOSE
+                                    and "close" not in self.__dict__
+                                    and _RESPONSE_STREAM_CLS.close
+                                    is _RESPONSE_STREAM_BUILTIN_CLOSE
+                                    and "close" not in stream_obj.__dict__
+                                    and stream_obj._iter_gen is None
+                                    and stream_obj._httpcore_stream is iter_target
+                                    and (
+                                        bound_stream is None
+                                        or (
+                                            bound_stream._stream is stream_obj
+                                            and _BOUND_SYNC_STREAM_CLS.close
+                                            is _BOUND_SYNC_STREAM_BUILTIN_CLOSE
+                                            and "close" not in bound_stream.__dict__
+                                            and type(bound_stream._response) is Response
+                                            and Response.elapsed
+                                            is _RESPONSE_BUILTIN_ELAPSED
+                                        )
+                                    )
+                                ):
+                                    self.is_closed = True
+                                    if bound_stream is not None:
+                                        bound_stream._response._elapsed = (
+                                            datetime.timedelta(
+                                                seconds=time.perf_counter()
+                                                - bound_stream._start
+                                            )
+                                        )
+                                    close_fn = getattr(
+                                        iter_target, "close", _MISSING_ATTR
+                                    )
+                                    if close_fn is not _MISSING_ATTR:
+                                        close_fn()
                         else:
                             stream_iter = iter(self.stream)
                             try:
@@ -2458,7 +2564,8 @@ class Response:
                             finally:
                                 _close_stream_iter(self.stream, stream_iter)
                 finally:
-                    self.close()
+                    if not self.is_closed:
+                        self.close()
                 self._content = (
                     chunks[0]
                     if len(chunks) == 1 and type(chunks[0]) is bytes
@@ -2509,7 +2616,12 @@ class Response:
                 and not self.is_closed
                 and type(self).iter_raw is Response.iter_raw
                 and "iter_raw" not in self.__dict__
-                and isinstance(self.stream, SyncByteStream)
+                and (
+                    type(self.stream) is _BOUND_SYNC_STREAM_CLS
+                    or type(self.stream) is _RESPONSE_STREAM_CLS
+                    or type(self.stream) is ByteStream
+                    or isinstance(self.stream, SyncByteStream)
+                )
             ):
                 self.is_stream_consumed = True
                 self._num_bytes_downloaded = 0
@@ -2793,7 +2905,14 @@ class Response:
         Close the response and release the connection.
         Automatically called if the response body is read to completion.
         """
-        if not isinstance(self.stream, SyncByteStream):
+        stream: typing.Any = self.stream
+        stream_type = type(stream)
+        if (
+            stream_type is not _BOUND_SYNC_STREAM_CLS
+            and stream_type is not _RESPONSE_STREAM_CLS
+            and stream_type is not ByteStream
+            and not isinstance(stream, SyncByteStream)
+        ):
             raise RuntimeError("Attempted to call a sync close on an async stream.")
 
         if not self.is_closed:
@@ -2806,19 +2925,56 @@ class Response:
             else:
                 active_iter = None
             if active_iter is None:
-                stream: typing.Any = self.stream
                 if (
-                    type(stream) is ByteStream
+                    stream_type is ByteStream
                     and ByteStream.close is _BYTESTREAM_BUILTIN_CLOSE
                     and "close" not in stream.__dict__
                 ):
                     return
+                if (
+                    stream_type is _BOUND_SYNC_STREAM_CLS
+                    and _BOUND_SYNC_STREAM_CLS.close is _BOUND_SYNC_STREAM_BUILTIN_CLOSE
+                    and "close" not in stream.__dict__
+                    and type(stream._response) is Response
+                    and Response.elapsed is _RESPONSE_BUILTIN_ELAPSED
+                ):
+                    inner_stream: typing.Any = stream._stream
+                    inner_type = type(inner_stream)
+                    if (
+                        inner_type is ByteStream
+                        and ByteStream.close is _BYTESTREAM_BUILTIN_CLOSE
+                        and "close" not in inner_stream.__dict__
+                    ):
+                        stream._response._elapsed = datetime.timedelta(
+                            seconds=time.perf_counter() - stream._start
+                        )
+                        return
+                    if (
+                        inner_type is _RESPONSE_STREAM_CLS
+                        and _RESPONSE_STREAM_CLS.close is _RESPONSE_STREAM_BUILTIN_CLOSE
+                        and "close" not in inner_stream.__dict__
+                        and inner_stream._iter_gen is None
+                        and _MAP_HTTPCORE_EXCEPTIONS_CM is not None
+                    ):
+                        stream._response._elapsed = datetime.timedelta(
+                            seconds=time.perf_counter() - stream._start
+                        )
+                        close_fn = getattr(
+                            inner_stream._httpcore_stream, "close", _MISSING_ATTR
+                        )
+                        if close_fn is not _MISSING_ATTR:
+                            with (
+                                request_context(request=self._request),
+                                _MAP_HTTPCORE_EXCEPTIONS_CM,
+                            ):
+                                close_fn()
+                        return
             with request_context(request=self._request):
                 try:
                     if active_iter is not None:
-                        _close_stream_iter(self.stream, active_iter)
+                        _close_stream_iter(stream, active_iter)
                 finally:
-                    self.stream.close()
+                    stream.close()
 
     async def _aread_bounded(self, max_bytes: int) -> None:
         """
@@ -2964,7 +3120,12 @@ class Response:
                 and type(self).aiter_raw is Response.aiter_raw
                 and "aiter_bytes" not in self.__dict__
                 and "aiter_raw" not in self.__dict__
-                and isinstance(self.stream, AsyncByteStream)
+                and (
+                    type(self.stream) is _BOUND_ASYNC_STREAM_CLS
+                    or type(self.stream) is _ASYNC_RESPONSE_STREAM_CLS
+                    or type(self.stream) is ByteStream
+                    or isinstance(self.stream, AsyncByteStream)
+                )
             ):
                 chunks: list[bytes] = []
                 try:
@@ -3113,7 +3274,12 @@ class Response:
                 and not self.is_closed
                 and type(self).aiter_raw is Response.aiter_raw
                 and "aiter_raw" not in self.__dict__
-                and isinstance(self.stream, AsyncByteStream)
+                and (
+                    type(self.stream) is _BOUND_ASYNC_STREAM_CLS
+                    or type(self.stream) is _ASYNC_RESPONSE_STREAM_CLS
+                    or type(self.stream) is ByteStream
+                    or isinstance(self.stream, AsyncByteStream)
+                )
             ):
                 self.is_stream_consumed = True
                 self._num_bytes_downloaded = 0
@@ -3394,7 +3560,14 @@ class Response:
         Close the response and release the connection.
         Automatically called if the response body is read to completion.
         """
-        if not isinstance(self.stream, AsyncByteStream):
+        stream: typing.Any = self.stream
+        stream_cls = type(stream)
+        if (
+            stream_cls is not _BOUND_ASYNC_STREAM_CLS
+            and stream_cls is not _ASYNC_RESPONSE_STREAM_CLS
+            and stream_cls is not ByteStream
+            and not isinstance(stream, AsyncByteStream)
+        ):
             raise RuntimeError("Attempted to call an async close on a sync stream.")
 
         if not self.is_closed:
@@ -3406,8 +3579,6 @@ class Response:
                 self._active_stream_aiter = None
             else:
                 active_iter = None
-            stream: typing.Any = self.stream
-            stream_cls = type(stream)
             if (
                 active_iter is None
                 and _shield_cancellation is _DEFAULT_SHIELD_CANCELLATION
@@ -3473,7 +3644,7 @@ class Response:
             with request_context(request=self._request):
                 try:
                     if active_iter is not None:
-                        await _aclose_stream_iter(self.stream, active_iter)
+                        await _aclose_stream_iter(stream, active_iter)
                 finally:
                     with _shield_cancellation():
                         unshielded = getattr(stream_cls, "_aclose_unshielded", None)
@@ -3487,6 +3658,11 @@ class Response:
                             await unshielded(stream)
                         else:
                             await stream.aclose()
+
+
+_MISSING_ATTR: typing.Any = object()
+_RESPONSE_BUILTIN_CLOSE: typing.Any = Response.close
+_RESPONSE_BUILTIN_ELAPSED: typing.Any = Response.elapsed
 
 
 def _normalize_cookie_host(host: str) -> str:

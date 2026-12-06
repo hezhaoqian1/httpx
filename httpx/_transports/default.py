@@ -1003,6 +1003,14 @@ def _normalize_socket_options(
     return tuple(normalized)
 
 
+_COMMON_SCHEME_BYTES: dict[str, bytes] = {
+    "http": b"http",
+    "https": b"https",
+    "ws": b"ws",
+    "wss": b"wss",
+}
+
+
 class HTTPTransport(BaseTransport):
     def __init__(
         self,
@@ -1134,21 +1142,34 @@ class HTTPTransport(BaseTransport):
         self,
         request: Request,
     ) -> Response:
-        if not isinstance(request.stream, SyncByteStream):
+        if type(request.stream) is not ByteStream and not isinstance(
+            request.stream, SyncByteStream
+        ):
             raise RuntimeError(
                 "Attempted to send an async request with an HTTPTransport instance."
             )
+        req_stream = request.stream
+        is_bytestream = type(req_stream) is ByteStream
 
         extensions: typing.Mapping[str, typing.Any] = request.extensions
         req: typing.Any = None
         tracked_stream: _TrackedSyncRequestStream | None = None
         try:
             url = request.url
-            raw_scheme = url.raw_scheme
-            raw_host = url.raw_host
+            if type(url) is URL:
+                ref: typing.Any = url._uri_reference
+                raw_scheme = _COMMON_SCHEME_BYTES.get(ref.scheme) or ref.scheme.encode(
+                    "ascii"
+                )
+                raw_host = ref.host.encode("ascii")
+                port = ref.port
+            else:
+                ref = None
+                raw_scheme = url.raw_scheme
+                raw_host = url.raw_host
+                port = url.port
             if raw_scheme in (b"http", b"https", b"ws", b"wss") and not raw_host:
                 raise LocalProtocolError("Request URL is missing a host.")
-            port = url.port
             if port is not None and not (0 <= port <= 65535):
                 raise ConnectError(f"Invalid port: {port}")
             if self._proxy_port is not None and not (0 <= self._proxy_port <= 65535):
@@ -1159,7 +1180,13 @@ class HTTPTransport(BaseTransport):
                 strip_sni_hostname=self._proxy_scheme == "https",
             )
             raw_headers = request.headers.raw
-            raw_path = url.raw_path
+            if ref is not None:
+                raw_path_str = ref.path or "/"
+                if ref.query is not None:
+                    raw_path_str = f"{raw_path_str}?{ref.query}"
+                raw_path = raw_path_str.encode("ascii")
+            else:
+                raw_path = url.raw_path
             target = extensions["target"] if "target" in extensions else raw_path
             has_proxy_auth = _validate_outbound_http_request(
                 request.method, target, raw_headers
@@ -1169,10 +1196,10 @@ class HTTPTransport(BaseTransport):
             ):
                 raw_headers = _strip_proxy_authorization(raw_headers)
             req_content: typing.Iterable[bytes]
-            if type(request.stream) is ByteStream:
-                req_content = request.stream
+            if is_bytestream:
+                req_content = req_stream
             else:
-                tracked_stream = _TrackedSyncRequestStream(request.stream)
+                tracked_stream = _TrackedSyncRequestStream(req_stream)
                 req_content = tracked_stream
             req = _build_httpcore_request(
                 self._httpcore_request,
@@ -1456,21 +1483,34 @@ class AsyncHTTPTransport(AsyncBaseTransport):
         self,
         request: Request,
     ) -> Response:
-        if not isinstance(request.stream, AsyncByteStream):
+        if type(request.stream) is not ByteStream and not isinstance(
+            request.stream, AsyncByteStream
+        ):
             raise RuntimeError(
                 "Attempted to send a sync request with an AsyncHTTPTransport instance."
             )
+        req_stream = request.stream
+        is_bytestream = type(req_stream) is ByteStream
 
         extensions: typing.Mapping[str, typing.Any] = request.extensions
         req: typing.Any = None
         tracked_stream: _TrackedAsyncRequestStream | None = None
         try:
             url = request.url
-            raw_scheme = url.raw_scheme
-            raw_host = url.raw_host
+            if type(url) is URL:
+                ref: typing.Any = url._uri_reference
+                raw_scheme = _COMMON_SCHEME_BYTES.get(ref.scheme) or ref.scheme.encode(
+                    "ascii"
+                )
+                raw_host = ref.host.encode("ascii")
+                port = ref.port
+            else:
+                ref = None
+                raw_scheme = url.raw_scheme
+                raw_host = url.raw_host
+                port = url.port
             if raw_scheme in (b"http", b"https", b"ws", b"wss") and not raw_host:
                 raise LocalProtocolError("Request URL is missing a host.")
-            port = url.port
             if port is not None and not (0 <= port <= 65535):
                 raise ConnectError(f"Invalid port: {port}")
             if self._proxy_port is not None and not (0 <= self._proxy_port <= 65535):
@@ -1481,7 +1521,13 @@ class AsyncHTTPTransport(AsyncBaseTransport):
                 strip_sni_hostname=self._proxy_scheme == "https",
             )
             raw_headers = request.headers.raw
-            raw_path = url.raw_path
+            if ref is not None:
+                raw_path_str = ref.path or "/"
+                if ref.query is not None:
+                    raw_path_str = f"{raw_path_str}?{ref.query}"
+                raw_path = raw_path_str.encode("ascii")
+            else:
+                raw_path = url.raw_path
             target = extensions["target"] if "target" in extensions else raw_path
             has_proxy_auth = _validate_outbound_http_request(
                 request.method, target, raw_headers
@@ -1491,10 +1537,10 @@ class AsyncHTTPTransport(AsyncBaseTransport):
             ):
                 raw_headers = _strip_proxy_authorization(raw_headers)
             req_content: typing.AsyncIterable[bytes]
-            if type(request.stream) is ByteStream:
-                req_content = request.stream
+            if is_bytestream:
+                req_content = req_stream
             else:
-                tracked_stream = _TrackedAsyncRequestStream(request.stream)
+                tracked_stream = _TrackedAsyncRequestStream(req_stream)
                 req_content = tracked_stream
             req = _build_httpcore_request(
                 self._httpcore_request,

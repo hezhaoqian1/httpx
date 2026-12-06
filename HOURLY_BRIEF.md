@@ -1,6 +1,6 @@
 # HTTPX Hardening Lab — Executive Overview & Hourly Brief
 
-- **Updated**: `2026-12-07 02:57 +08:00` | **Branch**: `ai-lab/httpx-hardening` (base `encode/httpx@e347fb5`, HTTPX `0.29.0`; **334 commits** ahead of `e347fb5`, **5,463 passed / 1 skipped / 8 deselected / 0 failed** offline; synced with `github/ai-lab/httpx-hardening` + **104/104** `upstream/*` pushed to `github` fork, never `origin`)
+- **Updated**: `2026-12-07 05:06 +08:00` | **Branch**: `ai-lab/httpx-hardening` (base `encode/httpx@e347fb5`, HTTPX `0.29.0`; **336 commits** ahead of `e347fb5`, **5,471 passed / 1 skipped / 8 deselected / 0 failed** offline; synced with `github/ai-lab/httpx-hardening` + **104/104** `upstream/*` pushed to `github` fork, never `origin`)
 - **Quality Gate**: Every commit passes `ruff format --diff`, `ruff check`, `mypy --strict` (**5 typed / 0 bare `# type: ignore`** in `httpx/`), single-process `pytest` + **100% stmt+branch coverage** on modified/lab lines, AND explicit independent read-only reviewer `VERDICT: APPROVE`.
 
 > ## Executive Summary (Relative to Upstream `encode/httpx@e347fb5`)
@@ -851,7 +851,8 @@ Completed all **5** Wave 24 security PRs (`PR-49A..PR-49E`, resolving all **9** 
   1. *(DONE — see Section 7B below)* Focused read-only Redirect & Auth audit + Post-Wave-44 4-category audit (`PR-71E`, `PR-71F`, `PR-71G`).
   2. *(DONE — see Section 7B below)* Cut, verified, reviewed, and pushed 4 new standalone single-fix `upstream/*` branches (`#101..#104`, total **104/104** on `github`).
   3. *(DONE — see Section 7B Parts D–G below)* Paired-benchmarked Sync `Client` keep-alive + shared Async hot-path wave (`PR-72A` `3d7fe4c` → `PR-72B` `4bc792a` → `PR-72C` `08d99f5`) + updated `httpx` vs `requests 2.34.2` & `aiohttp 3.14.5` loopback comparison.
-  4. *(NEXT — `PR-73`)* Allocation profiling (`tracemalloc` + bytecode audit) on `Client.send` / `AsyncClient.send` hot path (lock behavioral contracts first, then paired `process_time()` + `perf_counter()` benchmarks).
+  4. *(DONE — `PR-73A` `e0b6fff` pushed!)* `Client.send()` / `AsyncClient.send()` allocation audit + per-item dual-clock ablation (kept top 3, dropped 2 low-signal/regressing items).
+  5. *(NEXT)* Fresh 4-category audit (`fe2c5d4a`) remediations (if any) → Connection pool `acquire`/`release` path profiling (strictly documenting `httpcore` layer without modifying `venv/`, optimizing only proven `httpx/` bottlenecks).
 
 ## 7B. Wave 45: Redirect/Auth & Post-Wave-44 Quality Audits (`PR-71E..G`), Standalone Upstream Branches `#101..#104`, & `PR-72A..C` Sync Keep-Alive Hot-Path Wave — COMPLETE & PUSHED
 - **Pushed to `github/ai-lab/httpx-hardening`**: Code HEAD **`08d99f5`** (**`5,463 passed / 1 skipped / 8 deselected / 0 failed`** single-process offline, `mypy --strict` 0 issues across 25 files, 0 bare `# type: ignore` in `httpx/`, 100% stmt+branch on modified & new test lines, `7a97d618` `VERDICT: APPROVE` on every PR).
@@ -946,5 +947,29 @@ Completed all **5** Wave 24 security PRs (`PR-49A..PR-49E`, resolving all **9** 
 | `async_stream_2mb_plain` | `aiohttp 3.14.5` | `74,271.1 us` (`28.2 MB/s`) | `15,703.7 us` (`133.6 MB/s`) | `4.73x` *(throttled)* |
 | `async_stream_2mb_gzip` | `aiohttp 3.14.5` | `57,214.1 us` (`36.6 MB/s`) | `34,959.3 us` (`60.0 MB/s`) | `1.64x` *(throttled)* |
 | `async_multipart_upload_256k` | `aiohttp 3.14.5` | `29,891.8 us` (`8.8 MB/s`) | `8,690.4 us` (`30.2 MB/s`) | `3.44x` *(throttled)* |
+
+## 7C. Wave 46: `Client.send()` / `AsyncClient.send()` Allocation Audit & `PR-73A` (Top-3 Ablation-Proven Fixes) — COMPLETE & PUSHED
+- **Pushed to `github/ai-lab/httpx-hardening`**: Code HEAD **`e0b6fff`** (**`5,471 passed / 1 skipped / 8 deselected / 0 failed`** single-process offline, `ruff` clean, `mypy --strict` 0 issues across 25 files, 0 `# type: ignore` in `httpx/`, `test_pr73a` `480/480` stmts & `26/26` branches = 100%, all `113` changed lines in `httpx/` 0 miss / 0 branch miss, read-only reviewer `69e1aeb9` `VERDICT: APPROVE (v2)` after catching and fixing `Response.read()`/`close()` walrus single-read TOCTOU and `_send_single_request` `try/finally` stream cleanup when `@request.setter` raises).
+- **Per-Item 5-Round Dual-Clock Ablation (`1f035be`, `N_sync=20k [0.78us CPU tick]`, `N_async=5k [3.13us tick]`)**:
+  - **Kept (Top 3)**:
+    1. **Break 16-obj `Response <-> Bound(Sync|Async)Stream` reference cycle (`._response = None` on close)**: Sync GC runs (20k reqs) **`305 → 0`** (GET/POST), **`258 → 0`** (stream); leaked past refcount **`1,385.8 → 2.5 B/req` (`-99.8%`)**, **`16.00 → 0.00` objs/req**; `sync_send_get` CPU **`46.09 → 44.53 us` (`-3.4%`)**.
+    2. **Inline `try/except RequestError` replacing hot-path `with request_context(...)`**: `sync_send_get` CPU **`46.09 → 44.53 us` (`-3.4%`)** / wall **`-7.3%`**, `sync_send_post` CPU **`44.53 → 42.97 us` (`-3.5%`)**; eliminates 2× (Sync) / 3× (Async) 40 B context allocs/req.
+    3. **Immutable `_IDENTITY_DECODER` singleton (`__slots__ = ()` on `ContentDecoder`/`IdentityDecoder`)**: retained memory **`-64.0 B/req`** (`1,385.8 → 1,321.8 B/req`), `-1.00` GC obj/req, standalone GET GC runs `305 → 282` (`-7.5%`), `sync_send_get` CPU `-1.7%`.
+  - **Dropped (per noise/regression gate)**:
+    - Single-pass `_validate_and_extract_raw_headers` (`+6.8%` GET / `+1.8%` POST / `+9.3%` stream / `+12.0%` async CPU — Python `append()` slower than C-level `Headers.raw` listcomp; reverted 135 lines).
+    - Runtime `typing.cast` removal (within noise across GET/POST/async; reverted to keep diff minimal).
+- **Combined 7-Round Rotating Paired Dual-Clock Benchmark (`1f035be → e0b6fff`, `N_sync=10k [1.56us CPU tick]`, `N_async=5k [3.13us CPU tick]` — 7/7 CPU Green, 0 Leaked Cyclic Objects)**:
+
+| Metric | CPU `process_time()` (`1f035be → e0b6fff`) | Wall `perf_counter()` (`1f035be → e0b6fff`) | GC Runs / Swept Objs |
+|---|---:|---:|---:|
+| `sync_send_get` | `50.000 → 46.875 us` (**`-6.2% / 1.07×`**) | `51.64 → 47.17 us` (**`-8.6%`**) | **`152 → 0`** / **`158,506 → 0`** |
+| `sync_send_stream_close` | `42.188 → 35.938 us` (**`-14.8% / 1.17×`**) | `44.61 → 39.15 us` (**`-12.2%`**) | **`129 → 0`** / **`138,541 → 0`** |
+| `sync_send_post_json` | `51.562 → 45.312 us` (**`-12.1% / 1.14×`**) | `62.50 → 57.14 us` (**`-8.6%`**) | **`152 → 0`** / **`158,487 → 0`** |
+| `sync_get_params_e2e` | `78.125 → 76.562 us` (**`-2.0% / 1.02×`**) | *preempted* (min `97.33 → 92.56 us`) | **`245 → 0`** / **`237,505 → 0`** |
+| `async_send_get` | `81.250 → 75.000 us` (**`-7.7% / 1.08×`**) | `131.09 → 114.40 us` (**`-12.7%`**) | **`89 → 14`** / **`79,460 → 0`** |
+| `async_send_stream_aclose` | `65.625 → 62.500 us` (**`-4.8% / 1.05×`**) | *preempted* (min `79.22 → 70.45 us`) | **`77 → 14`** / **`69,373 → 0`** |
+| `async_send_post_json` | `87.500 → 78.125 us` (**`-10.7% / 1.12×`**) | *preempted* (min `102.80 → 92.56 us`) | **`89 → 14`** / **`79,460 → 0`** |
+| **Leaked Past Refcount** | Sync: **`1,385.82 → 2.53 B/req` (`-99.8%`)** | Sync & Async: **`16.00 → 0.00` objs/req** | **`-100%` cyclic leaks** |
+
 
 

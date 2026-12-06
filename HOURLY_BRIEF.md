@@ -994,6 +994,39 @@ Completed all **5** Wave 24 security PRs (`PR-49A..PR-49E`, resolving all **9** 
      - *Gates*: RED `7 failed, 4 passed` → GREEN `11/11` (`109/109` URL+NO_PROXY suite); `20/20` stmts = `100%`.
   - **Combined `PR-74B.1–3` Final Gates**: `69e1aeb9` v2 **`VERDICT: APPROVE`** (verified R-LDH order symmetry across 24 adversarial probes + 243 URL tests); canonical single-process full offline `pytest`: **`5,542 passed, 1 skipped, 8 deselected, 0 failed` (`671.42s`)**; all 3 commits pushed to `github/ai-lab/httpx-hardening`.
 
+## 7E. Wave 48: Standardized Connection Pool `acquire`/`release` Profiling (`S1–S8` on `3a898a0`, Strictly Read-Only — ZERO `venv/` Edits)
+- **Methodology & Comparability Contract**: Baseline `ai-lab/httpx-hardening@3a898a0`, `Python 3.12.14`, `httpcore 1.0.9`, `h11`, `anyio`, `trust_env=False`, `Timeout(30.0)`, `GET /small` (`64 B` JSON body), `gc.collect()` before each run, dual-clock (`time.process_time()` CPU + `time.perf_counter()` wall + Windows `15.625 ms` CPU tick quantum `15625/N us`), `cProfile` layer attribution (`httpx` vs `httpcore` vs `h11` vs `anyio/asyncio/stdlib`), and `tracemalloc` + `gc.get_stats()`. Tier 1 (`S1–S7`) exercises the real `httpcore.ConnectionPool` / `AsyncConnectionPool` + `HTTP11Connection` over an in-memory mock `NetworkBackend` (zero kernel socket jitter); Tier 2 (`S8a–S8b`) measures real local `asyncio` HTTP/1.1 keep-alive loopback sockets comparing default AnyIO vs opt-in `_AsyncIONetworkBackend`.
+
+| ID | Mode / Backend | `C` | `Limits (max/ka/exp)` | Orig | `N` (`tick`) | CPU (`us/req`) | Wall (`us/req`) | `GC` (`coll`) | Retained (`blk / B`) | `is_read` (`/req`) | `httpx%` | `httpcore%` | `h11%` | `anyio/aio/std%` |
+|---|---|---:|---|---:|---:|---:|---:|---|---|---:|---:|---:|---:|---:|
+| **S1** | Sync Mem | `1` | `100 / 20 / 5s` | `1` | `5,000` (`3.12us`) | `403.1` | `434.0` | `[0,0,0]` (`0`) | `83.0 / 5,247` | `2.0` | `17.8%` | `22.2%` | `31.6%` | `28.4%` |
+| **S2** | Sync Mem | `16` | `32 / 32 / 5s` | `1` | `8,000` (`1.95us`) | `1,062.5` | `1,892.0` | `[2,0,0]` (`0`) | `83.0 / 5,248` | `4.0` | `8.9%` | `13.0%` | `13.8%` | `64.2%` *(lock 52.2%)* |
+| **S3** | Sync Mem (Sat) | `32` | `4 / 4 / 5s` | `1` | `6,400` (`2.44us`) | `1,037.6` | `1,486.7` | `[4,0,0]` (`0`) | `83.0 / 5,247` | `4.9` | `17.8%` | `25.6%` | `23.0%` | `33.6%` *(lock 10.9%)* |
+| **S4** | Async Mem (AnyIO) | `1` | `100 / 20 / 5s` | `1` | `5,000` (`3.12us`) | `559.4` | `646.7` | `[0,0,0]` (`0`) | `78.0 / 4,955` | `2.0` | `15.1%` | `20.2%` | `21.0%` | `43.6%` |
+| **S5** | Async Mem (AnyIO) | `16` | `32 / 32 / 5s` | `1` | `8,000` (`1.95us`) | `828.1` | `1,067.9` | `[2,0,0]` (`0`) | `78.0 / 4,954` | `35.4` | `11.8%` | `34.8%` | `15.6%` | `37.8%` |
+| **S6** | Async Mem (Sat) | `64` | `8 / 8 / 5s` | `1` | `6,400` (`2.44us`) | `920.4` | `1,149.7` | `[9,0,0]` (`0`) | `78.0 / 4,953` | `11.9` | `10.4%` | `40.1%` | `13.4%` | `36.1%` |
+| **S7-S1** | Sync Mem (100 orig) | `1` | `200 / 100 / 30s` | `100` | `3,000` (`5.21us`) | `4,994.8` | `10,544.2` | `[0,0,0]` (`0`) | — | `200.0` | `2.7%` | **`90.4%`** | `2.6%` | `4.3%` |
+| **S7-S16** | Sync Mem (100 orig) | `16` | `200 / 100 / 30s` | `100` | `3,000` (`5.21us`) | `4,807.3` | `8,381.7` | `[1,0,0]` (`0`) | — | `199.4` | `3.2%` | **`88.0%`** | `2.7%` | `6.1%` |
+| **S7-A1** | Async Mem (100 orig) | `1` | `200 / 100 / 30s` | `100` | `3,000` (`5.21us`) | `4,854.2` | `7,991.8` | `[0,0,0]` (`0`) | — | `200.0` | `2.0%` | **`87.3%`** | `2.6%` | `8.1%` |
+| **S7-A16** | Async Mem (100 orig) | `16` | `200 / 100 / 30s` | `100` | `3,000` (`5.21us`) | `4,416.7` | `5,327.4` | `[2,0,0]` (`0`) | — | `184.5` | `2.4%` | **`85.8%`** | `3.6%` | `8.2%` |
+| **S8a-def** | Async Loopback AnyIO | `1` | `100 / 20 / 5s` | `1` | `1,000` (`15.6us`) | `1,101.6` | `1,265.1` | `[0,0,0]` (`0`) | `80.3 / 5,104` | `2.0` | `11.1%` | `14.6%` | `15.3%` | `59.0%` |
+| **S8a-opt** | Async Loopback `_AsyncIO` | `1` | `100 / 20 / 5s` | `1` | `1,000` (`15.6us`) | **`945.3`** (`-14.2%`) | **`1,062.3`** (`-16.0%`) | `[0,0,0]` (`0`) | `80.2 / 5,101` | `2.0` | `13.9%` | `14.1%` | `16.4%` | `55.6%` |
+| **S8b-def** | Async Loopback AnyIO | `16` | `32 / 32 / 5s` | `1` | `1,600` (`9.77us`) | `2,880.9` | `8,499.0` | `[2,0,0]` (`0`) | `80.2 / 5,105` | `25.7` | `6.2%` | `26.1%` | `8.8%` | `58.9%` |
+| **S8b-opt** | Async Loopback `_AsyncIO` | `16` | `32 / 32 / 5s` | `1` | `1,600` (`9.77us`) | **`2,558.6`** (`-11.2%`) | **`5,600.1`** (`-34.1%`) | `[2,0,0]` (`0`) | `80.2 / 5,115` | `25.7` | `11.2%` | `28.6%` | `10.3%` | `49.9%` |
+
+- **Document-Only `httpcore 1.0.9`-Layer Findings (ZERO edits to `venv/`, upstreamable via `benchmarks/lab/patches/httpcore_o1_connection_pool.patch`)**:
+  1. **`O(N²)` idle-eviction bug + false eviction churn** (`httpcore/_sync/connection_pool.py:293-295` & `_async/connection_pool.py:293-295`): `len([c.is_idle() for c in self._connections])` omits `if c.is_idle()`, invoking `is_idle()` **`20,300×/req`** in `S7` (`85.8–90.4%` of total CPU; **`12.4×`** Sync / **`8.7×`** Async slowdown vs `S1`/`S4`) and causing false eviction reconnect churn in `S7-S16`.
+  2. **`O(N)` `is_readable` / `select.select()` syscall storm** (`connection_pool.py:288` → `http11.py:274-286`): `200×/req` in `S7`, `35.4×/req` in `S5`, `25.7×/req` in `S8b` (`17.5%` of total CPU in `S8b-def` AnyIO, `8.9%` in `S8b-opt` `_AsyncIO`).
+  3. **`O(R × N)` waiter rescan & `URL.origin` reallocation under saturation** (`connection_pool.py:302-312`, `_models.py:281`): `S6` (`C=64, max=8`) calls `_assign_requests_to_connections` `4.9×/req` (`25.3%` cum CPU) and `is_queued()` `272.2×/req`.
+  4. **3× unconditional `AsyncShieldCancellation()` (including empty `closing == []`) + `17–22×` `sniffio` + eager `anyio.Event()` + 3× `anyio.Lock`** (`_async/connection_pool.py:229,343,412,420`, `_async/connection.py:76`, `_async/http11.py:72,239`): `7–12` `CancelScope`s & `13–18` lock acquisitions per request in `S5`/`S6`.
+  5. **Global Sync `_optional_thread_lock` held across `O(N²)` scan** (`_sync/connection_pool.py:218,225,416`): `52.2%` of thread-time in `S2` (`C=16`) and `10.9%` in `S3` (`C=32`).
+  6. **5× `Trace` + `contextlib` allocations/req** (`_sync/http11.py`, `_async/http11.py`: `~5.9%` CPU in `S1`).
+- **Actionable `httpx/`-Owned Candidates Queued for `PR-75A` (Strict Lock-Behavior-First + Per-Item Dual-Clock/Memory Ablation)**:
+  1. **Detach `ResponseStream._httpcore_stream` / `AsyncResponseStream._httpcore_stream` on `Response` close** (`_models.py`, `_transports/default.py`): breaks `Response -> Bound*Stream -> *ResponseStream -> PoolByteStream -> ConnectionPool` retention (`~5.1 KB / 80 blocks` per retained `Response` + stops pinning closed `httpcore.ConnectionPool`s!).
+  2. **Fused `Response.aread()` inline close + skip exhausted native `AsyncGenerator` `_aclose_stream_iter`** (`_models.py`): brings Async `aread()` to 1:1 parity with Sync `Response.read()` (`aclose()` is currently `13.0–17.1%` cum CPU across `S4`/`S5`/`S6`/`S8a`).
+  3. **`_AsyncIOStream` hot-path trim** (`_transports/_asyncio_backend.py`): check `info == "is_readable"` first, cache `_sock`, module-level `_POLL_FACTORY`, fast-path positive-float timeout + lazy `deadline` in `write()` (only when `proto.writing_paused`).
+
+
 
 
 

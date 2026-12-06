@@ -41,8 +41,8 @@ from ._decoders import SUPPORTED_DECODERS
 from ._exceptions import (
     InvalidURL,
     RemoteProtocolError,
+    RequestError,
     TooManyRedirects,
-    request_context,
 )
 from ._models import (
     _ASCII_COMPATIBLE_ENCODINGS,
@@ -473,15 +473,18 @@ class BoundSyncStream(SyncByteStream):
         self, stream: SyncByteStream, response: Response, start: float
     ) -> None:
         self._stream = stream
-        self._response = response
+        self._response: Response | None = response
         self._start = start
 
     def __iter__(self) -> typing.Iterator[bytes]:
         return iter(self._stream)
 
     def close(self) -> None:
-        elapsed = time.perf_counter() - self._start
-        self._response.elapsed = datetime.timedelta(seconds=elapsed)
+        response = self._response
+        if response is not None:
+            self._response = None
+            elapsed = time.perf_counter() - self._start
+            response.elapsed = datetime.timedelta(seconds=elapsed)
         self._stream.close()
 
 
@@ -495,15 +498,18 @@ class BoundAsyncStream(AsyncByteStream):
         self, stream: AsyncByteStream, response: Response, start: float
     ) -> None:
         self._stream = stream
-        self._response = response
+        self._response: Response | None = response
         self._start = start
 
     def __aiter__(self) -> typing.AsyncIterator[bytes]:
         return self._stream.__aiter__()
 
     async def _aclose_unshielded(self) -> None:
-        elapsed = time.perf_counter() - self._start
-        self._response.elapsed = datetime.timedelta(seconds=elapsed)
+        response = self._response
+        if response is not None:
+            self._response = None
+            elapsed = time.perf_counter() - self._start
+            response.elapsed = datetime.timedelta(seconds=elapsed)
         stream = self._stream
         if (
             type(stream) is AsyncResponseStream
@@ -516,8 +522,11 @@ class BoundAsyncStream(AsyncByteStream):
             await stream.aclose()
 
     async def aclose(self) -> None:
-        elapsed = time.perf_counter() - self._start
-        self._response.elapsed = datetime.timedelta(seconds=elapsed)
+        response = self._response
+        if response is not None:
+            self._response = None
+            elapsed = time.perf_counter() - self._start
+            response.elapsed = datetime.timedelta(seconds=elapsed)
         await self._stream.aclose()
 
     _httpx_builtin_aclose = aclose
@@ -2135,14 +2144,17 @@ class Client(BaseClient):
             )
 
         try:
-            with request_context(request=request):
-                response = transport.handle_request(request)
-        except BaseException:
-            if getattr(transport.handle_request, "__func__", None) not in (
-                HTTPTransport.handle_request,
-                WSGITransport.handle_request,
-            ):
-                _close_request_stream_on_error(request.stream)
+            response = transport.handle_request(request)
+        except BaseException as exc:
+            try:
+                if isinstance(exc, RequestError):
+                    exc.request = request
+            finally:
+                if getattr(transport.handle_request, "__func__", None) not in (
+                    HTTPTransport.handle_request,
+                    WSGITransport.handle_request,
+                ):
+                    _close_request_stream_on_error(request.stream)
             raise
 
         if type(response) is not Response and not isinstance(response, Response):
@@ -3186,14 +3198,17 @@ class AsyncClient(BaseClient):
             )
 
         try:
-            with request_context(request=request):
-                response = await transport.handle_async_request(request)
-        except BaseException:
-            if getattr(transport.handle_async_request, "__func__", None) not in (
-                AsyncHTTPTransport.handle_async_request,
-                ASGITransport.handle_async_request,
-            ):
-                await _aclose_request_stream_on_error(request.stream)
+            response = await transport.handle_async_request(request)
+        except BaseException as exc:
+            try:
+                if isinstance(exc, RequestError):
+                    exc.request = request
+            finally:
+                if getattr(transport.handle_async_request, "__func__", None) not in (
+                    AsyncHTTPTransport.handle_async_request,
+                    ASGITransport.handle_async_request,
+                ):
+                    await _aclose_request_stream_on_error(request.stream)
             raise
 
         if type(response) is not Response and not isinstance(response, Response):

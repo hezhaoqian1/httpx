@@ -48,6 +48,8 @@ def _bound_decode_limit(max_length: int) -> int:
 
 
 class ContentDecoder:
+    __slots__ = ()
+
     def decode(self, data: bytes) -> bytes:
         raise NotImplementedError()  # pragma: no cover
 
@@ -64,6 +66,8 @@ class IdentityDecoder(ContentDecoder):
     """
     Handle unencoded data.
     """
+
+    __slots__ = ()
 
     def decode(self, data: bytes) -> bytes:
         return data

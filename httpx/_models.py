@@ -39,6 +39,7 @@ from ._exceptions import (
     CookieConflict,
     HTTPStatusError,
     InvalidURL,
+    RequestError,
     RequestNotRead,
     ResponseNotRead,
     StreamClosed,
@@ -119,6 +120,8 @@ _LINK_OWS_COMMA = _LINK_OWS + ","
 _T = typing.TypeVar("_T")
 _SHIELDED_CLOSE_TIMEOUT: float = 1.0
 _anyio: typing.Any = None
+_BUILTIN_IDENTITY_DECODER: typing.Any = IdentityDecoder
+_IDENTITY_DECODER: ContentDecoder = IdentityDecoder()
 _BYTESTREAM_BUILTIN_CLOSE = ByteStream.close
 _BYTESTREAM_BUILTIN_ACLOSE = ByteStream.aclose
 _BOUND_SYNC_STREAM_CLS: typing.Any = None
@@ -2044,10 +2047,18 @@ class Response:
                     if header_key == b"content-encoding":
                         break
                 else:
-                    self._decoder: ContentDecoder = IdentityDecoder()
+                    self._decoder: ContentDecoder = (
+                        _IDENTITY_DECODER
+                        if IdentityDecoder is _BUILTIN_IDENTITY_DECODER
+                        else IdentityDecoder()
+                    )
                     return self._decoder
             elif "content-encoding" not in headers:
-                self._decoder = IdentityDecoder()
+                self._decoder = (
+                    _IDENTITY_DECODER
+                    if IdentityDecoder is _BUILTIN_IDENTITY_DECODER
+                    else IdentityDecoder()
+                )
                 return self._decoder
 
             decoders: list[ContentDecoder] = []
@@ -2072,7 +2083,11 @@ class Response:
             elif len(decoders) > 1:
                 self._decoder = MultiDecoder(children=decoders)
             else:
-                self._decoder = IdentityDecoder()
+                self._decoder = (
+                    _IDENTITY_DECODER
+                    if IdentityDecoder is _BUILTIN_IDENTITY_DECODER
+                    else IdentityDecoder()
+                )
 
         return self._decoder
 
@@ -2418,7 +2433,8 @@ class Response:
                     decoder = self._get_content_decoder()
                     self.is_stream_consumed = True
                     self._num_bytes_downloaded = 0
-                    with request_context(request=self._request):
+                    req_ctx = self._request
+                    try:
                         bound_stream: typing.Any = None
                         stream_obj: typing.Any = self.stream
                         if (
@@ -2481,6 +2497,7 @@ class Response:
                                             chunks.append(flushed_chunk)
                                 finally:
                                     _close_stream_iter(iter_target, stream_iter)
+                                bound_resp: typing.Any = None
                                 expected_stream = (
                                     bound_stream
                                     if bound_stream is not None
@@ -2504,19 +2521,21 @@ class Response:
                                             and _BOUND_SYNC_STREAM_CLS.close
                                             is _BOUND_SYNC_STREAM_BUILTIN_CLOSE
                                             and "close" not in bound_stream.__dict__
-                                            and type(bound_stream._response) is Response
+                                            and type(
+                                                bound_resp := bound_stream._response
+                                            )
+                                            is Response
                                             and Response.elapsed
                                             is _RESPONSE_BUILTIN_ELAPSED
                                         )
                                     )
                                 ):
                                     self.is_closed = True
-                                    if bound_stream is not None:
-                                        bound_stream._response._elapsed = (
-                                            datetime.timedelta(
-                                                seconds=time.perf_counter()
-                                                - bound_stream._start
-                                            )
+                                    if bound_resp is not None:
+                                        bound_stream._response = None
+                                        bound_resp._elapsed = datetime.timedelta(
+                                            seconds=time.perf_counter()
+                                            - bound_stream._start
                                         )
                                     close_fn = getattr(
                                         iter_target, "close", _MISSING_ATTR
@@ -2563,6 +2582,10 @@ class Response:
                                         chunks.append(flushed_chunk)
                             finally:
                                 _close_stream_iter(self.stream, stream_iter)
+                    except RequestError as exc:
+                        if req_ctx is not None:
+                            exc.request = req_ctx
+                        raise
                 finally:
                     if not self.is_closed:
                         self.close()
@@ -2935,7 +2958,7 @@ class Response:
                     stream_type is _BOUND_SYNC_STREAM_CLS
                     and _BOUND_SYNC_STREAM_CLS.close is _BOUND_SYNC_STREAM_BUILTIN_CLOSE
                     and "close" not in stream.__dict__
-                    and type(stream._response) is Response
+                    and type(bound_resp := stream._response) is Response
                     and Response.elapsed is _RESPONSE_BUILTIN_ELAPSED
                 ):
                     inner_stream: typing.Any = stream._stream
@@ -2945,7 +2968,8 @@ class Response:
                         and ByteStream.close is _BYTESTREAM_BUILTIN_CLOSE
                         and "close" not in inner_stream.__dict__
                     ):
-                        stream._response._elapsed = datetime.timedelta(
+                        stream._response = None
+                        bound_resp._elapsed = datetime.timedelta(
                             seconds=time.perf_counter() - stream._start
                         )
                         return
@@ -2956,18 +2980,22 @@ class Response:
                         and inner_stream._iter_gen is None
                         and _MAP_HTTPCORE_EXCEPTIONS_CM is not None
                     ):
-                        stream._response._elapsed = datetime.timedelta(
+                        stream._response = None
+                        bound_resp._elapsed = datetime.timedelta(
                             seconds=time.perf_counter() - stream._start
                         )
                         close_fn = getattr(
                             inner_stream._httpcore_stream, "close", _MISSING_ATTR
                         )
                         if close_fn is not _MISSING_ATTR:
-                            with (
-                                request_context(request=self._request),
-                                _MAP_HTTPCORE_EXCEPTIONS_CM,
-                            ):
-                                close_fn()
+                            req_ctx = self._request
+                            try:
+                                with _MAP_HTTPCORE_EXCEPTIONS_CM:
+                                    close_fn()
+                            except RequestError as exc:
+                                if req_ctx is not None:
+                                    exc.request = req_ctx
+                                raise
                         return
             with request_context(request=self._request):
                 try:
@@ -3132,7 +3160,8 @@ class Response:
                     decoder = self._get_content_decoder()
                     self.is_stream_consumed = True
                     self._num_bytes_downloaded = 0
-                    with request_context(request=self._request):
+                    req_ctx = self._request
+                    try:
                         stream_obj_async: typing.Any = self.stream
                         if (
                             type(stream_obj_async) is _BOUND_ASYNC_STREAM_CLS
@@ -3236,6 +3265,10 @@ class Response:
                                         chunks.append(flushed_chunk)
                             finally:
                                 await _aclose_stream_iter(self.stream, stream_iter)
+                    except RequestError as exc:
+                        if req_ctx is not None:
+                            exc.request = req_ctx
+                        raise
                 finally:
                     await self.aclose()
                 self._content = (
@@ -3605,8 +3638,11 @@ class Response:
                         and ByteStream.aclose is _BYTESTREAM_BUILTIN_ACLOSE
                         and "aclose" not in inner.__dict__
                     ):
-                        elapsed = time.perf_counter() - stream._start
-                        stream._response.elapsed = datetime.timedelta(seconds=elapsed)
+                        bound_resp = stream._response
+                        if bound_resp is not None:
+                            stream._response = None
+                            elapsed = time.perf_counter() - stream._start
+                            bound_resp.elapsed = datetime.timedelta(seconds=elapsed)
                         return
                     if (
                         inner_cls is _ASYNC_RESPONSE_STREAM_CLS
@@ -3618,8 +3654,11 @@ class Response:
                         and "_aclose_unshielded" not in inner.__dict__
                         and _MAP_HTTPCORE_EXCEPTIONS_CM is not None
                     ):
-                        elapsed = time.perf_counter() - stream._start
-                        stream._response.elapsed = datetime.timedelta(seconds=elapsed)
+                        bound_resp = stream._response
+                        if bound_resp is not None:
+                            stream._response = None
+                            elapsed = time.perf_counter() - stream._start
+                            bound_resp.elapsed = datetime.timedelta(seconds=elapsed)
                         aiter_gen = inner._aiter_gen
                         if aiter_gen is not None and not getattr(
                             aiter_gen, "ag_running", False
@@ -3631,7 +3670,8 @@ class Response:
                         aclose_fn = getattr(httpcore_stream, "aclose", None)
                         if aiter_gen is None and aclose_fn is None:
                             return
-                        with request_context(request=self._request):
+                        req_ctx = self._request
+                        try:
                             with _shield_cancellation():
                                 try:
                                     if aiter_gen is not None:
@@ -3640,6 +3680,10 @@ class Response:
                                     if aclose_fn is not None:
                                         with _MAP_HTTPCORE_EXCEPTIONS_CM:
                                             await aclose_fn()
+                        except RequestError as exc:
+                            if req_ctx is not None:
+                                exc.request = req_ctx
+                            raise
                         return
             with request_context(request=self._request):
                 try:

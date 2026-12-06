@@ -971,5 +971,29 @@ Completed all **5** Wave 24 security PRs (`PR-49A..PR-49E`, resolving all **9** 
 | `async_send_post_json` | `87.500 → 78.125 us` (**`-10.7% / 1.12×`**) | *preempted* (min `102.80 → 92.56 us`) | **`89 → 14`** / **`79,460 → 0`** |
 | **Leaked Past Refcount** | Sync: **`1,385.82 → 2.53 B/req` (`-99.8%`)** | Sync & Async: **`16.00 → 0.00` objs/req** | **`-100%` cyclic leaks** |
 
+## 7D. Wave 47: Post-`PR-73A` 4-Category Audit (`fe2c5d4a`) & Full Remediation (`PR-74A` + Atomic `PR-74B.1..3`) — COMPLETE & PUSHED
+- **Audit Scope (`fe2c5d4a`, read-only on `0b0bfd4`)**:
+  - **Category 1 (Cross-Origin Redirect Auth / Cookie / Body Header Leaks)**: **0 genuine bugs found** across 20 redirect/URL encodings, 15 body headers, Digest/Basic/Cookies/`Proxy-Authorization`.
+  - **Categories 2 & 3 (Exception/Error Stream Leaks & Sync/Async Parity)**: **5 genuine bugs (`2.1`, `2.2`, `2.3`/`3.1`, `2.4`, `3.2`)** — all 5/5 remediated RED-first in **`PR-74A` (`874426f`)**.
+  - **Category 4 (URL Parsing & Normalization)**: **3 genuine P2 bugs (`4.1`, `4.2`, `4.3`)** + 1 bonus RFC 5891 §4.2.3.1 R-LDH order-symmetry finding caught by reviewer `69e1aeb9` — all remediated one-by-one RED-first with explicit RFC 3986 / WHATWG / RFC 5890–5892 grounding in 3 atomic commits (**`PR-74B.1..3`**, `eba8784`, `5df1382`, `3bc95f1`).
+- **Pushed Commits on `github/ai-lab/httpx-hardening` (`874426f`..`3bc95f1`, all `ruff` clean, `mypy --strict` 0 issues across 25 files, 0 `# type: ignore` in `httpx/`, 100% stmt+branch coverage on all new tests & changed `httpx/` lines, `69e1aeb9` `VERDICT: APPROVE`)**:
+  1. **`874426f` (`PR-74A` · Stream Lifecycle & Sync/Async Parity, 7 files, `5,482 passed / 1 skipped / 8 deselected / 0 failed`)**:
+     - Closed non-file-like one-shot `Iterator`/`AsyncIterator` & `_DualIteratorByteStream` idempotently across `HTTPTransport`, `AsyncHTTPTransport`, `WSGITransport`, `ASGITransport`, `Request.read()`/`aread()`, `Client`/`AsyncClient._send_single_request()` (incl. 200 OK & partial 413), and pre-send error cleanup while preserving `test_pr38c` raw exhaustion & file-like `.read()`/`.aread()` contracts; removed duplicate `_get_wsgi_inner_close`/`_get_asgi_inner_aclose`.
+     - Added `Request._mark_stream_closed()` preventing double-close on failed reads and transport subclass LPE.
+     - Isolated `aiter_gen.aclose()` and `httpcore_stream.aclose()` into independent `_shield_cancellation()` scopes when `aiter_gen is not None` (0 extra shield scope when `aiter_gen is None`).
+     - Wrapped `elapsed` assignment in `try ... finally:` in `Bound*Stream` & `Response.aclose()` fast path; used `_MISSING_ATTR` sentinel so explicit `aclose = None` raises `TypeError` matching sync.
+     - *Gates*: RED `11/11 failed` → GREEN `11/11 passed`; `test_pr74a` `549/549` stmts & `24/24` branches = `100%`; `309` changed `httpx/` lines 100%; `69e1aeb9` v2 `APPROVE`.
+  2. **`eba8784` (`PR-74B.1` · Inherited `'//'` Path Disambiguation, `httpx/_urlparse.py` + `test_pr74b1_url_copy_with_double_slash_path.py`)**:
+     - Grounded in RFC 3986 §3.3 / §4.2 & WHATWG URL Standard §4.5: simplified `ParseResult.copy_with()` fallback to `urlparse(str(self), **kwargs)` and disambiguated inherited `'//'` paths to `'/.//...'` when stripping scheme & authority without caller-supplied `path=`/`raw_path=`, while keeping explicit `URL(path="//evil")` and unschemed `URL("////evil")` rejected.
+     - *Gates*: RED `13 failed, 9 passed` → GREEN `22/22` (`189/189` URL suite); `61/61` stmts & `2/2` branches = `100%`; `69e1aeb9` 1,672-case differential probe clean.
+  3. **`5df1382` (`PR-74B.2` · Mixed IDNA-2003/2008 & RFC 5891 §4.2.3.1 R-LDH Symmetry, `httpx/_urlparse.py` + `test_pr74b2_url_mixed_idna_punycode_and_rldh.py`)**:
+     - Grounded in WHATWG §3.5.3 / UTS #46 & RFC 5890–5892: added `_IDNA_DOTS_RE` (`[.\u3002\uff0e\uff61]`) and `_encode_mixed_idna_host()` for IDNA-2003 punycode labels (`xn--n3h`) combined with Unicode separators or IDNA-2008 Unicode labels (`bücher`, `ß`), enforcing strict LDH, non-empty labels, `<= 253` encoded bytes, raw disallowed Unicode rejection, AND RFC 5891 §4.2.3.1 R-LDH (`label[2:4] != "--"` on non-`xn--` ASCII labels) symmetrically in both `_encode_mixed_idna_host()` and `_encode_punycode_host()`.
+     - *Gates*: RED `10 failed, 17 passed` → GREEN `27/27` (`715/715` URL+WHATWG suite); `20/20` stmts = `100%`.
+  4. **`3bc95f1` (`PR-74B.3` · Trailing-Dot IPv4 Literal Validation, `httpx/_urlparse.py` + `test_pr74b3_url_ipv4_trailing_dot_validation.py`)**:
+     - Grounded in RFC 3986 §3.2.2 & WHATWG §3.5.5: extended `IPv4_STYLE_HOSTNAME` to `r"^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+\.?$"` and stripped the optional single trailing dot before `ipaddress.IPv4Address(...)` in both ASCII and post-IDNA branches (rejecting `999.999.999.999.`, `0177.0.0.1.`, `999。999。999。999。`, while preserving valid `127.0.0.1.` and legacy double-dot `127.0.0.1..`).
+     - *Gates*: RED `7 failed, 4 passed` → GREEN `11/11` (`109/109` URL+NO_PROXY suite); `20/20` stmts = `100%`.
+  - **Combined `PR-74B.1–3` Final Gates**: `69e1aeb9` v2 **`VERDICT: APPROVE`** (verified R-LDH order symmetry across 24 adversarial probes + 243 URL tests); canonical single-process full offline `pytest`: **`5,542 passed, 1 skipped, 8 deselected, 0 failed` (`671.42s`)**; all 3 commits pushed to `github/ai-lab/httpx-hardening`.
+
+
 
 

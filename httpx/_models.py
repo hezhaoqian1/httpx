@@ -119,16 +119,22 @@ _LINK_OWS_COMMA = _LINK_OWS + ","
 _T = typing.TypeVar("_T")
 _SHIELDED_CLOSE_TIMEOUT: float = 1.0
 _anyio: typing.Any = None
+_BYTESTREAM_BUILTIN_CLOSE = ByteStream.close
+_BYTESTREAM_BUILTIN_ACLOSE = ByteStream.aclose
 _BOUND_SYNC_STREAM_CLS: typing.Any = None
 _BOUND_SYNC_STREAM_ITER: typing.Any = None
 _BOUND_ASYNC_STREAM_CLS: typing.Any = None
 _BOUND_ASYNC_STREAM_AITER: typing.Any = None
+_BOUND_ASYNC_STREAM_BUILTIN_ACLOSE: typing.Any = None
+_BOUND_ASYNC_STREAM_UNSHIELDED: typing.Any = None
 _RESPONSE_STREAM_CLS: typing.Any = None
 _RESPONSE_STREAM_ITER: typing.Any = None
 _RESPONSE_STREAM_INNER_ITER: typing.Any = None
 _ASYNC_RESPONSE_STREAM_CLS: typing.Any = None
 _ASYNC_RESPONSE_STREAM_AITER: typing.Any = None
 _ASYNC_RESPONSE_STREAM_INNER_AITER: typing.Any = None
+_ASYNC_RESPONSE_STREAM_BUILTIN_ACLOSE: typing.Any = None
+_ASYNC_RESPONSE_STREAM_UNSHIELDED: typing.Any = None
 _MAP_HTTPCORE_EXCEPTIONS_CM: contextlib.AbstractContextManager[None] | None = None
 
 
@@ -138,10 +144,13 @@ def _register_bound_stream_fast_paths(
 ) -> None:
     global _BOUND_SYNC_STREAM_CLS, _BOUND_SYNC_STREAM_ITER
     global _BOUND_ASYNC_STREAM_CLS, _BOUND_ASYNC_STREAM_AITER
+    global _BOUND_ASYNC_STREAM_BUILTIN_ACLOSE, _BOUND_ASYNC_STREAM_UNSHIELDED
     _BOUND_SYNC_STREAM_CLS = bound_sync_cls
     _BOUND_SYNC_STREAM_ITER = bound_sync_cls.__iter__
     _BOUND_ASYNC_STREAM_CLS = bound_async_cls
     _BOUND_ASYNC_STREAM_AITER = bound_async_cls.__aiter__
+    _BOUND_ASYNC_STREAM_BUILTIN_ACLOSE = bound_async_cls._httpx_builtin_aclose
+    _BOUND_ASYNC_STREAM_UNSHIELDED = bound_async_cls._aclose_unshielded
 
 
 def _register_response_stream_fast_paths(
@@ -152,12 +161,15 @@ def _register_response_stream_fast_paths(
     global _RESPONSE_STREAM_CLS, _RESPONSE_STREAM_ITER, _RESPONSE_STREAM_INNER_ITER
     global _ASYNC_RESPONSE_STREAM_CLS, _ASYNC_RESPONSE_STREAM_AITER
     global _ASYNC_RESPONSE_STREAM_INNER_AITER, _MAP_HTTPCORE_EXCEPTIONS_CM
+    global _ASYNC_RESPONSE_STREAM_BUILTIN_ACLOSE, _ASYNC_RESPONSE_STREAM_UNSHIELDED
     _RESPONSE_STREAM_CLS = sync_cls
     _RESPONSE_STREAM_ITER = sync_cls.__iter__
     _RESPONSE_STREAM_INNER_ITER = sync_cls._iter
     _ASYNC_RESPONSE_STREAM_CLS = async_cls
     _ASYNC_RESPONSE_STREAM_AITER = async_cls.__aiter__
     _ASYNC_RESPONSE_STREAM_INNER_AITER = async_cls._aiter
+    _ASYNC_RESPONSE_STREAM_BUILTIN_ACLOSE = async_cls._httpx_builtin_aclose
+    _ASYNC_RESPONSE_STREAM_UNSHIELDED = async_cls._aclose_unshielded
     _MAP_HTTPCORE_EXCEPTIONS_CM = map_exc
 
 
@@ -172,6 +184,9 @@ def _shield_cancellation(
     limit = _SHIELDED_CLOSE_TIMEOUT if timeout is None else timeout
     scope: anyio.CancelScope = _anyio.move_on_after(limit, shield=True)
     return scope
+
+
+_DEFAULT_SHIELD_CANCELLATION = _shield_cancellation
 
 
 class _closing_iter(typing.Generic[_T]):
@@ -2614,6 +2629,14 @@ class Response:
                 self._active_stream_iter = None
             else:
                 active_iter = None
+            if active_iter is None:
+                stream: typing.Any = self.stream
+                if (
+                    type(stream) is ByteStream
+                    and ByteStream.close is _BYTESTREAM_BUILTIN_CLOSE
+                    and "close" not in stream.__dict__
+                ):
+                    return
             with request_context(request=self._request):
                 try:
                     if active_iter is not None:
@@ -3207,18 +3230,81 @@ class Response:
                 self._active_stream_aiter = None
             else:
                 active_iter = None
+            stream: typing.Any = self.stream
+            stream_cls = type(stream)
+            if (
+                active_iter is None
+                and _shield_cancellation is _DEFAULT_SHIELD_CANCELLATION
+            ):
+                if (
+                    stream_cls is ByteStream
+                    and ByteStream.aclose is _BYTESTREAM_BUILTIN_ACLOSE
+                    and "aclose" not in stream.__dict__
+                ):
+                    return
+                if (
+                    stream_cls is _BOUND_ASYNC_STREAM_CLS
+                    and _BOUND_ASYNC_STREAM_CLS.aclose
+                    is _BOUND_ASYNC_STREAM_BUILTIN_ACLOSE
+                    and _BOUND_ASYNC_STREAM_CLS._aclose_unshielded
+                    is _BOUND_ASYNC_STREAM_UNSHIELDED
+                    and "aclose" not in stream.__dict__
+                    and "_aclose_unshielded" not in stream.__dict__
+                ):
+                    inner: typing.Any = stream._stream
+                    inner_cls = type(inner)
+                    if (
+                        inner_cls is ByteStream
+                        and ByteStream.aclose is _BYTESTREAM_BUILTIN_ACLOSE
+                        and "aclose" not in inner.__dict__
+                    ):
+                        elapsed = time.perf_counter() - stream._start
+                        stream._response.elapsed = datetime.timedelta(seconds=elapsed)
+                        return
+                    if (
+                        inner_cls is _ASYNC_RESPONSE_STREAM_CLS
+                        and _ASYNC_RESPONSE_STREAM_CLS.aclose
+                        is _ASYNC_RESPONSE_STREAM_BUILTIN_ACLOSE
+                        and _ASYNC_RESPONSE_STREAM_CLS._aclose_unshielded
+                        is _ASYNC_RESPONSE_STREAM_UNSHIELDED
+                        and "aclose" not in inner.__dict__
+                        and "_aclose_unshielded" not in inner.__dict__
+                        and _MAP_HTTPCORE_EXCEPTIONS_CM is not None
+                    ):
+                        elapsed = time.perf_counter() - stream._start
+                        stream._response.elapsed = datetime.timedelta(seconds=elapsed)
+                        aiter_gen = inner._aiter_gen
+                        if aiter_gen is not None and not getattr(
+                            aiter_gen, "ag_running", False
+                        ):
+                            inner._aiter_gen = None
+                        else:
+                            aiter_gen = None
+                        httpcore_stream = inner._httpcore_stream
+                        aclose_fn = getattr(httpcore_stream, "aclose", None)
+                        if aiter_gen is None and aclose_fn is None:
+                            return
+                        with request_context(request=self._request):
+                            with _shield_cancellation():
+                                try:
+                                    if aiter_gen is not None:
+                                        await aiter_gen.aclose()
+                                finally:
+                                    if aclose_fn is not None:
+                                        with _MAP_HTTPCORE_EXCEPTIONS_CM:
+                                            await aclose_fn()
+                        return
             with request_context(request=self._request):
                 try:
                     if active_iter is not None:
                         await _aclose_stream_iter(self.stream, active_iter)
                 finally:
                     with _shield_cancellation():
-                        stream = self.stream
-                        stream_cls = type(stream)
                         unshielded = getattr(stream_cls, "_aclose_unshielded", None)
                         if (
                             unshielded is not None
                             and "aclose" not in stream.__dict__
+                            and "_aclose_unshielded" not in stream.__dict__
                             and getattr(stream_cls, "_httpx_builtin_aclose", None)
                             is stream_cls.aclose
                         ):

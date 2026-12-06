@@ -490,6 +490,7 @@ class BoundAsyncStream(AsyncByteStream):
         if (
             type(stream) is AsyncResponseStream
             and "aclose" not in stream.__dict__
+            and "_aclose_unshielded" not in stream.__dict__
             and AsyncResponseStream.aclose is AsyncResponseStream._httpx_builtin_aclose
         ):
             await stream._aclose_unshielded()

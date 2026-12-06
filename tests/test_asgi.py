@@ -222,3 +222,25 @@ async def test_asgi_exc_no_raise():
         response = await client.get("http://www.example.org/")
 
         assert response.status_code == 500
+
+
+@pytest.mark.anyio
+async def test_asgi_server_idna_punycode():
+    seen_servers = []
+
+    async def capture_server(scope, receive, send):
+        seen_servers.append(scope["server"])
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b""})
+
+    transport = httpx.ASGITransport(app=capture_server)
+    async with httpx.AsyncClient(transport=transport) as client:
+        response = await client.get("https://bücher.example:8443/path")
+        assert response.status_code == 200
+        response_ascii = await client.get("http://www.example.org/")
+        assert response_ascii.status_code == 200
+
+    assert seen_servers == [
+        ("xn--bcher-kva.example", 8443),
+        ("www.example.org", None),
+    ]

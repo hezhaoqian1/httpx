@@ -113,7 +113,7 @@ class ASGITransport(AsyncBaseTransport):
             "path": request.url.path,
             "raw_path": request.url.raw_path.split(b"?")[0],
             "query_string": request.url.query,
-            "server": (request.url.host, request.url.port),
+            "server": (request.url.raw_host.decode("ascii"), request.url.port),
             "client": self.client,
             "root_path": self.root_path,
         }

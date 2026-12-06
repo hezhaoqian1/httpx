@@ -844,9 +844,17 @@ def encode_host(host: str) -> str:
 
     # IDNA hostnames
     try:
-        return idna.encode(host.lower()).decode("ascii")
+        encoded = idna.encode(host.lower()).decode("ascii")
     except idna.IDNAError:
         raise InvalidURL(f"Invalid IDNA hostname: {_scrub_host_for_error(host)!r}")
+    if "0" <= encoded[0] <= "9" and IPv4_STYLE_HOSTNAME.match(encoded):
+        try:
+            ipaddress.IPv4Address(encoded)
+        except ipaddress.AddressValueError:
+            raise InvalidURL(
+                f"Invalid IPv4 address: {_scrub_host_for_error(encoded)!r}"
+            )
+    return encoded
 
 
 def normalize_port(port: str | int | None, scheme: str) -> int | None:

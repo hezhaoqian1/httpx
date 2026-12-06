@@ -585,7 +585,6 @@ class URL:
 
         has_scheme = bool(scheme)
         has_authority = bool(userinfo or host or port is not None)
-        validate_path(path, has_scheme=has_scheme, has_authority=has_authority)
         if (
             not has_scheme
             and not has_authority
@@ -595,6 +594,7 @@ class URL:
             # RFC 3986 §4.2: a relative-path reference whose first segment
             # contains ':' must be preceded by './' to avoid scheme smuggling.
             path = "./" + path
+        validate_path(path, has_scheme=has_scheme, has_authority=has_authority)
 
         parsed = _check_url_length(
             _tuple_new(

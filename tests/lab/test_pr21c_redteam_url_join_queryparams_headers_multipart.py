@@ -70,11 +70,13 @@ def test_pr21c_url_join_prevents_base_authority_and_scheme_hijacks() -> None:
     assert colon_parent.host == ""
     assert colon_parent.path == "/c"
 
-    # Relative base cannot smuggle '//' or leading ':' path after dot-segment removal
+    # Relative base cannot smuggle '//' or raw leading ':' path; dot-segment
+    # removal leading to ':' is disambiguated via RFC 3986 §4.2 './' prefix.
     with pytest.raises(httpx.InvalidURL):
         httpx.URL("/a/b").join("..//evil")
     with pytest.raises(httpx.InvalidURL):
-        httpx.URL("page").join("../:foo")
+        httpx.URL("page").join(":foo")
+    assert httpx.URL("page").join("../:foo") == httpx.URL("./:foo")
     assert httpx.URL("a/b").join("../:foo") == httpx.URL("/:foo")
 
     # Relative single-segment base + dot segments per RFC 3986 §5.2.4

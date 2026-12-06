@@ -1838,6 +1838,7 @@ class Client(BaseClient):
                 [sum(1 for r in history if r.has_redirect_location)] if history else [0]
             )
         while True:
+            replaced_streams: list[SyncByteStream | AsyncByteStream] | None = None
             try:
                 if (
                     "timeout" not in request.extensions
@@ -1853,10 +1854,28 @@ class Client(BaseClient):
                 request_hooks = self._event_hooks["request"]
                 if request_hooks:
                     for hook in list(request_hooks):
-                        _invoke_sync_event_hook(hook, request)
+                        prev_stream = request.stream
+                        try:
+                            _invoke_sync_event_hook(hook, request)
+                        finally:
+                            if request.stream is not prev_stream:
+                                if replaced_streams is None:
+                                    replaced_streams = []
+                                replaced_streams.append(prev_stream)
             except BaseException:
-                if isinstance(request.stream, SyncByteStream):
-                    _close_request_stream_on_error(request.stream)
+                try:
+                    if isinstance(request.stream, SyncByteStream):
+                        _close_request_stream_on_error(request.stream)
+                finally:
+                    if replaced_streams is not None:
+                        seen_ids = {id(request.stream)}
+                        for prev_stream in reversed(replaced_streams):
+                            prev_id = id(prev_stream)
+                            if prev_id not in seen_ids:
+                                seen_ids.add(prev_id)
+                                _close_sync_request_stream(
+                                    prev_stream, suppress_errors=True
+                                )
                 raise
 
             response = self._send_single_request(request)
@@ -2810,6 +2829,7 @@ class AsyncClient(BaseClient):
                 [sum(1 for r in history if r.has_redirect_location)] if history else [0]
             )
         while True:
+            replaced_streams: list[SyncByteStream | AsyncByteStream] | None = None
             try:
                 if (
                     "timeout" not in request.extensions
@@ -2825,12 +2845,31 @@ class AsyncClient(BaseClient):
                 request_hooks = self._event_hooks["request"]
                 if request_hooks:
                     for hook in list(request_hooks):
-                        await _invoke_async_event_hook(hook, request)
+                        prev_stream = request.stream
+                        try:
+                            await _invoke_async_event_hook(hook, request)
+                        finally:
+                            if request.stream is not prev_stream:
+                                if replaced_streams is None:
+                                    replaced_streams = []
+                                replaced_streams.append(prev_stream)
             except BaseException:
-                if isinstance(request.stream, AsyncByteStream):
-                    await _aclose_request_stream_on_error(request.stream)
-                elif isinstance(request.stream, SyncByteStream):
-                    _close_sync_request_stream(request.stream, suppress_errors=True)
+                try:
+                    if isinstance(request.stream, AsyncByteStream):
+                        with _shield_cancellation():
+                            await _aclose_request_stream_on_error(request.stream)
+                    elif isinstance(request.stream, SyncByteStream):
+                        _close_sync_request_stream(request.stream, suppress_errors=True)
+                finally:
+                    if replaced_streams is not None:
+                        seen_ids = {id(request.stream)}
+                        for prev_stream in reversed(replaced_streams):
+                            prev_id = id(prev_stream)
+                            if prev_id not in seen_ids:
+                                seen_ids.add(prev_id)
+                                await _aclose_async_request_stream(
+                                    prev_stream, suppress_errors=True
+                                )
                 raise
 
             response = await self._send_single_request(request)

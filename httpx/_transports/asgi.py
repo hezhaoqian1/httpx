@@ -388,13 +388,18 @@ class ASGITransport(AsyncBaseTransport):
                 close_calls.append(request.stream.aclose)
                 closed_custom_stream = chunks is request.stream
 
+            async_stream = (
+                request.stream._async_stream
+                if isinstance(request.stream, _DualIteratorByteStream)
+                else request.stream
+            )
             if (
                 not preserve_unconsumed
-                and isinstance(request.stream, AsyncIteratorByteStream)
-                and not request.stream._is_generator
-                and isinstance(request.stream._stream, collections.abc.AsyncIterator)
+                and isinstance(async_stream, AsyncIteratorByteStream)
+                and not async_stream._is_generator
+                and isinstance(async_stream._stream, collections.abc.AsyncIterator)
             ):
-                inner_aclose = getattr(request.stream._stream, "aclose", None)
+                inner_aclose = getattr(async_stream._stream, "aclose", None)
                 if inner_aclose is not None:
                     close_calls.append(inner_aclose)
 

@@ -293,7 +293,7 @@ def _mask_malformed_location_credentials(raw_location: str) -> str:
         auth_start = lead_len + 2
     else:
         sep_idx = stripped.find("://")
-        if sep_idx <= 0 or any(ch in "/?#" for ch in stripped[:sep_idx]):
+        if sep_idx < 0 or any(ch in "/?#" for ch in stripped[:sep_idx]):
             return raw_location
         auth_start = lead_len + sep_idx + 3
 

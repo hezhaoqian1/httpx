@@ -70,10 +70,15 @@ def test_pr21c_url_join_prevents_base_authority_and_scheme_hijacks() -> None:
     assert colon_parent.host == ""
     assert colon_parent.path == "/c"
 
-    # Relative base cannot smuggle '//' or raw leading ':' path; dot-segment
-    # removal leading to ':' is disambiguated via RFC 3986 §4.2 './' prefix.
+    # Relative base cannot smuggle raw '//' or leading ':' path; dot-segment
+    # removal leading to '//' or ':' is disambiguated via '/.' (WHATWG §4.5)
+    # and './' (RFC 3986 §4.2) prefixes respectively.
+    joined_double_slash = httpx.URL("/a/b").join("..//evil")
+    assert joined_double_slash == httpx.URL("/.//evil")
+    assert joined_double_slash.scheme == ""
+    assert joined_double_slash.host == ""
     with pytest.raises(httpx.InvalidURL):
-        httpx.URL("/a/b").join("..//evil")
+        httpx.URL(path="//evil")
     with pytest.raises(httpx.InvalidURL):
         httpx.URL("page").join(":foo")
     assert httpx.URL("page").join("../:foo") == httpx.URL("./:foo")

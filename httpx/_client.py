@@ -546,6 +546,9 @@ def _iter_unshadowed_proxies(
     ]
 
 
+_DIGEST_AUTH_HEADER_KEYS = frozenset((b"authorization", b"proxy-authorization"))
+
+
 def _is_digest_authorization(value: str) -> bool:
     stripped = value.lstrip(" \t")
     if len(stripped) < 6 or stripped[:6].lower() != "digest":
@@ -1335,24 +1338,31 @@ class BaseClient:
         # on a redirected request (even same-origin or HTTP->HTTPS upgrades).
         if ascii_compat:
             if any(
-                item[1] == b"authorization" and _is_digest_authorization_ascii(item[2])
+                item[1] in _DIGEST_AUTH_HEADER_KEYS
+                and _is_digest_authorization_ascii(item[2])
                 for item in headers._list
             ):
                 headers._list = [
                     item
                     for item in headers._list
-                    if item[1] != b"authorization"
+                    if item[1] not in _DIGEST_AUTH_HEADER_KEYS
                     or not _is_digest_authorization_ascii(item[2])
                 ]
                 if not headers._explicit_encoding:
                     headers._encoding = None
         else:
-            auth_key = "authorization".encode(header_encoding)
+            auth_keys = (
+                "authorization".encode(header_encoding),
+                "proxy-authorization".encode(header_encoding),
+            )
             headers._list = [
                 item
                 for item in headers._list
                 if not (
-                    (item[1] == auth_key or item[0].lower() == b"authorization")
+                    (
+                        item[1] in auth_keys
+                        or item[0].lower() in _DIGEST_AUTH_HEADER_KEYS
+                    )
                     and _is_digest_authorization_bytes(item[2], header_encoding)
                 )
             ]

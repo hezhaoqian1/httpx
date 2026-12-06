@@ -585,15 +585,16 @@ class URL:
 
         has_scheme = bool(scheme)
         has_authority = bool(userinfo or host or port is not None)
-        if (
-            not has_scheme
-            and not has_authority
-            and ":" in path.partition("/")[0]
-            and ":" not in raw_path.partition("/")[0]
-        ):
-            # RFC 3986 §4.2: a relative-path reference whose first segment
-            # contains ':' must be preceded by './' to avoid scheme smuggling.
-            path = "./" + path
+        if not has_scheme and not has_authority:
+            if ":" in path.partition("/")[0] and ":" not in raw_path.partition("/")[0]:
+                # RFC 3986 §4.2: a relative-path reference whose first segment
+                # contains ':' must be preceded by './' to avoid scheme smuggling.
+                path = "./" + path
+            elif path.startswith("//") and not raw_path.startswith("//"):
+                # WHATWG URL §4.5 / RFC 3986 §3.3: dot-segment collapse of valid
+                # relative URLs can yield a leading '//'; disambiguate with '/.'
+                # so serializing or re-parsing never smuggles an authority.
+                path = "/." + path
         validate_path(path, has_scheme=has_scheme, has_authority=has_authority)
 
         parsed = _check_url_length(

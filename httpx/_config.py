@@ -5,7 +5,7 @@ import os
 import sys
 import typing
 
-from ._models import Headers, _obfuscate_sensitive_headers
+from ._models import Headers
 from ._types import CertTypes, HeaderTypes, TimeoutTypes
 from ._urls import URL
 
@@ -439,9 +439,7 @@ class Proxy:
         url_str = f"{str(self.url)!r}"
         auth_str = f", auth={auth!r}" if auth else ""
         headers_str = (
-            f", headers={dict(_obfuscate_sensitive_headers(self.headers.items()))!r}"
-            if self.headers
-            else ""
+            f", headers={self.headers._obfuscated_dict()!r}" if self.headers else ""
         )
         return f"Proxy({url_str}{auth_str}{headers_str})"
 

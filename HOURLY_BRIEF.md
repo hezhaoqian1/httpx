@@ -1,6 +1,6 @@
 # HTTPX Hardening Lab — Executive Overview & Hourly Brief
 
-- **Updated**: `2026-12-06 21:16 +08:00` | **Branch**: `ai-lab/httpx-hardening` (base `encode/httpx@e347fb5`, HTTPX `0.29.0`; **326 commits** ahead of `e347fb5`, **5,357 passed / 1 skipped / 8 deselected / 0 failed** offline; synced with `github/ai-lab/httpx-hardening` + 100/100 `upstream/*` pushed to `github` fork, never `origin`)
+- **Updated**: `2026-12-07 02:57 +08:00` | **Branch**: `ai-lab/httpx-hardening` (base `encode/httpx@e347fb5`, HTTPX `0.29.0`; **334 commits** ahead of `e347fb5`, **5,463 passed / 1 skipped / 8 deselected / 0 failed** offline; synced with `github/ai-lab/httpx-hardening` + **104/104** `upstream/*` pushed to `github` fork, never `origin`)
 - **Quality Gate**: Every commit passes `ruff format --diff`, `ruff check`, `mypy --strict` (**5 typed / 0 bare `# type: ignore`** in `httpx/`), single-process `pytest` + **100% stmt+branch coverage** on modified/lab lines, AND explicit independent read-only reviewer `VERDICT: APPROVE`.
 
 > ## Executive Summary (Relative to Upstream `encode/httpx@e347fb5`)
@@ -850,10 +850,11 @@ Completed all **5** Wave 24 security PRs (`PR-49A..PR-49E`, resolving all **9** 
 - **Next Active Focus**:
   1. *(DONE — see Section 7B below)* Focused read-only Redirect & Auth audit + Post-Wave-44 4-category audit (`PR-71E`, `PR-71F`, `PR-71G`).
   2. *(DONE — see Section 7B below)* Cut, verified, reviewed, and pushed 4 new standalone single-fix `upstream/*` branches (`#101..#104`, total **104/104** on `github`).
-  3. *(IN PROGRESS — `PR-72A` pushed!)* Paired-benchmarked Sync `Client` keep-alive + shared Async hot-path wave (`PR-72A` → `PR-72B` → `PR-72C`) + updated `httpx` vs `requests` loopback comparison.
+  3. *(DONE — see Section 7B Parts D–G below)* Paired-benchmarked Sync `Client` keep-alive + shared Async hot-path wave (`PR-72A` `3d7fe4c` → `PR-72B` `4bc792a` → `PR-72C` `08d99f5`) + updated `httpx` vs `requests 2.34.2` & `aiohttp 3.14.5` loopback comparison.
+  4. *(NEXT — `PR-73`)* Allocation profiling (`tracemalloc` + bytecode audit) on `Client.send` / `AsyncClient.send` hot path (lock behavioral contracts first, then paired `process_time()` + `perf_counter()` benchmarks).
 
-## 7B. Wave 45: Redirect/Auth & Post-Wave-44 Quality Audits (`PR-71E..G`), Standalone Upstream Branches `#101..#104`, Pre-`PR-72` Sync Keep-Alive Baseline & `PR-72A`
-- **Pushed to `github/ai-lab/httpx-hardening`**: HEAD `3d7fe4c` (**`5,445 passed / 1 skipped / 8 deselected / 0 failed`** offline, `mypy --strict` 0 issues, 100% stmt+branch on modified & new test lines, `7a97d618` `VERDICT: APPROVE` on every PR).
+## 7B. Wave 45: Redirect/Auth & Post-Wave-44 Quality Audits (`PR-71E..G`), Standalone Upstream Branches `#101..#104`, & `PR-72A..C` Sync Keep-Alive Hot-Path Wave — COMPLETE & PUSHED
+- **Pushed to `github/ai-lab/httpx-hardening`**: Code HEAD **`08d99f5`** (**`5,463 passed / 1 skipped / 8 deselected / 0 failed`** single-process offline, `mypy --strict` 0 issues across 25 files, 0 bare `# type: ignore` in `httpx/`, 100% stmt+branch on modified & new test lines, `7a97d618` `VERDICT: APPROVE` on every PR).
 - **Part A — Focused Redirect/Auth (`e269f2f8`) & Fresh Post-Wave-44 4-Category Audit (`3b6742f9`) Remediations (All Strict RED → GREEN)**:
   - **Perf Fast-Path Audit Result**: `PR-67C` (`params` 224/224 combos, `extract_cookies`), `PR-69A`, `PR-69B`, `PR-69C`, and `PR-68A/B` all passed adversarial live verification with **0 regressions**.
   - `e007f5d` (**PR-71E**, `httpx/_client.py`, `test_pr71e_redirect_headers_and_head_303.py`): Extended `_strip_body_headers` (`Repr-Digest`, `Digest`, `Trailer`, `Content-Disposition`, `Last-Modified` on `301`/`302`/`303` → `GET`, preserving `Want-*-Digest` and `307`/`308`); extended `303 See Other` body/header stripping to `HEAD -> 303 -> HEAD` (closing cross-origin leak & `ASGITransport` `StreamClosed` crash); unified non-ASCII `Headers.encoding` (`cp037`/`utf-16`/`utf-16-le`/`utf-32`) mixed `(bytes, str)` `Authorization` (Digest) & `Host` matching; switched ASCII-compatible `Host` & `Digest` `Authorization` checks to raw bytes (`_is_digest_authorization_ascii`), eliminating `UnicodeDecodeError` on obs-text (`0x80..0xFF`) under explicit `utf-8`/`ascii` (`5,385 passed`).
@@ -893,4 +894,57 @@ Completed all **5** Wave 24 security PRs (`PR-49A..PR-49E`, resolving all **9** 
     - `micro_validate_custom4_guard`: `4.186 (4.13..4.35)` → `4.627 (4.53..4.72) us` (`+0.44 us / +10.5%` micro trade-off from outer exact-`bytes` guard on 9 headers)
     - `sync_e2e_get`: `81.294` → **`78.215 us`** (**`-3.8%` / `1.04×`**) | `sync_e2e_post_json`: `83.704` → **`82.550 us`** (**`-1.4%`**) | `sync_e2e_post_data`: `82.471` → **`79.226 us`** (**`-3.9%`**) | `sync_e2e_custom_guard`: `75.990` → **`73.047 us`** (**`-3.9%`**)
     - `async_e2e_get`: `96.382` → **`93.794 us`** (**`-2.7%`**) | `async_e2e_post_json`: `113.463` → `113.815 us` (`+0.3%`) | `async_e2e_post_data`: `129.169` → **`125.304 us`** (**`-3.0%`**) | `async_e2e_custom_guard`: `103.558` → `104.749 us` (`+1.2%`)
+
+- **Part E — `PR-72B` (`4bc792a`, `httpx/_content.py`, `httpx/_models.py`, `test_pr72b_json_prepare_and_init_fast_paths.py`) — LANDED & PUSHED (`5,450 passed`)**:
+  - Cached `_COMPACT_JSON_ENCODE` (guarded by `json_dumps is _DEFAULT_JSON_DUMPS`), exact `method`/`URL`/`extensions`/empty-body shortcut in `Request.__init__`, generator-free zero-`set` `Request._prepare` for standard keys (`Content-Length`, `Content-Type`, `Transfer-Encoding`), inline `extensions.copy()` / `history.copy()` / `type(default_encoding) is str` in `Response.__init__` (`121/121` stmts, `2/2` branches = 100%, 1st-try `7a97d618` `APPROVE`).
+  - **Idle-CPU 7-Round Rotating Paired Benchmark (`BEFORE=4589a5c → AFTER=4bc792a`, 6/6 micro & 11/12 overall green)**:
+    - `micro_encode_json`: `4.758` → **`3.467 us`** (**`-27.1%` / `1.37×`**) | `micro_encode_json_unicode`: `4.280` → **`2.955 us`** (**`-31.0%` / `1.45×`**)
+    - `micro_request_post_json`: `23.794` → **`18.922 us`** (**`-20.5%` / `1.26×`**) | `micro_request_post_data`: `21.391` → **`19.252 us`** (**`-10.0%` / `1.11×`**)
+    - `micro_request_get`: `11.088` → **`10.737 us`** (**`-3.2%`**) | `micro_response_init_transport`: `2.377` → **`2.184 us`** (**`-8.1%` / `1.09×`**)
+    - `sync_e2e_post_json`: **`-4.0%`** | `sync_e2e_get`: **`-2.5%`** | `sync_e2e_post_data`: `+3.7%` median noise (min `58.28 → 56.53`, max `96.29 → 73.89`)
+    - `async_e2e_post_json`: **`-4.8%`** | `async_e2e_post_data`: **`-13.4%`** | `async_e2e_get`: **`-6.9%`**
+
+- **Part F — `PR-72C` (`08d99f5`, `httpx/_models.py`, `httpx/_client.py`, `httpx/_transports/default.py`, `test_pr72c_sync_keepalive_and_shared_fast_paths.py`) — LANDED & PUSHED (`5,463 passed`)**:
+  - `_COMMON_LOWER_HEADER_BYTES` (25 lowercase ASCII wire names) in `Headers.__init__` list path; direct `headers._list` scan in `Response._get_content_decoder()`; happy-path inline `BoundSyncStream(ResponseStream)` / `ResponseStream` close in `Response.read()` (error paths still map `httpcore` errors with `.request` first before outer `self.close()`, fixing v1 review finding #2 for 1:1 `exc.__context__` parity with `Response.aread()`); standalone `Response.close()` inline fast paths guarded by exact `type(..._response) is Response and Response.elapsed is _RESPONSE_BUILTIN_ELAPSED` (fixing v1 review finding #1 for duck-typed responses like `SimpleNamespace` and subclass `__setattr__`); `_MISSING_ATTR` sentinel matching `hasattr(..., "close")` even when `.close = None`; zero-alloc `is` exact-type short-circuits in `Response.read`/`iter_bytes`/`close`/`aread`/`aiter_bytes`/`aclose`; `_COMMON_SCHEME_BYTES` + exact `URL` `_uri_reference` unwrap with lazy `raw_path` in `HTTPTransport`/`AsyncHTTPTransport`; module-level builtin snapshots (`BaseClient.*`, `Timeout.as_dict`, `Response.has_redirect_location`), inline `build_request` default `headers`/`cookies`/`timeout`, guarded `_set_timeout`, local `int` `redirect_count`, and exact-type `_send_single_request` short-circuits (`691/691` stmts, `54/54` branches = 100%, 394 changed lines across `httpx/` 0 miss / 0 branch miss, `7a97d618` v2 `APPROVE` `ALL_PR72C_V2_PROBES_OK`).
+  - **7-Round Rotating Dual-Clock Paired Benchmark (`_FakePool`, `gc.collect()` before each section; CPU = `time.process_time()`, wall = `time.perf_counter()`)**:
+    - *Windows Timer Quantum Note*: `time.process_time()` ticks at **`15.625 ms` (64 Hz)** on Windows — i.e., `0.781 us/req` quantum at `N=20,000` (micro) and `6.250 us/req` quantum at `N=2,500` (e2e). Preempted async wall-clock spikes (`1,000+ us`) were confirmed pure OS scheduler preemption (`process_time()` stayed tightly `93–206 us`).
+
+| Metric | Isolated `PR-72C` CPU (`4bc792a → 08d99f5`) | Isolated `PR-72C` Wall (`4bc792a → 08d99f5`) | Cumulative `PR-72A+B+C` CPU (`4a34837 → 08d99f5`) | Cumulative `PR-72A+B+C` Wall (`4a34837 → 08d99f5`) |
+|---|---:|---:|---:|---:|
+| `micro_headers_wire_4` | `1.562 → 1.562 us` (min `1.56→0.78`) | `1.734 → 1.569 us` (**`-9.5%`**) | `1.562 → 1.562 us` (max `2.34→1.56`) | `1.702 → 1.550 us` (**`-8.9%`**) |
+| `micro_sync_resp_read_close` | `15.625 → 13.281 us` (**`-15.0%` / `1.18×`**) | `15.261 → 13.895 us` (**`-8.9%`**) | `14.844 → 12.500 us` (**`-15.8%` / `1.19×`**) | `15.585 → 12.934 us` (**`-17.0%` / `1.20×`**) |
+| `sync_keepalive_get_params` | `75.00 → 75.00 us` (max `125→81.25`) | `73.32 → 76.18 us` (`+3.9%`, min `71.25→67.81`) | `75.00 → 68.75 us` (**`-8.3%` / `1.09×`**) | `76.46 → 71.87 us` (**`-6.0%`**) |
+| `sync_keepalive_get_plain` | `68.75 → 68.75 us` (`0.0%`) | `73.95 → 67.64 us` (**`-8.5%`**) | `68.75 → 68.75 us` (range `68.75..81.25→62.50..75.00`) | `72.74 → 67.52 us` (**`-7.2%`**) |
+| `sync_keepalive_post_json` | `81.25 → 81.25 us` (`0.0%`) | `85.97 → 83.02 us` (**`-3.4%`**) | `87.50 → 81.25 us` (**`-7.1%` / `1.08×`**) | `91.57 → 80.30 us` (**`-12.3%` / `1.14×`**) |
+| `sync_keepalive_stream_close` | `62.50 → 68.75 us` (+1 tick; min `56.25→43.75`) | `64.22 → 67.53 us` (min `61.31→59.81`) | `62.50 → 62.50 us` (`0.0%`) | `65.69 → 65.30 us` (**`-0.6%`**, min `63.23→59.26`) |
+| `async_keepalive_get_params` | `118.75 → 106.25 us` (**`-10.5%` / `1.12×`**) | *preempted* (`392.8→162.3`) | `106.25 → 106.25 us` (range `87.5..131.3→81.3..125.0`) | `166.1 → 128.7 us` (min `109.7→98.7`) |
+| `async_keepalive_get_plain` | `131.25 → 143.75 us` (`+9.5%` noise) | *preempted* (min `134.1→108.7`) | `131.25 → 112.50 us` (**`-14.3%` / `1.17×`**) | *preempted* (min `117.4→111.9`) |
+| `async_keepalive_post_json` | `150.00 → 137.50 us` (**`-8.3%` / `1.09×`**) | *preempted* (`569.6→249.4`) | `162.50 → 118.75 us` (**`-26.9%` / `1.37×`**) | *preempted* (min `155.7→136.2`) |
+
+- **Part G — Post-`PR-72A+B+C` Real-Socket Loopback Comparison (`08d99f5` vs `requests 2.34.2` & `aiohttp 3.14.5`, `Python 3.12.14`, `trust_env=False`)**:
+  - **1. Same-Window Rotating Paired Real-Socket Sync Keep-Alive (`5` rotating rounds × `400` reqs, `http.server` `HTTP/1.1` loopback, CPU tick quantum `39.06 us/req` @ `N=400`)**:
+
+| Scenario | Clock | `httpx@4a34837` (Pre-`PR-72`) | `httpx@08d99f5` (Post-`PR-72`) | `PR-72` Delta | `requests 2.34.2` | Ratio (`08d99f5` vs `requests`) |
+|---|---|---:|---:|---:|---:|---:|
+| `GET /small?params` | `perf_counter` (wall) | `868.4 us` | **`844.6 us`** | **`-2.7%`** | `1,251.9 us` | **`0.67x` (`1.48×` faster)** |
+| `GET /small?params` | `process_time` (CPU) | `664.1 us` | **`625.0 us`** | **`-5.9%`** (-1 tick) | `937.5 us` | **`0.67x` (`1.50×` faster)** |
+| `POST /upload (json=)` | `perf_counter` (wall) | `977.9 us` | **`903.8 us`** | **`-7.6%`** | `1,297.9 us` | **`0.70x` (`1.44×` faster)** |
+| `POST /upload (json=)` | `process_time` (CPU) | `742.2 us` | `820.3 us` | `+10.5%` (+2 ticks) | `1,015.6 us` | **`0.81x` (`1.24×` faster)** |
+
+  - **2. Full 10-Scenario `benchmarks/lab/bench_vs_competitors.py --rounds 5 --warmup 1` (`08d99f5`, `backend=default`, 2 MiB gzip wire = `489,267 B`)**:
+    - *Note*: Run occurred during transient Windows wall-clock throttling (an immediate back-to-back `async_keepalive_small` check jumped `5,149 → 13,560 us` for `httpx` and `1,850 → 3,145 us` for `aiohttp`), so cross-timestamp absolute wall-clock numbers should not be compared directly against Part C's quieter `4a34837` snapshot — use the same-window paired table above for before/after comparisons.
+
+| Scenario | Competitor | `httpx@08d99f5` | Competitor | Ratio (`httpx / comp`) |
+|---|---|---:|---:|---:|
+| `sync_keepalive_small` | `requests 2.34.2` | `1,861.3 us` (`537.3/s`) | `3,617.4 us` (`276.4/s`) | **`0.51x` (`1.94×` faster)** |
+| `sync_stream_2mb_plain` | `requests 2.34.2` | `10,677.2 us` (`196.4 MB/s`) | `8,139.0 us` (`257.7 MB/s`) | `1.31x` |
+| `sync_stream_2mb_gzip` | `requests 2.34.2` | `22,493.0 us` (`93.2 MB/s`) | `18,150.3 us` (`115.5 MB/s`) | `1.24x` |
+| `sync_multipart_upload_256k` | `requests 2.34.2` | `7,011.4 us` (`37.4 MB/s`) | `4,469.2 us` (`58.7 MB/s`) | `1.57x` |
+| `async_keepalive_small` | `aiohttp 3.14.5` | `5,149.0 us` (`194.2/s`) | `1,850.0 us` (`540.6/s`) | `2.78x` *(throttled)* |
+| `async_concurrent_pool_8` | `aiohttp 3.14.5` | `11,855.2 us` (`84.4/s`) | `4,028.0 us` (`248.3/s`) | `2.94x` *(throttled)* |
+| `async_concurrent_pool_32` | `aiohttp 3.14.5` | `17,968.1 us` (`55.7/s`) | `4,933.7 us` (`202.7/s`) | `3.64x` *(throttled)* |
+| `async_stream_2mb_plain` | `aiohttp 3.14.5` | `74,271.1 us` (`28.2 MB/s`) | `15,703.7 us` (`133.6 MB/s`) | `4.73x` *(throttled)* |
+| `async_stream_2mb_gzip` | `aiohttp 3.14.5` | `57,214.1 us` (`36.6 MB/s`) | `34,959.3 us` (`60.0 MB/s`) | `1.64x` *(throttled)* |
+| `async_multipart_upload_256k` | `aiohttp 3.14.5` | `29,891.8 us` (`8.8 MB/s`) | `8,690.4 us` (`30.2 MB/s`) | `3.44x` *(throttled)* |
+
 

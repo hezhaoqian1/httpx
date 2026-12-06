@@ -1,3 +1,5 @@
+import typing
+
 import pytest
 
 import httpx
@@ -188,6 +190,73 @@ def test_obfuscate_sensitive_headers(headers, output):
     as_dict = {k: v for k, v in output}
     headers_class = httpx.Headers({k: v for k, v in headers})
     assert repr(headers_class) == f"Headers({as_dict!r})"
+
+
+@pytest.mark.parametrize("encoding", ["cp037", "utf-16", "utf-16-le", "utf-32"])
+def test_headers_repr_obfuscates_non_ascii_encoding(encoding):
+    h_mixed = httpx.Headers(
+        typing.cast(
+            typing.Any,
+            [
+                (b"Proxy-Authorization", "Basic TOPSECRET"),
+                (b"Authorization", "Bearer TOPSECRET2"),
+                ("X-Note", "visible"),
+            ],
+        ),
+        encoding=encoding,
+    )
+    rendered = repr(h_mixed)
+    assert "TOPSECRET" not in rendered
+    assert "TOPSECRET2" not in rendered
+    assert "'proxy-authorization': '[secure]'" in rendered
+    assert "'authorization': '[secure]'" in rendered
+    assert "'x-note': 'visible'" in rendered.lower()
+
+    h_raw = httpx.Headers(
+        [
+            (b"Proxy-Authorization", b"Basic c2VjcmV0"),
+            (b"X-Raw", b"abc"),
+        ],
+        encoding=encoding,
+    )
+    rendered_raw = repr(h_raw)
+    assert "c2VjcmV0" not in rendered_raw
+    assert "'proxy-authorization': '[secure]'" in rendered_raw
+
+    h_dup = httpx.Headers(
+        typing.cast(
+            typing.Any,
+            [
+                ("authorization", "Bearer SECRET_ENC"),
+                (b"Authorization", "Bearer SECRET_RAW"),
+            ],
+        ),
+        encoding=encoding,
+    )
+    rendered_dup = repr(h_dup)
+    assert "SECRET_ENC" not in rendered_dup
+    assert "SECRET_RAW" not in rendered_dup
+    assert (
+        "[('authorization', '[secure]'), ('authorization', '[secure]')]" in rendered_dup
+    )
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "ascii"])
+def test_headers_repr_obs_text_no_decode_error(encoding):
+    h = httpx.Headers(
+        [
+            (b"Authorization", b"Basic \xffSECRET"),
+            (b"Proxy-Authorization", b"Digest \xffPSECRET"),
+            (b"X-Custom\xff", b"val\xff"),
+        ],
+        encoding=encoding,
+    )
+    rendered = repr(h)
+    assert "SECRET" not in rendered
+    assert "PSECRET" not in rendered
+    assert "'authorization': '[secure]'" in rendered
+    assert "'proxy-authorization': '[secure]'" in rendered
+    assert "\ufffd" in rendered
 
 
 @pytest.mark.parametrize(

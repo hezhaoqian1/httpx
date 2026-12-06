@@ -363,6 +363,30 @@ class Headers(typing.MutableMapping[str, str]):
         other_list = [(key, value) for _, key, value in other_headers._list]
         return sorted(self_list) == sorted(other_list)
 
+    def _safe_repr_items(self) -> list[tuple[str, str]]:
+        encoding = self.encoding
+        items: list[tuple[str, str]] = []
+        for raw_key, key, value in self._list:
+            raw_lower = raw_key.lower()
+            if raw_lower.isascii():
+                ascii_key = raw_lower.decode("ascii")
+                if ascii_key in SENSITIVE_HEADERS:
+                    items.append((ascii_key, ""))
+                    continue
+            try:
+                key_str = key.decode(encoding)
+            except UnicodeDecodeError:
+                key_str = key.decode(encoding, errors="replace")
+            if key_str.lower() in SENSITIVE_HEADERS:
+                items.append((key_str, ""))
+                continue
+            try:
+                value_str = value.decode(encoding)
+            except UnicodeDecodeError:
+                value_str = value.decode(encoding, errors="replace")
+            items.append((key_str, value_str))
+        return items
+
     def __repr__(self) -> str:
         class_name = self.__class__.__name__
 
@@ -370,7 +394,7 @@ class Headers(typing.MutableMapping[str, str]):
         if self.encoding != "ascii":
             encoding_str = f", encoding={self.encoding!r}"
 
-        as_list = list(_obfuscate_sensitive_headers(self.multi_items()))
+        as_list = list(_obfuscate_sensitive_headers(self._safe_repr_items()))
         as_dict = dict(as_list)
 
         no_duplicate_keys = len(as_dict) == len(as_list)

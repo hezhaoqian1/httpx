@@ -51,6 +51,7 @@ from ._models import (
     Response,
     _cookie_jar_is_empty,
     _filter_domainless_cookies,
+    _register_bound_stream_fast_paths,
     _scope_cookies_for_url,
     _shield_cancellation,
     _StrictCookieJar,
@@ -501,6 +502,9 @@ class BoundAsyncStream(AsyncByteStream):
         await self._stream.aclose()
 
     _httpx_builtin_aclose = aclose
+
+
+_register_bound_stream_fast_paths(BoundSyncStream, BoundAsyncStream)
 
 
 EventHook = typing.Callable[..., typing.Any]

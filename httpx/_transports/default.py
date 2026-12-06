@@ -84,6 +84,7 @@ from .._models import (
     Response,
     _aclose_stream_iter,
     _close_stream_iter,
+    _register_response_stream_fast_paths,
     _shield_cancellation,
 )
 from .._types import AsyncByteStream, CertTypes, ProxyTypes, SyncByteStream
@@ -1239,6 +1240,11 @@ class AsyncResponseStream(AsyncByteStream):
                         await self._httpcore_stream.aclose()
 
     _httpx_builtin_aclose = aclose
+
+
+_register_response_stream_fast_paths(
+    ResponseStream, AsyncResponseStream, _MAP_HTTPCORE_EXCEPTIONS
+)
 
 
 class AsyncHTTPTransport(AsyncBaseTransport):

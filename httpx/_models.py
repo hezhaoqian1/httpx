@@ -119,6 +119,46 @@ _LINK_OWS_COMMA = _LINK_OWS + ","
 _T = typing.TypeVar("_T")
 _SHIELDED_CLOSE_TIMEOUT: float = 1.0
 _anyio: typing.Any = None
+_BOUND_SYNC_STREAM_CLS: typing.Any = None
+_BOUND_SYNC_STREAM_ITER: typing.Any = None
+_BOUND_ASYNC_STREAM_CLS: typing.Any = None
+_BOUND_ASYNC_STREAM_AITER: typing.Any = None
+_RESPONSE_STREAM_CLS: typing.Any = None
+_RESPONSE_STREAM_ITER: typing.Any = None
+_RESPONSE_STREAM_INNER_ITER: typing.Any = None
+_ASYNC_RESPONSE_STREAM_CLS: typing.Any = None
+_ASYNC_RESPONSE_STREAM_AITER: typing.Any = None
+_ASYNC_RESPONSE_STREAM_INNER_AITER: typing.Any = None
+_MAP_HTTPCORE_EXCEPTIONS_CM: contextlib.AbstractContextManager[None] | None = None
+
+
+def _register_bound_stream_fast_paths(
+    bound_sync_cls: typing.Any,
+    bound_async_cls: typing.Any,
+) -> None:
+    global _BOUND_SYNC_STREAM_CLS, _BOUND_SYNC_STREAM_ITER
+    global _BOUND_ASYNC_STREAM_CLS, _BOUND_ASYNC_STREAM_AITER
+    _BOUND_SYNC_STREAM_CLS = bound_sync_cls
+    _BOUND_SYNC_STREAM_ITER = bound_sync_cls.__iter__
+    _BOUND_ASYNC_STREAM_CLS = bound_async_cls
+    _BOUND_ASYNC_STREAM_AITER = bound_async_cls.__aiter__
+
+
+def _register_response_stream_fast_paths(
+    sync_cls: typing.Any,
+    async_cls: typing.Any,
+    map_exc: contextlib.AbstractContextManager[None],
+) -> None:
+    global _RESPONSE_STREAM_CLS, _RESPONSE_STREAM_ITER, _RESPONSE_STREAM_INNER_ITER
+    global _ASYNC_RESPONSE_STREAM_CLS, _ASYNC_RESPONSE_STREAM_AITER
+    global _ASYNC_RESPONSE_STREAM_INNER_AITER, _MAP_HTTPCORE_EXCEPTIONS_CM
+    _RESPONSE_STREAM_CLS = sync_cls
+    _RESPONSE_STREAM_ITER = sync_cls.__iter__
+    _RESPONSE_STREAM_INNER_ITER = sync_cls._iter
+    _ASYNC_RESPONSE_STREAM_CLS = async_cls
+    _ASYNC_RESPONSE_STREAM_AITER = async_cls.__aiter__
+    _ASYNC_RESPONSE_STREAM_INNER_AITER = async_cls._aiter
+    _MAP_HTTPCORE_EXCEPTIONS_CM = map_exc
 
 
 def _shield_cancellation(
@@ -2126,45 +2166,106 @@ class Response:
                     self.is_stream_consumed = True
                     self._num_bytes_downloaded = 0
                     with request_context(request=self._request):
-                        stream_iter = iter(self.stream)
-                        try:
-                            if type(decoder) is IdentityDecoder:
-                                for raw_stream_bytes in stream_iter:
-                                    raw_chunk = (
-                                        raw_stream_bytes
-                                        if type(raw_stream_bytes) is bytes
-                                        else _snapshot_bytes(raw_stream_bytes)
-                                    )
-                                    self._num_bytes_downloaded += len(raw_chunk)
-                                    if raw_chunk:
-                                        chunks.append(raw_chunk)
-                            else:
-                                for raw_stream_bytes in stream_iter:
-                                    raw_chunk = (
-                                        raw_stream_bytes
-                                        if type(raw_stream_bytes) is bytes
-                                        else _snapshot_bytes(raw_stream_bytes)
-                                    )
-                                    self._num_bytes_downloaded += len(raw_chunk)
-                                    if raw_chunk:
-                                        decoded = decoder.decode(raw_chunk)
-                                        decoded_chunk = (
-                                            decoded
-                                            if type(decoded) is bytes
-                                            else _snapshot_bytes(decoded)
+                        stream_obj: typing.Any = self.stream
+                        if (
+                            type(stream_obj) is _BOUND_SYNC_STREAM_CLS
+                            and _BOUND_SYNC_STREAM_CLS.__iter__
+                            is _BOUND_SYNC_STREAM_ITER
+                            and "__iter__" not in stream_obj.__dict__
+                        ):
+                            stream_obj = stream_obj._stream
+                        if (
+                            type(stream_obj) is _RESPONSE_STREAM_CLS
+                            and _RESPONSE_STREAM_CLS.__iter__ is _RESPONSE_STREAM_ITER
+                            and _RESPONSE_STREAM_CLS._iter
+                            is _RESPONSE_STREAM_INNER_ITER
+                            and "__iter__" not in stream_obj.__dict__
+                            and "_iter" not in stream_obj.__dict__
+                            and _MAP_HTTPCORE_EXCEPTIONS_CM is not None
+                        ):
+                            iter_target: typing.Iterable[bytes] = (
+                                stream_obj._httpcore_stream
+                            )
+                            with _MAP_HTTPCORE_EXCEPTIONS_CM:
+                                stream_iter = iter(iter_target)
+                                try:
+                                    if type(decoder) is IdentityDecoder:
+                                        for raw_stream_bytes in stream_iter:
+                                            raw_chunk = (
+                                                raw_stream_bytes
+                                                if type(raw_stream_bytes) is bytes
+                                                else _snapshot_bytes(raw_stream_bytes)
+                                            )
+                                            self._num_bytes_downloaded += len(raw_chunk)
+                                            if raw_chunk:
+                                                chunks.append(raw_chunk)
+                                    else:
+                                        for raw_stream_bytes in stream_iter:
+                                            raw_chunk = (
+                                                raw_stream_bytes
+                                                if type(raw_stream_bytes) is bytes
+                                                else _snapshot_bytes(raw_stream_bytes)
+                                            )
+                                            self._num_bytes_downloaded += len(raw_chunk)
+                                            if raw_chunk:
+                                                decoded = decoder.decode(raw_chunk)
+                                                decoded_chunk = (
+                                                    decoded
+                                                    if type(decoded) is bytes
+                                                    else _snapshot_bytes(decoded)
+                                                )
+                                                if decoded_chunk:
+                                                    chunks.append(decoded_chunk)
+                                        flushed = decoder.flush()
+                                        flushed_chunk = (
+                                            flushed
+                                            if type(flushed) is bytes
+                                            else _snapshot_bytes(flushed)
                                         )
-                                        if decoded_chunk:
-                                            chunks.append(decoded_chunk)
-                                flushed = decoder.flush()
-                                flushed_chunk = (
-                                    flushed
-                                    if type(flushed) is bytes
-                                    else _snapshot_bytes(flushed)
-                                )
-                                if flushed_chunk:
-                                    chunks.append(flushed_chunk)
-                        finally:
-                            _close_stream_iter(self.stream, stream_iter)
+                                        if flushed_chunk:
+                                            chunks.append(flushed_chunk)
+                                finally:
+                                    _close_stream_iter(iter_target, stream_iter)
+                        else:
+                            stream_iter = iter(self.stream)
+                            try:
+                                if type(decoder) is IdentityDecoder:
+                                    for raw_stream_bytes in stream_iter:
+                                        raw_chunk = (
+                                            raw_stream_bytes
+                                            if type(raw_stream_bytes) is bytes
+                                            else _snapshot_bytes(raw_stream_bytes)
+                                        )
+                                        self._num_bytes_downloaded += len(raw_chunk)
+                                        if raw_chunk:
+                                            chunks.append(raw_chunk)
+                                else:
+                                    for raw_stream_bytes in stream_iter:
+                                        raw_chunk = (
+                                            raw_stream_bytes
+                                            if type(raw_stream_bytes) is bytes
+                                            else _snapshot_bytes(raw_stream_bytes)
+                                        )
+                                        self._num_bytes_downloaded += len(raw_chunk)
+                                        if raw_chunk:
+                                            decoded = decoder.decode(raw_chunk)
+                                            decoded_chunk = (
+                                                decoded
+                                                if type(decoded) is bytes
+                                                else _snapshot_bytes(decoded)
+                                            )
+                                            if decoded_chunk:
+                                                chunks.append(decoded_chunk)
+                                    flushed = decoder.flush()
+                                    flushed_chunk = (
+                                        flushed
+                                        if type(flushed) is bytes
+                                        else _snapshot_bytes(flushed)
+                                    )
+                                    if flushed_chunk:
+                                        chunks.append(flushed_chunk)
+                            finally:
+                                _close_stream_iter(self.stream, stream_iter)
                 finally:
                     self.close()
                 self._content = (
@@ -2672,45 +2773,109 @@ class Response:
                     self.is_stream_consumed = True
                     self._num_bytes_downloaded = 0
                     with request_context(request=self._request):
-                        stream_iter = aiter(self.stream)
-                        try:
-                            if type(decoder) is IdentityDecoder:
-                                async for raw_stream_bytes in stream_iter:
-                                    raw_chunk = (
-                                        raw_stream_bytes
-                                        if type(raw_stream_bytes) is bytes
-                                        else _snapshot_bytes(raw_stream_bytes)
-                                    )
-                                    self._num_bytes_downloaded += len(raw_chunk)
-                                    if raw_chunk:
-                                        chunks.append(raw_chunk)
-                            else:
-                                async for raw_stream_bytes in stream_iter:
-                                    raw_chunk = (
-                                        raw_stream_bytes
-                                        if type(raw_stream_bytes) is bytes
-                                        else _snapshot_bytes(raw_stream_bytes)
-                                    )
-                                    self._num_bytes_downloaded += len(raw_chunk)
-                                    if raw_chunk:
-                                        decoded = decoder.decode(raw_chunk)
-                                        decoded_chunk = (
-                                            decoded
-                                            if type(decoded) is bytes
-                                            else _snapshot_bytes(decoded)
+                        stream_obj_async: typing.Any = self.stream
+                        if (
+                            type(stream_obj_async) is _BOUND_ASYNC_STREAM_CLS
+                            and _BOUND_ASYNC_STREAM_CLS.__aiter__
+                            is _BOUND_ASYNC_STREAM_AITER
+                            and "__aiter__" not in stream_obj_async.__dict__
+                        ):
+                            stream_obj_async = stream_obj_async._stream
+                        if (
+                            type(stream_obj_async) is _ASYNC_RESPONSE_STREAM_CLS
+                            and _ASYNC_RESPONSE_STREAM_CLS.__aiter__
+                            is _ASYNC_RESPONSE_STREAM_AITER
+                            and _ASYNC_RESPONSE_STREAM_CLS._aiter
+                            is _ASYNC_RESPONSE_STREAM_INNER_AITER
+                            and "__aiter__" not in stream_obj_async.__dict__
+                            and "_aiter" not in stream_obj_async.__dict__
+                            and _MAP_HTTPCORE_EXCEPTIONS_CM is not None
+                        ):
+                            iter_target_async: typing.AsyncIterable[bytes] = (
+                                stream_obj_async._httpcore_stream
+                            )
+                            with _MAP_HTTPCORE_EXCEPTIONS_CM:
+                                stream_iter = aiter(iter_target_async)
+                                try:
+                                    if type(decoder) is IdentityDecoder:
+                                        async for raw_stream_bytes in stream_iter:
+                                            raw_chunk = (
+                                                raw_stream_bytes
+                                                if type(raw_stream_bytes) is bytes
+                                                else _snapshot_bytes(raw_stream_bytes)
+                                            )
+                                            self._num_bytes_downloaded += len(raw_chunk)
+                                            if raw_chunk:
+                                                chunks.append(raw_chunk)
+                                    else:
+                                        async for raw_stream_bytes in stream_iter:
+                                            raw_chunk = (
+                                                raw_stream_bytes
+                                                if type(raw_stream_bytes) is bytes
+                                                else _snapshot_bytes(raw_stream_bytes)
+                                            )
+                                            self._num_bytes_downloaded += len(raw_chunk)
+                                            if raw_chunk:
+                                                decoded = decoder.decode(raw_chunk)
+                                                decoded_chunk = (
+                                                    decoded
+                                                    if type(decoded) is bytes
+                                                    else _snapshot_bytes(decoded)
+                                                )
+                                                if decoded_chunk:
+                                                    chunks.append(decoded_chunk)
+                                        flushed = decoder.flush()
+                                        flushed_chunk = (
+                                            flushed
+                                            if type(flushed) is bytes
+                                            else _snapshot_bytes(flushed)
                                         )
-                                        if decoded_chunk:
-                                            chunks.append(decoded_chunk)
-                                flushed = decoder.flush()
-                                flushed_chunk = (
-                                    flushed
-                                    if type(flushed) is bytes
-                                    else _snapshot_bytes(flushed)
-                                )
-                                if flushed_chunk:
-                                    chunks.append(flushed_chunk)
-                        finally:
-                            await _aclose_stream_iter(self.stream, stream_iter)
+                                        if flushed_chunk:
+                                            chunks.append(flushed_chunk)
+                                finally:
+                                    await _aclose_stream_iter(
+                                        iter_target_async, stream_iter
+                                    )
+                        else:
+                            stream_iter = aiter(self.stream)
+                            try:
+                                if type(decoder) is IdentityDecoder:
+                                    async for raw_stream_bytes in stream_iter:
+                                        raw_chunk = (
+                                            raw_stream_bytes
+                                            if type(raw_stream_bytes) is bytes
+                                            else _snapshot_bytes(raw_stream_bytes)
+                                        )
+                                        self._num_bytes_downloaded += len(raw_chunk)
+                                        if raw_chunk:
+                                            chunks.append(raw_chunk)
+                                else:
+                                    async for raw_stream_bytes in stream_iter:
+                                        raw_chunk = (
+                                            raw_stream_bytes
+                                            if type(raw_stream_bytes) is bytes
+                                            else _snapshot_bytes(raw_stream_bytes)
+                                        )
+                                        self._num_bytes_downloaded += len(raw_chunk)
+                                        if raw_chunk:
+                                            decoded = decoder.decode(raw_chunk)
+                                            decoded_chunk = (
+                                                decoded
+                                                if type(decoded) is bytes
+                                                else _snapshot_bytes(decoded)
+                                            )
+                                            if decoded_chunk:
+                                                chunks.append(decoded_chunk)
+                                    flushed = decoder.flush()
+                                    flushed_chunk = (
+                                        flushed
+                                        if type(flushed) is bytes
+                                        else _snapshot_bytes(flushed)
+                                    )
+                                    if flushed_chunk:
+                                        chunks.append(flushed_chunk)
+                            finally:
+                                await _aclose_stream_iter(self.stream, stream_iter)
                 finally:
                     await self.aclose()
                 self._content = (

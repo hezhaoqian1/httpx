@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import collections.abc
 import io
 import itertools
 import sys
 import typing
 
+from .._content import IteratorByteStream
 from .._models import Request, Response
 from .._types import SyncByteStream
 from .base import BaseTransport
@@ -17,6 +19,21 @@ _T = typing.TypeVar("_T")
 
 
 __all__ = ["WSGITransport"]
+
+
+def _get_wsgi_inner_close(
+    stream: object,
+) -> typing.Callable[[], typing.Any] | None:
+    if (
+        isinstance(stream, IteratorByteStream)
+        and not stream._is_generator
+        and not hasattr(stream._stream, "read")
+        and isinstance(stream._stream, collections.abc.Iterator)
+    ):
+        inner_close = getattr(stream._stream, "close", None)
+        if callable(inner_close):
+            return typing.cast(typing.Callable[[], typing.Any], inner_close)
+    return None
 
 
 def _skip_leading_empty_chunks(body: typing.Iterable[_T]) -> typing.Iterable[_T]:
@@ -89,7 +106,22 @@ class WSGITransport(BaseTransport):
         self.wsgi_errors = wsgi_errors
 
     def handle_request(self, request: Request) -> Response:
-        request.read()
+        inner_close = _get_wsgi_inner_close(request.stream)
+        read_failed = False
+        try:
+            request.read()
+        except BaseException:
+            read_failed = True
+            raise
+        finally:
+            if inner_close is not None:
+                if read_failed:
+                    try:
+                        inner_close()
+                    except Exception:
+                        pass
+                else:
+                    inner_close()
         wsgi_input = io.BytesIO(request.content)
 
         port = request.url.port or {"http": 80, "https": 443}[request.url.scheme]

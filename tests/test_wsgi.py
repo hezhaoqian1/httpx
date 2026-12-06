@@ -201,3 +201,83 @@ def test_wsgi_server_protocol():
     assert response.status_code == 200
     assert response.text == "success"
     assert server_protocol == "HTTP/1.1"
+
+
+def test_wsgi_closes_one_shot_iterator_without_masking_read_error() -> None:
+    class OneShotIter:
+        def __init__(
+            self, *, fail_iter: bool = False, fail_close: bool = False
+        ) -> None:
+            self.closed = 0
+            self._done = False
+            self._fail_iter = fail_iter
+            self._fail_close = fail_close
+
+        def __iter__(self) -> OneShotIter:
+            return self
+
+        def __next__(self) -> bytes:
+            if self._fail_iter:
+                raise RuntimeError("iter boom")
+            if self._done:
+                raise StopIteration
+            self._done = True
+            return b"hello"
+
+        def close(self) -> None:
+            self.closed += 1
+            if self._fail_close:
+                raise RuntimeError("close boom")
+
+    class NonCallableCloseIter:
+        close = False
+
+        def __iter__(self) -> NonCallableCloseIter:
+            return self
+
+        def __next__(self) -> bytes:
+            raise StopIteration
+
+    class FileLikeIter:
+        def __init__(self) -> None:
+            self.closed = 0
+            self._done = False
+
+        def read(self, size: int = -1) -> bytes:
+            if self._done:
+                return b""
+            self._done = True
+            return b"file"
+
+        def __iter__(self) -> FileLikeIter:
+            return self  # pragma: no cover
+
+        def __next__(self) -> bytes:
+            raise StopIteration  # pragma: no cover
+
+        def close(self) -> None:
+            self.closed += 1  # pragma: no cover
+
+    transport = httpx.WSGITransport(app=echo_body)
+    with httpx.Client(transport=transport) as client:
+        ok_iter = OneShotIter()
+        response = client.post("http://www.example.org/", content=ok_iter)
+        assert response.status_code == 200
+        assert response.content == b"hello"
+        assert ok_iter.closed == 1
+
+        failing_iter = OneShotIter(fail_iter=True, fail_close=True)
+        with pytest.raises(RuntimeError, match="iter boom"):
+            client.post("http://www.example.org/", content=failing_iter)
+        assert failing_iter.closed == 1
+
+        response_nc = client.post(
+            "http://www.example.org/", content=NonCallableCloseIter()
+        )
+        assert response_nc.status_code == 200
+
+        file_like = FileLikeIter()
+        response_file = client.post("http://www.example.org/", content=file_like)
+        assert response_file.status_code == 200
+        assert response_file.content == b"file"
+        assert file_like.closed == 0

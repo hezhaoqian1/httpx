@@ -53,6 +53,7 @@ def _get_asgi_inner_aclose(
     if (
         isinstance(async_stream, AsyncIteratorByteStream)
         and not async_stream._is_generator
+        and async_stream._aread is None
         and isinstance(async_stream._stream, collections.abc.AsyncIterator)
     ):
         inner_aclose = getattr(async_stream._stream, "aclose", None)
@@ -181,7 +182,10 @@ class ASGITransport(AsyncBaseTransport):
             finally:
                 if inner_aclose is not None:
                     with _shield_cancellation():
-                        await inner_aclose()
+                        try:
+                            await inner_aclose()
+                        except Exception:
+                            pass
             raise
 
         # ASGI scope.
@@ -386,8 +390,20 @@ class ASGITransport(AsyncBaseTransport):
                 and (
                     status_code in (307, 308, 401, 407)
                     or (status_code == 301 and request.method != "POST")
+                    or (status_code == 302 and request.method in ("GET", "HEAD"))
                 )
             )
+            is_discarded_redirect_body = (
+                status_code == 303
+                or (status_code == 302 and request.method not in ("GET", "HEAD"))
+                or (status_code == 301 and request.method == "POST")
+            )
+            is_custom_stream = type(request.stream) not in (
+                ByteStream,
+                UnattachedStream,
+                MultipartStream,
+                _DualIteratorByteStream,
+            ) and not isinstance(request.stream, AsyncIteratorByteStream)
             closed_custom_stream = False
             if (
                 failed
@@ -397,14 +413,10 @@ class ASGITransport(AsyncBaseTransport):
                 close_calls.append(
                     functools.partial(_aclose_request_stream_on_error, request.stream)
                 )
-                closed_custom_stream = type(request.stream) not in (
-                    ByteStream,
-                    UnattachedStream,
-                    MultipartStream,
-                    _DualIteratorByteStream,
-                ) and not isinstance(request.stream, AsyncIteratorByteStream)
+                closed_custom_stream = is_custom_stream
             elif body_read and (
                 chunks is request.stream
+                or (is_discarded_redirect_body and is_custom_stream)
                 or (
                     isinstance(request.stream, AsyncIteratorByteStream)
                     and request.stream._is_generator
@@ -412,7 +424,9 @@ class ASGITransport(AsyncBaseTransport):
                 )
             ):
                 close_calls.append(request.stream.aclose)
-                closed_custom_stream = chunks is request.stream
+                closed_custom_stream = chunks is request.stream or (
+                    is_discarded_redirect_body and is_custom_stream
+                )
 
             if not preserve_unconsumed:
                 inner_aclose = _get_asgi_inner_aclose(request.stream)

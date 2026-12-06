@@ -250,11 +250,21 @@ def _close_sync_request_stream(
             _close_request_stream_on_error(stream)
 
 
+def _was_closed_by_request_read(request: Request, stream: object) -> bool:
+    closed = getattr(request, "_read_closed_streams", None)
+    return closed is not None and any(s is stream for s in closed)
+
+
 def _close_sync_request_streams_on_error(
     request: Request, next_request: Request | None = None
 ) -> None:
-    _close_sync_request_stream(request.stream, suppress_errors=True)
-    if next_request is not None and next_request.stream is not request.stream:
+    if not _was_closed_by_request_read(request, request.stream):
+        _close_sync_request_stream(request.stream, suppress_errors=True)
+    if (
+        next_request is not None
+        and next_request.stream is not request.stream
+        and not _was_closed_by_request_read(next_request, next_request.stream)
+    ):
         _close_sync_request_stream(next_request.stream, suppress_errors=True)
 
 
@@ -279,8 +289,13 @@ async def _aclose_async_request_stream(
 async def _aclose_async_request_streams_on_error(
     request: Request, next_request: Request | None = None
 ) -> None:
-    await _aclose_async_request_stream(request.stream, suppress_errors=True)
-    if next_request is not None and next_request.stream is not request.stream:
+    if not _was_closed_by_request_read(request, request.stream):
+        await _aclose_async_request_stream(request.stream, suppress_errors=True)
+    if (
+        next_request is not None
+        and next_request.stream is not request.stream
+        and not _was_closed_by_request_read(next_request, next_request.stream)
+    ):
         await _aclose_async_request_stream(next_request.stream, suppress_errors=True)
 
 
@@ -1793,7 +1808,6 @@ class Client(BaseClient):
         response: Response | None = None
         initial_request = request
         initial_stream = request.stream
-        initial_had_content = hasattr(initial_request, "_content")
         initial_stream_dispatched = False
         redirects_followed = [0]
         try:
@@ -1809,23 +1823,27 @@ class Client(BaseClient):
                     ) from None
                 first_request = _validate_auth_yielded_request(yielded_first)
             except BaseException:
-                if request.stream is initial_stream or (
-                    not initial_had_content and hasattr(initial_request, "_content")
+                if request.stream is initial_stream or _was_closed_by_request_read(
+                    initial_request, initial_stream
                 ):
                     initial_stream_dispatched = True
-                if isinstance(request.stream, SyncByteStream) and not (
-                    request.stream is initial_stream
-                    and auth.requires_request_body
-                    and getattr(auth.sync_auth_flow, "__func__", None)
-                    is _DEFAULT_SYNC_AUTH_FLOW
-                    and not _is_async_only_auth(auth)
+                if (
+                    isinstance(request.stream, SyncByteStream)
+                    and not _was_closed_by_request_read(request, request.stream)
+                    and not (
+                        request.stream is initial_stream
+                        and auth.requires_request_body
+                        and getattr(auth.sync_auth_flow, "__func__", None)
+                        is _DEFAULT_SYNC_AUTH_FLOW
+                        and not _is_async_only_auth(auth)
+                    )
                 ):
                     _close_request_stream_on_error(request.stream)
                 raise
 
             request = first_request
-            if first_request.stream is initial_stream or (
-                not initial_had_content and hasattr(initial_request, "_content")
+            if first_request.stream is initial_stream or _was_closed_by_request_read(
+                initial_request, initial_stream
             ):
                 initial_stream_dispatched = True
 
@@ -1841,21 +1859,18 @@ class Client(BaseClient):
                 )
                 prev_request = request
                 prev_stream = request.stream
-                prev_had_content = hasattr(prev_request, "_content")
                 prev_stream_closed = False
-                initial_still_attached = (
-                    not initial_stream_dispatched
-                    and initial_request.stream is initial_stream
-                    and not hasattr(initial_request, "_content")
-                )
                 next_request: Request | None = None
                 try:
                     try:
                         try:
                             yielded = auth_flow.send(response)
                         finally:
-                            if initial_still_attached and hasattr(
-                                initial_request, "_content"
+                            if (
+                                not initial_stream_dispatched
+                                and _was_closed_by_request_read(
+                                    initial_request, initial_stream
+                                )
                             ):
                                 initial_stream_dispatched = True
                     except StopIteration:
@@ -1868,7 +1883,7 @@ class Client(BaseClient):
                     request = next_request
                     history.append(response)
                     if next_request.stream is not prev_stream and not (
-                        not prev_had_content and hasattr(prev_request, "_content")
+                        _was_closed_by_request_read(prev_request, prev_stream)
                     ):
                         prev_stream_closed = True
                         _close_sync_request_stream(prev_stream)
@@ -1887,9 +1902,8 @@ class Client(BaseClient):
                                     next_request is None
                                     or prev_stream is not next_request.stream
                                 )
-                                and not (
-                                    not prev_had_content
-                                    and hasattr(prev_request, "_content")
+                                and not _was_closed_by_request_read(
+                                    prev_request, prev_stream
                                 )
                             ):
                                 _close_sync_request_stream(
@@ -1947,26 +1961,35 @@ class Client(BaseClient):
                 if request_hooks:
                     for hook in list(request_hooks):
                         prev_stream = request.stream
-                        prev_had_content = hasattr(request, "_content")
                         try:
                             _invoke_sync_event_hook(hook, request)
                         finally:
-                            if request.stream is not prev_stream and not (
-                                not prev_had_content and hasattr(request, "_content")
+                            if (
+                                request.stream is not prev_stream
+                                and not _was_closed_by_request_read(
+                                    request, prev_stream
+                                )
                             ):
                                 if replaced_streams is None:
                                     replaced_streams = []
                                 replaced_streams.append(prev_stream)
             except BaseException:
                 try:
-                    if isinstance(request.stream, SyncByteStream):
+                    if isinstance(
+                        request.stream, SyncByteStream
+                    ) and not _was_closed_by_request_read(request, request.stream):
                         _close_request_stream_on_error(request.stream)
                 finally:
                     if replaced_streams is not None:
                         seen_ids = {id(request.stream)}
                         for prev_stream in reversed(replaced_streams):
                             prev_id = id(prev_stream)
-                            if prev_id not in seen_ids:
+                            if (
+                                prev_id not in seen_ids
+                                and not _was_closed_by_request_read(
+                                    request, prev_stream
+                                )
+                            ):
                                 seen_ids.add(prev_id)
                                 _close_sync_request_stream(
                                     prev_stream, suppress_errors=True
@@ -2802,7 +2825,6 @@ class AsyncClient(BaseClient):
         response: Response | None = None
         initial_request = request
         initial_stream = request.stream
-        initial_had_content = hasattr(initial_request, "_content")
         initial_stream_dispatched = False
         redirects_followed = [0]
         try:
@@ -2816,26 +2838,27 @@ class AsyncClient(BaseClient):
                     ) from None
                 first_request = _validate_auth_yielded_request(yielded_first)
             except BaseException:
-                if request.stream is initial_stream or (
-                    not initial_had_content and hasattr(initial_request, "_content")
+                if request.stream is initial_stream or _was_closed_by_request_read(
+                    initial_request, initial_stream
                 ):
                     initial_stream_dispatched = True
-                if isinstance(request.stream, AsyncByteStream):
-                    if not (
-                        request.stream is initial_stream
-                        and auth.requires_request_body
-                        and getattr(auth.async_auth_flow, "__func__", None)
-                        is _DEFAULT_ASYNC_AUTH_FLOW
-                        and not _is_sync_only_auth(auth)
-                    ):
-                        await _aclose_request_stream_on_error(request.stream)
-                elif isinstance(request.stream, SyncByteStream):
-                    _close_sync_request_stream(request.stream, suppress_errors=True)
+                if not _was_closed_by_request_read(request, request.stream):
+                    if isinstance(request.stream, AsyncByteStream):
+                        if not (
+                            request.stream is initial_stream
+                            and auth.requires_request_body
+                            and getattr(auth.async_auth_flow, "__func__", None)
+                            is _DEFAULT_ASYNC_AUTH_FLOW
+                            and not _is_sync_only_auth(auth)
+                        ):
+                            await _aclose_request_stream_on_error(request.stream)
+                    elif isinstance(request.stream, SyncByteStream):
+                        _close_sync_request_stream(request.stream, suppress_errors=True)
                 raise
 
             request = first_request
-            if first_request.stream is initial_stream or (
-                not initial_had_content and hasattr(initial_request, "_content")
+            if first_request.stream is initial_stream or _was_closed_by_request_read(
+                initial_request, initial_stream
             ):
                 initial_stream_dispatched = True
 
@@ -2851,21 +2874,18 @@ class AsyncClient(BaseClient):
                 )
                 prev_request = request
                 prev_stream = request.stream
-                prev_had_content = hasattr(prev_request, "_content")
                 prev_stream_closed = False
-                initial_still_attached = (
-                    not initial_stream_dispatched
-                    and initial_request.stream is initial_stream
-                    and not hasattr(initial_request, "_content")
-                )
                 next_request: Request | None = None
                 try:
                     try:
                         try:
                             yielded = await auth_flow.asend(response)
                         finally:
-                            if initial_still_attached and hasattr(
-                                initial_request, "_content"
+                            if (
+                                not initial_stream_dispatched
+                                and _was_closed_by_request_read(
+                                    initial_request, initial_stream
+                                )
                             ):
                                 initial_stream_dispatched = True
                     except StopAsyncIteration:
@@ -2878,7 +2898,7 @@ class AsyncClient(BaseClient):
                     request = next_request
                     history.append(response)
                     if next_request.stream is not prev_stream and not (
-                        not prev_had_content and hasattr(prev_request, "_content")
+                        _was_closed_by_request_read(prev_request, prev_stream)
                     ):
                         prev_stream_closed = True
                         await _aclose_async_request_stream(prev_stream)
@@ -2900,9 +2920,8 @@ class AsyncClient(BaseClient):
                                     next_request is None
                                     or prev_stream is not next_request.stream
                                 )
-                                and not (
-                                    not prev_had_content
-                                    and hasattr(prev_request, "_content")
+                                and not _was_closed_by_request_read(
+                                    prev_request, prev_stream
                                 )
                             ):
                                 await _aclose_async_request_stream(
@@ -2966,29 +2985,39 @@ class AsyncClient(BaseClient):
                 if request_hooks:
                     for hook in list(request_hooks):
                         prev_stream = request.stream
-                        prev_had_content = hasattr(request, "_content")
                         try:
                             await _invoke_async_event_hook(hook, request)
                         finally:
-                            if request.stream is not prev_stream and not (
-                                not prev_had_content and hasattr(request, "_content")
+                            if (
+                                request.stream is not prev_stream
+                                and not _was_closed_by_request_read(
+                                    request, prev_stream
+                                )
                             ):
                                 if replaced_streams is None:
                                     replaced_streams = []
                                 replaced_streams.append(prev_stream)
             except BaseException:
                 try:
-                    if isinstance(request.stream, AsyncByteStream):
-                        with _shield_cancellation():
-                            await _aclose_request_stream_on_error(request.stream)
-                    elif isinstance(request.stream, SyncByteStream):
-                        _close_sync_request_stream(request.stream, suppress_errors=True)
+                    if not _was_closed_by_request_read(request, request.stream):
+                        if isinstance(request.stream, AsyncByteStream):
+                            with _shield_cancellation():
+                                await _aclose_request_stream_on_error(request.stream)
+                        elif isinstance(request.stream, SyncByteStream):
+                            _close_sync_request_stream(
+                                request.stream, suppress_errors=True
+                            )
                 finally:
                     if replaced_streams is not None:
                         seen_ids = {id(request.stream)}
                         for prev_stream in reversed(replaced_streams):
                             prev_id = id(prev_stream)
-                            if prev_id not in seen_ids:
+                            if (
+                                prev_id not in seen_ids
+                                and not _was_closed_by_request_read(
+                                    request, prev_stream
+                                )
+                            ):
                                 seen_ids.add(prev_id)
                                 await _aclose_async_request_stream(
                                     prev_stream, suppress_errors=True

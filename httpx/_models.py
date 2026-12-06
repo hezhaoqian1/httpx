@@ -1440,7 +1440,14 @@ class Request:
                     _close_stream_iter(stream, stream_iter)
             finally:
                 if type(stream) is not ByteStream:
-                    stream.close()
+                    try:
+                        stream.close()
+                    finally:
+                        closed = getattr(self, "_read_closed_streams", None)
+                        if closed is None:
+                            self._read_closed_streams: list[object] = [stream]
+                        else:
+                            closed.append(stream)
             if type(stream) is not ByteStream:
                 # If a streaming request has been read entirely into memory, then
                 # we can replace the stream with a raw bytes implementation,
@@ -1469,8 +1476,15 @@ class Request:
                     await _aclose_stream_iter(stream, stream_iter)
             finally:
                 if type(stream) is not ByteStream:
-                    with _shield_cancellation():
-                        await stream.aclose()
+                    try:
+                        with _shield_cancellation():
+                            await stream.aclose()
+                    finally:
+                        closed = getattr(self, "_read_closed_streams", None)
+                        if closed is None:
+                            self._read_closed_streams = [stream]
+                        else:
+                            closed.append(stream)
             if type(stream) is not ByteStream:
                 # If a streaming request has been read entirely into memory, then
                 # we can replace the stream with a raw bytes implementation,
@@ -1487,7 +1501,7 @@ class Request:
         return {
             name: value
             for name, value in self.__dict__.items()
-            if name not in ["extensions", "stream"]
+            if name not in ["extensions", "stream", "_read_closed_streams"]
         }
 
     def __setstate__(self, state: dict[str, typing.Any]) -> None:

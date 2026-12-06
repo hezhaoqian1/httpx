@@ -301,20 +301,7 @@ class ParseResult(typing.NamedTuple):
                     )
                 )
 
-        if len(kwargs) > 1:
-            _check_conflicting_kwargs(kwargs)
-        defaults: dict[str, str | None] = {
-            "scheme": self.scheme,
-            "authority": self.authority,
-            "path": self.path,
-            "query": self.query,
-            "fragment": self.fragment,
-        }
-        if "raw_path" in kwargs:
-            defaults.pop("path")
-            defaults.pop("query")
-        defaults.update(kwargs)
-        return urlparse("", **defaults)
+        return urlparse(str(self), **kwargs)
 
     def __str__(self) -> str:
         authority = self.authority
@@ -651,6 +638,9 @@ def urlparse(url: str = "", **kwargs: str | None) -> ParseResult:
             return result
 
         has_kwargs = False
+        explicit_path = False
+        raw_scheme = ""
+        raw_authority = ""
         scheme, authority, path, query, frag = _parse_url_parts(url)
         auth_userinfo, host, port = _parse_authority(authority)
         userinfo = auth_userinfo or ""
@@ -664,6 +654,7 @@ def urlparse(url: str = "", **kwargs: str | None) -> ParseResult:
         if kwargs:
             _normalize_and_validate_kwargs(kwargs)
 
+        explicit_path = "path" in kwargs
         raw_scheme, raw_authority, raw_path, raw_query, raw_frag = _parse_url_parts(url)
 
         # * 'scheme', 'authority', and 'path' may be empty strings.
@@ -703,6 +694,16 @@ def urlparse(url: str = "", **kwargs: str | None) -> ParseResult:
     has_authority = (
         parsed_userinfo != "" or parsed_host != "" or parsed_port is not None
     )
+    if (
+        not has_scheme
+        and not has_authority
+        and path.startswith("//")
+        and not explicit_path
+        and (raw_scheme or raw_authority)
+    ):
+        # WHATWG URL Standard §4.5: disambiguate an inherited '//' path when
+        # stripping scheme/authority so it cannot be re-parsed as an authority.
+        path = f"/.{path}"
     validate_path(path, has_scheme=has_scheme, has_authority=has_authority)
     if (has_scheme or has_authority) and "." in path:
         path = normalize_path(path)

@@ -337,6 +337,18 @@ User directives logged:
    - Cut & verified `#92` (`ab7a2d4` redirect method-switch `Expect`/`Content-Range`/`Content-MD5`/`Content-Digest` stripping with 1:1 Sync+Async 5-status coverage), `#93` (`569c408` sync `ResponseStream.close()` inner generator cleanup), `#94` (`c2ee3aa` ASGI lazy `__aiter__` & deterministic custom/asyncgen stream cleanup), `#95` (`f6342a2` ASGI/WSGI eager init validation), plus clean folds into `#75` (`7082845`, `PR-66A`), `#6` (`b094e76`, `PR-66B`), and `#31` (`fe08b63`, `PR-43M`). All passed `ruff`, `mypy httpx tests` (60/60), 100% modified-line branch coverage, `7a97d618` `APPROVE`, and `PATCH_CRLF_COUNT=0`.
 4. **Wave 42 Auto-Started (`PR-67A..C` + `#96..#100` -> 100/100 Milestone)**: Prioritizing highest user-visible impact: `PR-67A` (`DigestAuth` RFC 7616 `SHA-512-256` & `SHA-512-256-SESS`), `PR-67B` (`WSGITransport`/`ASGITransport` outbound method & header smuggling parity with `HTTPTransport`/`AsyncHTTPTransport`), and `PR-67C` (`Cookies.extract_cookies()` zero-alloc fast skip + `BaseClient.build_request()` absolute-URL `dict` `params=` fast path with paired BEFORE→AFTER benchmarks).
 
+## 2026-12-06 08:15 (+08:00) — Wave 42 & 100/100 Standalone Upstream Branch Milestone COMPLETE (`PR-67A..C`, `PR-68A..B`, `5,261` Offline Tests, `100/100` Strictly Disjoint Approved Local Branches)
+1. **Strict Local-Only Push Pause Maintained**: Zero `git push` executed across `ai-lab/httpx-hardening`, `upstream/*`, or `origin`.
+2. **4-Category Adversarial Audit (`c8683cd5`) & Immediate Remediation (`PR-68A`, `PR-68B`)**:
+   - Category 1 (cross-origin redirect auth/header leaks): **0 remaining live bugs**.
+   - Category 2 (unclosed streams on exceptions/cancellation): Fixed both `HIGH` live bugs RED-first (`6abf0cd` `PR-68A` guarding `_content_length_exceeds`/`_get_content_decoder`/`TextDecoder` setup; `4774a34` `PR-68B` replacing `@[async]contextmanager` `_closing_iter`/`_aclosing_iter` with `__slots__` classes fixing Trio `CancelScope` / asyncio `athrow`).
+   - Optional MEDIUM backlog logged for post-milestone consideration: `AsyncClient.__init__` partial-mount rollback symmetry, ASGI Unicode vs WSGI punycode `SERVER_NAME`, `QueryParams.get(1)` vs `get_list(1)` (IPv6 non-compression intentionally kept locked per upstream tests).
+3. **`PR-67C` (`3cf9fdb`) Paired Idle-CPU Benchmarks Verified**: 7-round rotating isolated `python -I` run on idle CPU confirmed `extract_cookies_no_cookie` `-17.6%` (`1.21x`), `build_request_abs_params` `-19.4%` (`1.24x`), `sync_client_get_abs_params` `-10.4%` (`1.12x`), `async_client_get_abs_params` `-2.6%` (`1.03x`), with zero regression on non-target guards (`build_request_abs_noparams` `-1.2%`); full offline **`5,261 passed / 1 skipped / 8 deselected / 0 failed`**.
+4. **100/100 Strictly Disjoint Approved Standalone `upstream/*` Branches (`#96..#100` + Amended `#51`/`#53`/`#87`)**:
+   - Pre-cut hunk audit caught `URL.join` & sibling-credential overlap with `#13` (`fab8d7c`)/`#3` (`f70a790`), replacing them with 100% disjoint Wave 42 fixes (`#99` `PR-67A` SHA-512-256 and `#100` `PR-68A` response decoder setup stream-leak guards).
+   - Verified independent isolated BEFORE (`origin/master@e347fb5`) → AFTER (`branch SHA`) failure-to-pass proof for each of `#96..#100` individually (`#96` `3 failed→3 passed`, `#97` `2 failed→2 passed`, `#98` `1 failed→1 passed`, `#99` `6 failed→6 passed`, `#100` `3 failed→3 passed`).
+   - All 8 Wave 42 Part B commits (`#96..#100` + `#51`/`#53`/`#87`) passed `ruff`, `mypy httpx tests` (60/60), 100% modified-line coverage, `UPSTREAM_BRANCH_COUNT=100`, `NON_SINGLE_PARENT_COUNT=0`, `PATCH_CRLF_COUNT=0`, and `7a97d618` 1st-try `VERDICT: APPROVE`.
+
 
 
 

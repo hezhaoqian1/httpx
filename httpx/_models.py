@@ -287,8 +287,15 @@ def _is_known_encoding(encoding: object) -> bool:
 
 
 def _mask_malformed_location_credentials(raw_location: str) -> str:
-    stripped = raw_location.lstrip()
-    lead_len = len(raw_location) - len(stripped)
+    lead_len = 0
+    raw_len = len(raw_location)
+    while lead_len < raw_len:
+        ch = raw_location[lead_len]
+        if ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F:
+            lead_len += 1
+        else:
+            break
+    stripped = raw_location[lead_len:]
     if stripped.startswith("//"):
         auth_start = lead_len + 2
     else:

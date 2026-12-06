@@ -376,8 +376,9 @@ class Proxy:
         if url.scheme in ("http", "https"):
             _validate_proxy_headers(headers.raw)
 
-        has_proxy_auth_header = (
-            url.scheme in ("http", "https") and "proxy-authorization" in headers
+        has_proxy_auth_header = url.scheme in ("http", "https") and (
+            "proxy-authorization" in headers
+            or any(k.lower() == b"proxy-authorization" for k, _ in headers.raw)
         )
 
         if auth is not None:

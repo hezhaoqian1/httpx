@@ -45,6 +45,7 @@ from ._exceptions import (
     request_context,
 )
 from ._models import (
+    _ASCII_COMPATIBLE_ENCODINGS,
     Cookies,
     Headers,
     Request,
@@ -537,17 +538,46 @@ def _is_digest_authorization(value: str) -> bool:
     return len(stripped) == 6 or stripped[6] in " \t"
 
 
+def _is_digest_authorization_ascii(value: bytes) -> bool:
+    stripped = value.lstrip(b" \t")
+    if len(stripped) < 6 or stripped[:6].lower() != b"digest":
+        return False
+    return len(stripped) == 6 or stripped[6:7] in (b" ", b"\t")
+
+
+def _is_digest_authorization_bytes(value: bytes, encoding: str) -> bool:
+    if _is_digest_authorization_ascii(value):
+        return True
+    try:
+        decoded = value.decode(encoding)
+    except UnicodeDecodeError:
+        return False
+    return _is_digest_authorization(decoded)
+
+
+def _pop_header_case_insensitive(headers: Headers, name: str) -> None:
+    try:
+        del headers[name]
+    except KeyError:
+        pass
+    if headers.encoding not in _ASCII_COMPATIBLE_ENCODINGS:
+        ascii_lower = name.lower().encode("ascii")
+        headers._list = [
+            item for item in headers._list if item[0].lower() != ascii_lower
+        ]
+
+
 def _strip_body_headers(headers: Headers) -> None:
-    headers.pop("Content-Length", None)
-    headers.pop("Transfer-Encoding", None)
-    headers.pop("Content-Type", None)
-    headers.pop("Content-Encoding", None)
-    headers.pop("Content-Language", None)
-    headers.pop("Content-Location", None)
-    headers.pop("Content-Range", None)
-    headers.pop("Content-MD5", None)
-    headers.pop("Content-Digest", None)
-    headers.pop("Expect", None)
+    _pop_header_case_insensitive(headers, "Content-Length")
+    _pop_header_case_insensitive(headers, "Transfer-Encoding")
+    _pop_header_case_insensitive(headers, "Content-Type")
+    _pop_header_case_insensitive(headers, "Content-Encoding")
+    _pop_header_case_insensitive(headers, "Content-Language")
+    _pop_header_case_insensitive(headers, "Content-Location")
+    _pop_header_case_insensitive(headers, "Content-Range")
+    _pop_header_case_insensitive(headers, "Content-MD5")
+    _pop_header_case_insensitive(headers, "Content-Digest")
+    _pop_header_case_insensitive(headers, "Expect")
 
 
 def _build_client_cookies(cookies: CookieTypes | None, base_url: URL) -> Cookies:
@@ -1241,39 +1271,77 @@ class BaseClient:
         """
         headers = Headers(request.headers)
 
+        header_encoding = headers.encoding
+        ascii_compat = header_encoding in _ASCII_COMPATIBLE_ENCODINGS
+
         if not _same_origin(url, request.url):
             if not _is_https_redirect(request.url, url):
                 # Strip Authorization headers when responses are redirected
                 # away from the origin. (Except for direct HTTP to HTTPS redirects.)
-                headers.pop("Authorization", None)
+                _pop_header_case_insensitive(headers, "Authorization")
 
             # Always strip Proxy-Authorization headers when responses are redirected
             # away from the origin, including HTTP to HTTPS upgrades where a
             # different proxy or CONNECT tunnel may be used.
-            headers.pop("Proxy-Authorization", None)
+            _pop_header_case_insensitive(headers, "Proxy-Authorization")
 
             # Update the Host header.
+            if not ascii_compat:
+                _pop_header_case_insensitive(headers, "Host")
             headers["Host"] = url.netloc.decode("ascii")
-        elif url.netloc != request.url.netloc and headers.get(
-            "Host"
-        ) == request.url.netloc.decode("ascii"):
-            headers["Host"] = url.netloc.decode("ascii")
+        elif url.netloc != request.url.netloc:
+            if ascii_compat:
+                should_update_host = headers.get("Host") == request.url.netloc.decode(
+                    "ascii"
+                )
+            else:
+                host_key = "host".encode(header_encoding)
+                encoded_expected_host = request.url.netloc.decode("ascii").encode(
+                    header_encoding
+                )
+                should_update_host = any(
+                    (item[1] == host_key and item[2] == encoded_expected_host)
+                    or (item[0].lower() == b"host" and item[2] == request.url.netloc)
+                    for item in headers._list
+                )
+            if should_update_host:
+                if not ascii_compat:
+                    _pop_header_case_insensitive(headers, "Host")
+                headers["Host"] = url.netloc.decode("ascii")
 
         # RFC 7616 §3.4.6: Digest credentials bind HA2 to (method, uri) and a
         # single-use (nonce, nc) pair, so they must never be replayed verbatim
         # on a redirected request (even same-origin or HTTP->HTTPS upgrades).
-        auth_values = headers.get_list("Authorization")
-        if auth_values and any(_is_digest_authorization(val) for val in auth_values):
-            header_encoding = headers.encoding
+        if ascii_compat:
+            auth_values = headers.get_list("Authorization")
+            if auth_values and any(
+                _is_digest_authorization(val) for val in auth_values
+            ):
+                auth_key = "authorization".encode(header_encoding)
+                headers._list = [
+                    item
+                    for item in headers._list
+                    if item[1] != auth_key
+                    or not _is_digest_authorization(item[2].decode(header_encoding))
+                ]
+                if not headers._explicit_encoding:
+                    headers._encoding = None
+        else:
             auth_key = "authorization".encode(header_encoding)
             headers._list = [
                 item
                 for item in headers._list
-                if item[1] != auth_key
-                or not _is_digest_authorization(item[2].decode(header_encoding))
+                if not (
+                    (
+                        item[1] == auth_key
+                        and _is_digest_authorization_bytes(item[2], header_encoding)
+                    )
+                    or (
+                        item[0].lower() == b"authorization"
+                        and _is_digest_authorization_ascii(item[2])
+                    )
+                )
             ]
-            if not headers._explicit_encoding:
-                headers._encoding = None
 
         if method != request.method and method == "GET":
             # If we've switched to a 'GET' request, then strip any headers which
@@ -1282,7 +1350,7 @@ class BaseClient:
 
         # We should use the client cookie store to determine any cookie header,
         # rather than whatever was on the original outgoing request.
-        headers.pop("Cookie", None)
+        _pop_header_case_insensitive(headers, "Cookie")
 
         return headers
 

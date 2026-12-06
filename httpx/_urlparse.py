@@ -159,7 +159,7 @@ COMPONENT_REGEX = {
 
 # We use these simple regexs as a first pass before handing off to
 # the stdlib 'ipaddress' module for IP address validation.
-IPv4_STYLE_HOSTNAME = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$")
+IPv4_STYLE_HOSTNAME = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+\.?$")
 IPv6_STYLE_HOSTNAME = re.compile(r"^\[.*\]$")
 _RELATIVE_SCHEME_PREFIX_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*:")
 
@@ -834,13 +834,14 @@ def encode_host(host: str) -> str:
 
     first = host[0]
     if "0" <= first <= "9" and IPv4_STYLE_HOSTNAME.match(host):
-        # Validate IPv4 hostnames like #.#.#.#
+        # Validate IPv4 hostnames like #.#.#.# (with optional trailing '.')
         #
         # From https://datatracker.ietf.org/doc/html/rfc3986/#section-3.2.2
         #
         # IPv4address = dec-octet "." dec-octet "." dec-octet "." dec-octet
+        ipv4_candidate = host[:-1] if host.endswith(".") else host
         try:
-            ipaddress.IPv4Address(host)
+            ipaddress.IPv4Address(ipv4_candidate)
         except ipaddress.AddressValueError:
             raise InvalidURL(f"Invalid IPv4 address: {host!r}")
         return host
@@ -891,8 +892,9 @@ def encode_host(host: str) -> str:
     except idna.IDNAError:
         raise InvalidURL(f"Invalid IDNA hostname: {_scrub_host_for_error(host)!r}")
     if "0" <= encoded[0] <= "9" and IPv4_STYLE_HOSTNAME.match(encoded):
+        ipv4_candidate = encoded[:-1] if encoded.endswith(".") else encoded
         try:
-            ipaddress.IPv4Address(encoded)
+            ipaddress.IPv4Address(ipv4_candidate)
         except ipaddress.AddressValueError:
             raise InvalidURL(
                 f"Invalid IPv4 address: {_scrub_host_for_error(encoded)!r}"

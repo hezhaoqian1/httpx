@@ -48,6 +48,7 @@ else:
     _SyncStreamBase = object
     _SyncBackendBase = object
 
+from ..__version__ import __version__
 from .._config import (
     _HTTP_TOKEN_BYTES,
     _VALID_HEADER_VALUE_BYTES,
@@ -63,6 +64,7 @@ from .._content import (
     IteratorByteStream,
     UnattachedStream,
 )
+from .._decoders import SUPPORTED_DECODERS
 from .._exceptions import (
     ConnectError,
     ConnectTimeout,
@@ -494,24 +496,51 @@ _HTTP_TOKEN_STR_MATCH = re.compile(
 ).match
 _HTTP_TARGET_BYTES = bytes(range(0x21, 0x7F))
 _VALID_HOST_BYTES = bytes(b for b in range(0x21, 0x7F) if b not in b"@/?#\\")
-_SAFE_NON_FRAMING_HEADER_NAMES = frozenset(
+_DEFAULT_ACCEPT_ENCODING_BYTES = ", ".join(
+    key for key in SUPPORTED_DECODERS if key != "identity"
+).encode("ascii")
+_DEFAULT_USER_AGENT_BYTES = f"python-httpx/{__version__}".encode("ascii")
+_EMPTY_BYTES_SET: frozenset[bytes] = frozenset()
+_ACCEPT_SAFE_VALUES: frozenset[bytes] = frozenset(
+    (b"*/*", b"application/json", b"text/plain", b"text/html")
+)
+_ACCEPT_ENCODING_SAFE_VALUES: frozenset[bytes] = frozenset(
     (
-        b"Accept",
-        b"Accept-Encoding",
-        b"Connection",
-        b"User-Agent",
-        b"Authorization",
-        b"Content-Type",
-        b"Cookie",
-        b"accept",
-        b"accept-encoding",
-        b"connection",
-        b"user-agent",
-        b"authorization",
-        b"content-type",
-        b"cookie",
+        _DEFAULT_ACCEPT_ENCODING_BYTES,
+        b"gzip, deflate",
+        b"gzip, deflate, br",
+        b"gzip, deflate, br, zstd",
+        b"identity",
     )
 )
+_CONNECTION_SAFE_VALUES: frozenset[bytes] = frozenset((b"keep-alive", b"close"))
+_USER_AGENT_SAFE_VALUES: frozenset[bytes] = frozenset((_DEFAULT_USER_AGENT_BYTES,))
+_CONTENT_TYPE_SAFE_VALUES: frozenset[bytes] = frozenset(
+    (
+        b"application/json",
+        b"application/json; charset=utf-8",
+        b"application/x-www-form-urlencoded",
+        b"text/plain",
+        b"text/plain; charset=utf-8",
+        b"application/octet-stream",
+    )
+)
+_SAFE_HEADER_ALLOWED_VALUES: dict[bytes, frozenset[bytes]] = {
+    b"Accept": _ACCEPT_SAFE_VALUES,
+    b"accept": _ACCEPT_SAFE_VALUES,
+    b"Accept-Encoding": _ACCEPT_ENCODING_SAFE_VALUES,
+    b"accept-encoding": _ACCEPT_ENCODING_SAFE_VALUES,
+    b"Connection": _CONNECTION_SAFE_VALUES,
+    b"connection": _CONNECTION_SAFE_VALUES,
+    b"User-Agent": _USER_AGENT_SAFE_VALUES,
+    b"user-agent": _USER_AGENT_SAFE_VALUES,
+    b"Content-Type": _CONTENT_TYPE_SAFE_VALUES,
+    b"content-type": _CONTENT_TYPE_SAFE_VALUES,
+    b"Authorization": _EMPTY_BYTES_SET,
+    b"authorization": _EMPTY_BYTES_SET,
+    b"Cookie": _EMPTY_BYTES_SET,
+    b"cookie": _EMPTY_BYTES_SET,
+}
 
 
 def _validate_outbound_method_and_headers(
@@ -540,8 +569,10 @@ def _validate_outbound_http_request(
 ) -> bool:
     if method not in _COMMON_HTTP_METHODS and _HTTP_TOKEN_STR_MATCH(method) is None:
         raise LocalProtocolError(f"Invalid HTTP method: {method!r}")
-    if isinstance(target, bytes):
+    if type(target) is bytes:
         target_bytes = target
+    elif isinstance(target, bytes):
+        target_bytes = bytes.translate(target, None)
     elif isinstance(target, str):
         try:
             target_bytes = target.encode("ascii")
@@ -558,37 +589,64 @@ def _validate_outbound_http_request(
     content_length: bytes | None = None
     has_transfer_encoding = False
     has_proxy_auth = False
-    values: list[bytes] = []
-    extra_names: list[bytes] = []
-    append_value = values.append
-    append_name = extra_names.append
-    safe_names = _SAFE_NON_FRAMING_HEADER_NAMES
+    values: list[bytes] | None = None
+    extra_names: list[bytes] | None = None
+    safe_map = _SAFE_HEADER_ALLOWED_VALUES
     valid_host_bytes = _VALID_HOST_BYTES
+    bytes_type = bytes
     for name, value in raw_headers:
-        if name in safe_names:
-            if value:
-                if value[0] <= 0x20 or value[-1] <= 0x20:
+        if type(name) is bytes_type and type(value) is bytes_type:
+            if name in safe_map:
+                if value in safe_map[name]:
+                    continue
+                if value:
+                    if value[0] <= 0x20 or value[-1] <= 0x20:
+                        raise LocalProtocolError(
+                            f"Invalid HTTP header value for {name!r}: {value!r}"
+                        )
+                    if values is None:
+                        values = [value]
+                    else:
+                        values.append(value)
+                continue
+            if name == b"Host" or name == b"host":
+                host_count += 1
+                if host_count > 1:
+                    raise LocalProtocolError("Duplicate Host header.")
+                if value and value.translate(None, valid_host_bytes):
+                    raise LocalProtocolError(f"Invalid Host header value: {value!r}")
+                continue
+            if name == b"Content-Length" or name == b"content-length":
+                if not value.isdigit():
+                    if value and (value[0] <= 0x20 or value[-1] <= 0x20):
+                        raise LocalProtocolError(
+                            f"Invalid HTTP header value for {name!r}: {value!r}"
+                        )
                     raise LocalProtocolError(
-                        f"Invalid HTTP header value for {name!r}: {value!r}"
+                        f"Invalid Content-Length header: {value!r}"
                     )
-                append_value(value)
-            continue
-        if name == b"Host" or name == b"host":
-            host_count += 1
-            if host_count > 1:
-                raise LocalProtocolError("Duplicate Host header.")
-            if value and value.translate(None, valid_host_bytes):
-                raise LocalProtocolError(f"Invalid Host header value: {value!r}")
-            continue
+                if content_length is not None and value != content_length:
+                    raise LocalProtocolError("Conflicting Content-Length headers.")
+                content_length = value
+                continue
+        else:
+            name = bytes_type.translate(name, None)
+            value = bytes_type.translate(value, None)
         if not name:
             raise LocalProtocolError(f"Invalid HTTP header name: {name!r}")
-        append_name(name)
+        if extra_names is None:
+            extra_names = [name]
+        else:
+            extra_names.append(name)
         if value:
             if value[0] <= 0x20 or value[-1] <= 0x20:
                 raise LocalProtocolError(
                     f"Invalid HTTP header value for {name!r}: {value!r}"
                 )
-            append_value(value)
+            if values is None:
+                values = [value]
+            else:
+                values.append(value)
         name_len = len(name)
         if name_len == 4 or name_len == 14 or name_len == 17 or name_len == 19:
             lower_name = name.lower()
@@ -610,14 +668,24 @@ def _validate_outbound_http_request(
                 has_transfer_encoding = True
             elif lower_name == b"proxy-authorization":
                 has_proxy_auth = True
-    if extra_names and b"".join(extra_names).translate(None, _HTTP_TOKEN_BYTES):
-        bad_names = [n for n in extra_names if n.translate(None, _HTTP_TOKEN_BYTES)]
+    if extra_names is not None and bytes_type.translate(
+        extra_names[0] if len(extra_names) == 1 else b"".join(extra_names),
+        None,
+        _HTTP_TOKEN_BYTES,
+    ):
+        bad_names = [
+            n for n in extra_names if bytes_type.translate(n, None, _HTTP_TOKEN_BYTES)
+        ]
         raise LocalProtocolError(f"Invalid HTTP header name: {bad_names[0]!r}")
-    if values and b"".join(values).translate(None, _VALID_HEADER_VALUE_BYTES):
+    if values is not None and bytes_type.translate(
+        values[0] if len(values) == 1 else b"".join(values),
+        None,
+        _VALID_HEADER_VALUE_BYTES,
+    ):
         bad_vals = [
             (n, v)
             for n, v in raw_headers
-            if v.translate(None, _VALID_HEADER_VALUE_BYTES)
+            if bytes_type.translate(v, None, _VALID_HEADER_VALUE_BYTES)
         ]
         bad_name, bad_val = bad_vals[0]
         raise LocalProtocolError(

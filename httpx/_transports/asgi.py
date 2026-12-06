@@ -44,6 +44,25 @@ _HEADER_NAME_TOKEN_MATCH = re.compile(rb"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+\Z").match
 _HEADER_VALUE_FORBIDDEN_SEARCH = re.compile(rb"[\r\n\x00]").search
 
 
+def _get_asgi_inner_aclose(
+    stream: AsyncByteStream,
+) -> typing.Callable[[], typing.Awaitable[typing.Any]] | None:
+    async_stream: AsyncByteStream = (
+        stream._async_stream if isinstance(stream, _DualIteratorByteStream) else stream
+    )
+    if (
+        isinstance(async_stream, AsyncIteratorByteStream)
+        and not async_stream._is_generator
+        and isinstance(async_stream._stream, collections.abc.AsyncIterator)
+    ):
+        inner_aclose = getattr(async_stream._stream, "aclose", None)
+        if callable(inner_aclose):
+            return typing.cast(
+                typing.Callable[[], typing.Awaitable[typing.Any]], inner_aclose
+            )
+    return None
+
+
 def is_running_trio() -> bool:
     try:
         # sniffio is a dependency of trio.
@@ -155,7 +174,14 @@ class ASGITransport(AsyncBaseTransport):
         try:
             _validate_outbound_method_and_headers(request.method, request.headers.raw)
         except LocalProtocolError:
-            await _aclose_request_stream_on_error(request.stream)
+            inner_aclose = _get_asgi_inner_aclose(request.stream)
+            try:
+                with _shield_cancellation():
+                    await _aclose_request_stream_on_error(request.stream)
+            finally:
+                if inner_aclose is not None:
+                    with _shield_cancellation():
+                        await inner_aclose()
             raise
 
         # ASGI scope.
@@ -388,18 +414,8 @@ class ASGITransport(AsyncBaseTransport):
                 close_calls.append(request.stream.aclose)
                 closed_custom_stream = chunks is request.stream
 
-            async_stream = (
-                request.stream._async_stream
-                if isinstance(request.stream, _DualIteratorByteStream)
-                else request.stream
-            )
-            if (
-                not preserve_unconsumed
-                and isinstance(async_stream, AsyncIteratorByteStream)
-                and not async_stream._is_generator
-                and isinstance(async_stream._stream, collections.abc.AsyncIterator)
-            ):
-                inner_aclose = getattr(async_stream._stream, "aclose", None)
+            if not preserve_unconsumed:
+                inner_aclose = _get_asgi_inner_aclose(request.stream)
                 if inner_aclose is not None:
                     close_calls.append(inner_aclose)
 

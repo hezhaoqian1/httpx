@@ -283,50 +283,54 @@ async def _aclose_async_request_streams_on_error(
 
 
 def _close_sync_content_on_error(content: object, data: object = None) -> None:
-    target = (
-        content
-        if content is not None
-        else (data if not isinstance(data, Mapping) else None)
-    )
-    if isinstance(target, SyncByteStream):
-        _close_sync_request_stream(target, suppress_errors=True)
-    elif (
-        inspect.isgenerator(target)
-        and inspect.getgeneratorstate(target) == inspect.GEN_SUSPENDED
-    ):
-        try:
-            target.close()
-        except Exception:
-            pass
+    data_target = data if data is not None and not isinstance(data, Mapping) else None
+    targets: list[object] = []
+    if data_target is not None:
+        targets.append(data_target)
+    if content is not None and content is not data_target:
+        targets.append(content)
+    for target in targets:
+        if isinstance(target, SyncByteStream):
+            _close_sync_request_stream(target, suppress_errors=True)
+        elif (
+            inspect.isgenerator(target)
+            and inspect.getgeneratorstate(target) == inspect.GEN_SUSPENDED
+        ):
+            try:
+                target.close()
+            except Exception:
+                pass
 
 
 async def _aclose_async_content_on_error(content: object, data: object = None) -> None:
-    target = (
-        content
-        if content is not None
-        else (data if not isinstance(data, Mapping) else None)
-    )
-    if isinstance(target, AsyncByteStream):
-        await _aclose_async_request_stream(target, suppress_errors=True)
-    elif isinstance(target, SyncByteStream):
-        _close_sync_request_stream(target, suppress_errors=True)
-    elif (
-        inspect.isasyncgen(target)
-        and inspect.getasyncgenstate(target) == inspect.AGEN_SUSPENDED
-    ):
-        with _shield_cancellation():
+    data_target = data if data is not None and not isinstance(data, Mapping) else None
+    targets: list[object] = []
+    if data_target is not None:
+        targets.append(data_target)
+    if content is not None and content is not data_target:
+        targets.append(content)
+    for target in targets:
+        if isinstance(target, AsyncByteStream):
+            await _aclose_async_request_stream(target, suppress_errors=True)
+        elif isinstance(target, SyncByteStream):
+            _close_sync_request_stream(target, suppress_errors=True)
+        elif (
+            inspect.isasyncgen(target)
+            and inspect.getasyncgenstate(target) == inspect.AGEN_SUSPENDED
+        ):
+            with _shield_cancellation():
+                try:
+                    await target.aclose()
+                except Exception:
+                    pass
+        elif (
+            inspect.isgenerator(target)
+            and inspect.getgeneratorstate(target) == inspect.GEN_SUSPENDED
+        ):
             try:
-                await target.aclose()
+                target.close()
             except Exception:
                 pass
-    elif (
-        inspect.isgenerator(target)
-        and inspect.getgeneratorstate(target) == inspect.GEN_SUSPENDED
-    ):
-        try:
-            target.close()
-        except Exception:
-            pass
 
 
 def _validate_auth_yielded_request(value: object) -> Request:
@@ -1717,6 +1721,7 @@ class Client(BaseClient):
         response: Response | None = None
         initial_request = request
         initial_stream = request.stream
+        initial_had_content = hasattr(initial_request, "_content")
         initial_stream_dispatched = False
         redirects_followed = [0]
         try:
@@ -1732,7 +1737,10 @@ class Client(BaseClient):
                     ) from None
                 first_request = _validate_auth_yielded_request(yielded_first)
             except BaseException:
-                initial_stream_dispatched = True
+                if request.stream is initial_stream or (
+                    not initial_had_content and hasattr(initial_request, "_content")
+                ):
+                    initial_stream_dispatched = True
                 if isinstance(request.stream, SyncByteStream) and not (
                     request.stream is initial_stream
                     and auth.requires_request_body
@@ -1744,7 +1752,9 @@ class Client(BaseClient):
                 raise
 
             request = first_request
-            if first_request.stream is initial_request.stream:
+            if first_request.stream is initial_stream or (
+                not initial_had_content and hasattr(initial_request, "_content")
+            ):
                 initial_stream_dispatched = True
 
             while True:
@@ -1757,6 +1767,7 @@ class Client(BaseClient):
                 request = (
                     response._request if response._request is not None else request
                 )
+                prev_stream = request.stream
                 next_request: Request | None = None
                 try:
                     try:
@@ -1765,10 +1776,9 @@ class Client(BaseClient):
                         return response
 
                     next_request = _validate_auth_yielded_request(yielded)
-                    if next_request.stream is initial_request.stream:
+                    if next_request.stream is initial_stream:
                         initial_stream_dispatched = True
                     response._read_bounded(_MAX_INTERMEDIATE_BODY_SIZE)
-                    prev_stream = request.stream
                     request = next_request
                     history.append(response)
                     if next_request.stream is not prev_stream:
@@ -1778,7 +1788,16 @@ class Client(BaseClient):
                     try:
                         response.close()
                     finally:
-                        _close_sync_request_streams_on_error(request, next_request)
+                        try:
+                            _close_sync_request_streams_on_error(request, next_request)
+                        finally:
+                            if prev_stream is not request.stream and (
+                                next_request is None
+                                or prev_stream is not next_request.stream
+                            ):
+                                _close_sync_request_stream(
+                                    prev_stream, suppress_errors=True
+                                )
                         response = None
                     raise exc
 
@@ -1799,9 +1818,7 @@ class Client(BaseClient):
                             raise
             finally:
                 if not initial_stream_dispatched:
-                    _close_sync_request_stream(
-                        initial_request.stream, suppress_errors=True
-                    )
+                    _close_sync_request_stream(initial_stream, suppress_errors=True)
 
     def _send_handling_redirects(
         self,
@@ -2666,6 +2683,7 @@ class AsyncClient(BaseClient):
         response: Response | None = None
         initial_request = request
         initial_stream = request.stream
+        initial_had_content = hasattr(initial_request, "_content")
         initial_stream_dispatched = False
         redirects_followed = [0]
         try:
@@ -2679,7 +2697,10 @@ class AsyncClient(BaseClient):
                     ) from None
                 first_request = _validate_auth_yielded_request(yielded_first)
             except BaseException:
-                initial_stream_dispatched = True
+                if request.stream is initial_stream or (
+                    not initial_had_content and hasattr(initial_request, "_content")
+                ):
+                    initial_stream_dispatched = True
                 if isinstance(request.stream, AsyncByteStream):
                     if not (
                         request.stream is initial_stream
@@ -2694,7 +2715,9 @@ class AsyncClient(BaseClient):
                 raise
 
             request = first_request
-            if first_request.stream is initial_request.stream:
+            if first_request.stream is initial_stream or (
+                not initial_had_content and hasattr(initial_request, "_content")
+            ):
                 initial_stream_dispatched = True
 
             while True:
@@ -2707,6 +2730,7 @@ class AsyncClient(BaseClient):
                 request = (
                     response._request if response._request is not None else request
                 )
+                prev_stream = request.stream
                 next_request: Request | None = None
                 try:
                     try:
@@ -2715,10 +2739,9 @@ class AsyncClient(BaseClient):
                         return response
 
                     next_request = _validate_auth_yielded_request(yielded)
-                    if next_request.stream is initial_request.stream:
+                    if next_request.stream is initial_stream:
                         initial_stream_dispatched = True
                     await response._aread_bounded(_MAX_INTERMEDIATE_BODY_SIZE)
-                    prev_stream = request.stream
                     request = next_request
                     history.append(response)
                     if next_request.stream is not prev_stream:
@@ -2729,9 +2752,18 @@ class AsyncClient(BaseClient):
                         with _shield_cancellation():
                             await response.aclose()
                     finally:
-                        await _aclose_async_request_streams_on_error(
-                            request, next_request
-                        )
+                        try:
+                            await _aclose_async_request_streams_on_error(
+                                request, next_request
+                            )
+                        finally:
+                            if prev_stream is not request.stream and (
+                                next_request is None
+                                or prev_stream is not next_request.stream
+                            ):
+                                await _aclose_async_request_stream(
+                                    prev_stream, suppress_errors=True
+                                )
                         response = None
                     raise exc
 
@@ -2757,7 +2789,7 @@ class AsyncClient(BaseClient):
             finally:
                 if not initial_stream_dispatched:
                     await _aclose_async_request_stream(
-                        initial_request.stream, suppress_errors=True
+                        initial_stream, suppress_errors=True
                     )
 
     async def _send_handling_redirects(

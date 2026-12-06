@@ -489,60 +489,8 @@ class Headers(typing.MutableMapping[str, str]):
             self._explicit_encoding = encoding is not None
             return
 
-        if isinstance(headers, Headers):
-            self._list = list(headers._list)
-            if encoding is None:
-                self._encoding = headers._encoding
-                self._explicit_encoding = headers._explicit_encoding
-            else:
-                self._encoding = encoding
-                self._explicit_encoding = True
-                if (
-                    encoding != headers._encoding
-                    and self._list
-                    and (
-                        encoding not in _ASCII_COMPATIBLE_ENCODINGS
-                        or (
-                            headers._encoding is not None
-                            and headers._encoding not in _ASCII_COMPATIBLE_ENCODINGS
-                        )
-                        or any(not raw_k.isascii() for raw_k, _, _ in self._list)
-                    )
-                ):
-                    self._normalize_non_ascii_keys(encoding)
-            return
-
-        if (encoding is None or encoding == "ascii") and type(headers) is dict:
-            header_list: list[tuple[bytes, bytes, bytes]] = []
-            append = header_list.append
-            has_non_ascii_key = False
-            all_ascii = True
-            for k, v in headers.items():
-                if type(k) is str and type(v) is str:
-                    bytes_key = k.encode("ascii")
-                    append((bytes_key, bytes_key.lower(), v.encode("ascii")))
-                else:
-                    bytes_key = _normalize_header_key(k, encoding)
-                    bytes_value = _normalize_header_value(v, encoding)
-                    if not bytes_key.isascii():
-                        has_non_ascii_key = True
-                        all_ascii = False
-                    elif not bytes_value.isascii():
-                        all_ascii = False
-                    append((bytes_key, bytes_key.lower(), bytes_value))
-            self._list = header_list
-            if encoding is None:
-                self._encoding = "ascii" if all_ascii else None
-                self._explicit_encoding = False
-                if has_non_ascii_key:
-                    _ = self.encoding
-            else:
-                self._encoding = "ascii"
-                self._explicit_encoding = True
-            return
-
         if (encoding is None or encoding == "ascii") and type(headers) is list:
-            header_list = []
+            header_list: list[tuple[bytes, bytes, bytes]] = []
             append = header_list.append
             has_non_ascii_key = False
             all_ascii = True
@@ -579,6 +527,58 @@ class Headers(typing.MutableMapping[str, str]):
             else:
                 self._encoding = "ascii"
                 self._explicit_encoding = True
+            return
+
+        if (encoding is None or encoding == "ascii") and type(headers) is dict:
+            header_list = []
+            append = header_list.append
+            has_non_ascii_key = False
+            all_ascii = True
+            for k, v in headers.items():
+                if type(k) is str and type(v) is str:
+                    bytes_key = k.encode("ascii")
+                    append((bytes_key, bytes_key.lower(), v.encode("ascii")))
+                else:
+                    bytes_key = _normalize_header_key(k, encoding)
+                    bytes_value = _normalize_header_value(v, encoding)
+                    if not bytes_key.isascii():
+                        has_non_ascii_key = True
+                        all_ascii = False
+                    elif not bytes_value.isascii():
+                        all_ascii = False
+                    append((bytes_key, bytes_key.lower(), bytes_value))
+            self._list = header_list
+            if encoding is None:
+                self._encoding = "ascii" if all_ascii else None
+                self._explicit_encoding = False
+                if has_non_ascii_key:
+                    _ = self.encoding
+            else:
+                self._encoding = "ascii"
+                self._explicit_encoding = True
+            return
+
+        if type(headers) is Headers or isinstance(headers, Headers):
+            self._list = list(headers._list)
+            if encoding is None:
+                self._encoding = headers._encoding
+                self._explicit_encoding = headers._explicit_encoding
+            else:
+                self._encoding = encoding
+                self._explicit_encoding = True
+                if (
+                    encoding != headers._encoding
+                    and self._list
+                    and (
+                        encoding not in _ASCII_COMPATIBLE_ENCODINGS
+                        or (
+                            headers._encoding is not None
+                            and headers._encoding not in _ASCII_COMPATIBLE_ENCODINGS
+                        )
+                        or any(not raw_k.isascii() for raw_k, _, _ in self._list)
+                    )
+                ):
+                    self._normalize_non_ascii_keys(encoding)
             return
 
         self._list = []

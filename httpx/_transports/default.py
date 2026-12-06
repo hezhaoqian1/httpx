@@ -390,6 +390,103 @@ _ASCII_SNI_HOSTNAME_MATCH = re.compile(
 _COMMON_HTTP_METHODS = frozenset(
     ("GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS")
 )
+_COMMON_METHOD_BYTES: dict[str, bytes] = {
+    "GET": b"GET",
+    "POST": b"POST",
+    "PUT": b"PUT",
+    "DELETE": b"DELETE",
+    "PATCH": b"PATCH",
+    "HEAD": b"HEAD",
+    "OPTIONS": b"OPTIONS",
+}
+_HTTPCORE_FAST_REQ_CLS: typing.Any = None
+_HTTPCORE_FAST_URL_CLS: typing.Any = None
+
+
+def _ensure_httpcore_fast_ctor(req_cls: typing.Any, url_cls: typing.Any) -> bool:
+    global _HTTPCORE_FAST_REQ_CLS, _HTTPCORE_FAST_URL_CLS
+    if req_cls is _HTTPCORE_FAST_REQ_CLS and url_cls is _HTTPCORE_FAST_URL_CLS:
+        return True
+    try:
+        probe_url = url_cls(scheme=b"http", host=b"a", port=None, target=b"/")
+        probe_req = req_cls(
+            method="GET",
+            url=probe_url,
+            headers=[],
+            content=ByteStream(b""),
+            extensions={},
+        )
+        ok = set(probe_url.__dict__) == {"scheme", "host", "port", "target"} and set(
+            probe_req.__dict__
+        ) == {"method", "url", "headers", "stream", "extensions"}
+    except Exception:
+        return False
+    if ok:
+        _HTTPCORE_FAST_REQ_CLS = req_cls
+        _HTTPCORE_FAST_URL_CLS = url_cls
+    return ok
+
+
+def _build_httpcore_request(
+    req_cls: typing.Any,
+    url_cls: typing.Any,
+    method: str,
+    raw_scheme: bytes,
+    raw_host: bytes,
+    port: int | None,
+    raw_path: bytes,
+    raw_headers: list[tuple[bytes, bytes]],
+    content: typing.Iterable[bytes] | typing.AsyncIterable[bytes],
+    extensions: typing.MutableMapping[str, typing.Any],
+) -> typing.Any:
+    if (
+        req_cls is _HTTPCORE_FAST_REQ_CLS
+        and url_cls is _HTTPCORE_FAST_URL_CLS
+        and type(method) is str
+        and type(raw_scheme) is bytes
+        and type(raw_host) is bytes
+        and type(raw_path) is bytes
+        and type(raw_headers) is list
+        and type(extensions) is dict
+    ):
+        url_target: bytes | None
+        if "target" in extensions:
+            ext_target = extensions["target"]
+            if type(ext_target) is bytes:
+                url_target = ext_target
+            elif type(ext_target) is str:
+                url_target = ext_target.encode("ascii")
+            else:
+                url_target = None
+        else:
+            url_target = raw_path
+        if url_target is not None:
+            hc_url = url_cls.__new__(url_cls)
+            hc_url.scheme = raw_scheme
+            hc_url.host = raw_host
+            hc_url.port = port
+            hc_url.target = url_target
+            hc_req = req_cls.__new__(req_cls)
+            hc_req.method = _COMMON_METHOD_BYTES.get(method) or method.encode("ascii")
+            hc_req.url = hc_url
+            hc_req.headers = raw_headers
+            hc_req.stream = content
+            hc_req.extensions = extensions
+            return hc_req
+    return req_cls(
+        method=method,
+        url=url_cls(
+            scheme=raw_scheme,
+            host=raw_host,
+            port=port,
+            target=raw_path,
+        ),
+        headers=raw_headers,
+        content=content,
+        extensions=extensions,
+    )
+
+
 _HTTP_TOKEN_STR_MATCH = re.compile(
     r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+\Z",
     re.ASCII,
@@ -864,6 +961,7 @@ class HTTPTransport(BaseTransport):
 
         self._httpcore_request = httpcore.Request
         self._httpcore_url = httpcore.URL
+        _ensure_httpcore_fast_ctor(httpcore.Request, httpcore.URL)
 
         ssl_context = create_ssl_context(verify=verify, cert=cert, trust_env=trust_env)
 
@@ -1007,17 +1105,17 @@ class HTTPTransport(BaseTransport):
             else:
                 tracked_stream = _TrackedSyncRequestStream(request.stream)
                 req_content = tracked_stream
-            req = self._httpcore_request(
-                method=request.method,
-                url=self._httpcore_url(
-                    scheme=raw_scheme,
-                    host=raw_host,
-                    port=port,
-                    target=raw_path,
-                ),
-                headers=raw_headers,
-                content=req_content,
-                extensions=extensions,
+            req = _build_httpcore_request(
+                self._httpcore_request,
+                self._httpcore_url,
+                request.method,
+                raw_scheme,
+                raw_host,
+                port,
+                raw_path,
+                raw_headers,
+                req_content,
+                extensions,
             )
             with _MAP_HTTPCORE_EXCEPTIONS:
                 resp = self._pool.handle_request(req)
@@ -1063,14 +1161,19 @@ class HTTPTransport(BaseTransport):
         try:
             if tracked_stream is not None:
                 tracked_stream.close_active_iters()
-            if not isinstance(resp.stream, Iterable):
+            resp_stream = resp.stream
+            resp_stream_type = type(resp_stream)
+            if (
+                type(resp_stream_type) is not type
+                or getattr(resp_stream_type, "__iter__", None) is None
+            ) and not isinstance(resp_stream, Iterable):
                 raise RuntimeError(
                     "Expected a sync iterable response stream from pool."
                 )
             return Response(
                 status_code=resp.status,
                 headers=resp.headers,
-                stream=ResponseStream(resp.stream),
+                stream=ResponseStream(typing.cast(typing.Iterable[bytes], resp_stream)),
                 extensions=resp.extensions,
             )
         except BaseException:
@@ -1166,6 +1269,7 @@ class AsyncHTTPTransport(AsyncBaseTransport):
 
         self._httpcore_request = httpcore.Request
         self._httpcore_url = httpcore.URL
+        _ensure_httpcore_fast_ctor(httpcore.Request, httpcore.URL)
 
         ssl_context = create_ssl_context(verify=verify, cert=cert, trust_env=trust_env)
         self._uds = (
@@ -1318,17 +1422,17 @@ class AsyncHTTPTransport(AsyncBaseTransport):
             else:
                 tracked_stream = _TrackedAsyncRequestStream(request.stream)
                 req_content = tracked_stream
-            req = self._httpcore_request(
-                method=request.method,
-                url=self._httpcore_url(
-                    scheme=raw_scheme,
-                    host=raw_host,
-                    port=port,
-                    target=raw_path,
-                ),
-                headers=raw_headers,
-                content=req_content,
-                extensions=extensions,
+            req = _build_httpcore_request(
+                self._httpcore_request,
+                self._httpcore_url,
+                request.method,
+                raw_scheme,
+                raw_host,
+                port,
+                raw_path,
+                raw_headers,
+                req_content,
+                extensions,
             )
             with _MAP_HTTPCORE_EXCEPTIONS:
                 resp = await self._pool.handle_async_request(req)
@@ -1383,14 +1487,21 @@ class AsyncHTTPTransport(AsyncBaseTransport):
         try:
             if tracked_stream is not None:
                 await tracked_stream.aclose_active_iters()
-            if not isinstance(resp.stream, AsyncIterable):
+            resp_stream = resp.stream
+            resp_stream_type = type(resp_stream)
+            if (
+                type(resp_stream_type) is not type
+                or getattr(resp_stream_type, "__aiter__", None) is None
+            ) and not isinstance(resp_stream, AsyncIterable):
                 raise RuntimeError(
                     "Expected an async iterable response stream from pool."
                 )
             return Response(
                 status_code=resp.status,
                 headers=resp.headers,
-                stream=AsyncResponseStream(resp.stream),
+                stream=AsyncResponseStream(
+                    typing.cast(typing.AsyncIterable[bytes], resp_stream)
+                ),
                 extensions=resp.extensions,
             )
         except BaseException:

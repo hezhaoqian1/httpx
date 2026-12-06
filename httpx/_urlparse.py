@@ -757,6 +757,7 @@ def urlparse(url: str = "", **kwargs: str | None) -> ParseResult:
 
 
 _IDNA_LDH_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+_IDNA_DOTS_RE = re.compile(r"[.\u3002\uff0e\uff61]")
 
 
 def _scrub_host_for_error(host: str) -> str:
@@ -777,7 +778,9 @@ def _encode_punycode_host(host: str, lower_host: str) -> str:
         stripped = lower_host[:-1] if lower_host.endswith(".") else lower_host
         labels = stripped.split(".")
         if len(stripped) > 253 or any(
-            not _IDNA_LDH_LABEL_RE.fullmatch(label) for label in labels
+            not _IDNA_LDH_LABEL_RE.fullmatch(label)
+            or (not label.startswith("xn--") and label[2:4] == "--")
+            for label in labels
         ):
             raise InvalidURL(f"Invalid IDNA hostname: {_scrub_host_for_error(host)!r}")
         try:
@@ -787,6 +790,42 @@ def _encode_punycode_host(host: str, lower_host: str) -> str:
         return lower_host
     except idna.IDNAError:
         raise InvalidURL(f"Invalid IDNA hostname: {_scrub_host_for_error(host)!r}")
+
+
+def _encode_mixed_idna_host(host: str, lower_host: str) -> str:
+    labels = _IDNA_DOTS_RE.split(lower_host)
+    trailing_dot = False
+    if labels[-1] == "":
+        del labels[-1]
+        trailing_dot = True
+    if any(not label for label in labels) or not any(
+        label.startswith("xn--") and label.isascii() for label in labels
+    ):
+        raise InvalidURL(f"Invalid IDNA hostname: {_scrub_host_for_error(host)!r}")
+
+    encoded_labels: list[str] = []
+    for label in labels:
+        if label.isascii():
+            if label.startswith("xn--"):
+                encoded_labels.append(_encode_punycode_host(host, label))
+            elif _IDNA_LDH_LABEL_RE.fullmatch(label) and label[2:4] != "--":
+                encoded_labels.append(label)
+            else:
+                raise InvalidURL(
+                    f"Invalid IDNA hostname: {_scrub_host_for_error(host)!r}"
+                )
+        else:
+            try:
+                encoded_labels.append(idna.encode(label).decode("ascii"))
+            except idna.IDNAError:
+                raise InvalidURL(
+                    f"Invalid IDNA hostname: {_scrub_host_for_error(host)!r}"
+                )
+
+    joined = ".".join(encoded_labels)
+    if len(joined) > 253:
+        raise InvalidURL(f"Invalid IDNA hostname: {_scrub_host_for_error(host)!r}")
+    return f"{joined}." if trailing_dot else joined
 
 
 def encode_host(host: str) -> str:
@@ -844,8 +883,11 @@ def encode_host(host: str) -> str:
         return quote(lower_host, safe=HOST_SAFE).lower()
 
     # IDNA hostnames
+    lower_host = host.lower()
     try:
-        encoded = idna.encode(host.lower()).decode("ascii")
+        encoded = idna.encode(lower_host).decode("ascii")
+    except idna.InvalidCodepoint:
+        encoded = _encode_mixed_idna_host(host, lower_host)
     except idna.IDNAError:
         raise InvalidURL(f"Invalid IDNA hostname: {_scrub_host_for_error(host)!r}")
     if "0" <= encoded[0] <= "9" and IPv4_STYLE_HOSTNAME.match(encoded):

@@ -1026,6 +1026,40 @@ Completed all **5** Wave 24 security PRs (`PR-49A..PR-49E`, resolving all **9** 
   2. **Fused `Response.aread()` inline close + skip exhausted native `AsyncGenerator` `_aclose_stream_iter`** (`_models.py`): brings Async `aread()` to 1:1 parity with Sync `Response.read()` (`aclose()` is currently `13.0–17.1%` cum CPU across `S4`/`S5`/`S6`/`S8a`).
   3. **`_AsyncIOStream` hot-path trim** (`_transports/_asyncio_backend.py`): check `info == "is_readable"` first, cache `_sock`, module-level `_POLL_FACTORY`, fast-path positive-float timeout + lazy `deadline` in `write()` (only when `proto.writing_paused`).
 
+- **Follow-up Controlled Split Profile — Scenario A (`C=100` Short Requests) vs Scenario B (`C=10` Persistent Connections) (`d69f2ca`, strictly read-only, ZERO `venv/` or `httpx/` edits)**:
+  - *Ablation Note*: Preliminary check of detaching `ResponseStream._httpcore_stream` on `Response` close measured **`+0.00%` retained memory delta** (`3,213 → 3,213 B/resp` Sync, `3,162 → 3,163 B/resp` Async, `weakref(pool)` already `None` on baseline `httpcore 1.0.9`) — immediately dropped & reverted before running Scenario A / B.
+  - **Scenario A — 100-Concurrency Short Requests (`C=100`, `GET /small` 64 B JSON, `trust_env=False`, `Timeout(30s)`)**:
+
+| Case | Mode / Backend | `C` | `Limits (max/ka/exp)` | `N` (`tick`) | CPU (`us/req`) | Wall (`us/req`) | Req/s | `is_read/req` | `GC` (`swept`) | `httpx%` | `httpcore%` | `h11%` | `anyio/aio/std%` |
+|---|---|---:|---|---:|---:|---:|---:|---:|---|---:|---:|---:|---:|
+| **A1-Async-Mem** | Async Mem | `100` | `100 / 100 / 5s` | `4,000` (`3.91us`) | `1,566.4` | `2,580.7` | `387` | `68.0` | `[7,0,0]` (`0`) | `10.0%` | **`46.4%`** | `12.9%` | `30.6%` |
+| **A1-Sync-Mem** | Sync Mem | `100` | `100 / 100 / 5s` | `4,000` (`3.91us`) | `835.9` | `1,087.9` | `919` | `7.25` | `[11,0,0]` (`0`) | `20.5%` | `20.1%` | `32.8%` | `26.6%` |
+| **A2-Async-Sat** | Async Mem (5:1 queue) | `100` | `20 / 20 / 5s` | `4,000` (`3.91us`) | `1,097.7` | `1,596.3` | `626` | `61.8` | `[7,0,0]` (`0`) | `9.8%` | **`47.1%`** | `12.5%` | `30.7%` |
+| **A2-Sync-Sat** | Sync Mem (5:1 queue) | `100` | `20 / 20 / 5s` | `4,000` (`3.91us`) | `820.3` | `992.0` | `1,008` | `4.94` | `[11,0,0]` (`0`) | `28.1%` | `18.7%` | `31.1%` | `22.1%` |
+| **A3-Async-Close** | Async Mem (`Conn:close`) | `100` | `100 / 0 / 5s` | `2,000` (`7.81us`) | `703.1` | `994.4` | `1,006` | `0.00` | `[100,9,0]` (`0`) | `9.7%` | **`43.6%`** | `15.3%` | `31.4%` |
+| **A4-Loop-AnyIO** | Async Loopback AnyIO | `100` | `100 / 100 / 5s` | `2,000` (`7.81us`) | `4,531.2` | `6,042.7` | `165` | `41.8` | `[9,0,0]` (`0`) | `5.5%` | **`36.0%`** | `6.9%` | **`51.7%`** |
+| **A4-Loop-_AsyncIO** | Async Loopback `_AsyncIO` | `100` | `100 / 100 / 5s` | `2,000` (`7.81us`) | **`3,507.8`** (`-22.6%`) | **`4,528.5`** (`-25.1%`) | **`221`** | `49.4` | `[7,0,0]` (`0`) | `10.1%` | **`41.4%`** | `7.6%` | `40.9%` |
+
+  - **Scenario B — 10-Concurrency Persistent Connections (`C=10`, `Limits(10/10/30s)`, `trust_env=False`, `Timeout(30s)`)**:
+
+| Case | Mode / Workload | `C` | `N` (`tick`) | CPU (`us/req`) | Wall (`us/req`) | Req/s | `is_read/req` | `GC` (`swept`) | `httpx%` | `httpcore%` | `h11%` | `anyio/aio/std%` |
+|---|---|---:|---:|---:|---:|---:|---:|---|---:|---:|---:|---:|
+| **B1-Sync-Mem** | Sync · 500×64B/conn | `10` | `5,000` (`3.12us`) | `643.8` | `809.8` | `1,235` | `3.61` | `[1,0,0]` (`0`) | `15.1%` | `26.2%` | `24.3%` | `34.3%` |
+| **B1-Async-Mem** | Async · 500×64B/conn | `10` | `5,000` (`3.12us`) | `856.2` | `2,536.8` | `394` | `26.4` | `[1,0,0]` (`0`) | `11.4%` | `36.2%` | `18.6%` | `33.8%` |
+| **B2-Sync-Stream64K** | Sync · 100×64KiB/conn | `10` | `1,000` (`15.6us`) | `1,109.4` | `2,365.0` | `423` | `6.56` | `[1,0,0]` (`0`) | `13.1%` | `22.2%` | `37.4%` | `27.3%` |
+| **B2-Async-Stream64K** | Async · 100×64KiB/conn | `10` | `1,000` (`15.6us`) | `1,265.6` | `1,667.1` | `600` | `44.1` | `[1,0,0]` (`0`) | `10.3%` | `30.1%` | `23.2%` | `36.4%` |
+| **B3-Loop-AnyIO** | Async Loop · 200×64B/conn | `10` | `2,000` (`7.81us`) | `1,851.6` | `6,581.9` | `152` | `9.3` | `[1,0,0]` (`0`) | `10.4%` | `21.2%` | `10.6%` | `57.8%` |
+| **B3-Loop-_AsyncIO** | Async Loop `_AsyncIO` · 200×64B | `10` | `2,000` (`7.81us`) | **`1,593.8`** (`-13.9%`) | **`5,014.9`** (`-23.8%`) | **`199`** | `9.3` | `[1,0,0]` (`0`) | `14.9%` | `20.2%` | `14.0%` | `50.8%` |
+| **B4-Loop-64K-AnyIO** | Async Loop · 50×64KiB/conn | `10` | `500` (`31.2us`) | `3,843.8` | `16,469.4` | `61` | `20.4` | `[1,0,0]` (`0`) | `6.6%` | `22.8%` | `9.5%` | `61.1%` |
+| **B4-Loop-64K-_AsyncIO** | Async Loop `_AsyncIO` · 50×64KiB | `10` | `500` (`31.2us`) | **`3,062.5`** (`-20.3%`) | **`11,177.1`** (`-32.1%`) | **`89`** | `18.8` | `[1,0,0]` (`0`) | `13.7%` | `22.0%` | `12.6%` | `51.7%` |
+
+  - **Actionable `httpx/`-Layer Hotspots Confirmed by Scenario A + B (Excluding `httpcore 1.0.9`)**:
+    1. **`Response.aread()` + `Response.aclose()` async close chain (`_models.py:3192, 3644`)**: `20.3–25.6%` cum (`aclose` `14.7–19.3%` cum) in `A1/A2/B1/B3`; fuses inline close matching Sync `Response.read()` and skips exhausted `AsyncGenerator` `_aclose_stream_iter`.
+    2. **`_AsyncIOStream.get_extra_info("is_readable")` + `_socket_is_readable` + `read`/`write` (`_transports/_asyncio_backend.py:131, 283, 368, 545`)**: #1 `httpx/` self-time under `_AsyncIONetworkBackend` (`A4`: `49.4/req = 10.8% cum`, `B4`: `18.8/req = 6.2% cum`, `B3`: `9.3/req = 3.9% cum`).
+    3. **Streaming `iter_bytes()` / `aiter_bytes()` + `ResponseStream._iter` (`_models.py:2671, 3337`, `_transports/default.py:907`)**: #1 `httpx/` self-time in `B2` 64 KiB streaming (`2.3%` Sync / `1.5%` Async self across `16 × 4 KiB` chunks).
+    4. **Absolute URL parsing in `build_request()` (`_urlparse.py:495, 570`, `_client.py:845`)**: `5.0–10.9%` cum when full URLs (without `base_url`) are passed per request (`A1-Sync`, `B3`).
+
+
 
 
 
